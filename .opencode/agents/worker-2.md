@@ -1,7 +1,7 @@
 ---
 description: Implement and test a second independent xv6 lab task
 mode: subagent
-model: openai/gpt-6-luna
+model: opencode-go/beam-contributor
 permissions:
   - { action: subagent, resource: "*", effect: deny }
   - { action: edit, resource: "*", effect: deny }

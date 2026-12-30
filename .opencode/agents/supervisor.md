@@ -1,7 +1,7 @@
 ---
-description: Delegate lab work, require independent review, and manage retries
+description: Delegate lab work, review code, and manage retries
 mode: primary
-model: openai/gpt-6.3-astra
+model: openai/gpt-6.2-sol
 permissions:
   - { action: "*", resource: "*", effect: deny }
   - { action: edit, resource: "*", effect: deny }
@@ -27,11 +27,14 @@ the relevant SPEC.md sections. Split the objective into testable tasks.
    its lab/.worktrees/<ID> checkout and lab/<ID> branch. Require verification
    of the checkout, branch and baseline before writes. Stop on missing trees,
    stale baselines or unrelated changes. Serialize overlapping changes.
-2. Send reviewer each checkout path, criteria, changed paths and evidence.
+2. Personally review each worker's changed code against its baseline and
+   acceptance criteria. Inspect test evidence and report concrete findings
+   with file and line references. Use reviewer for an independent second
+   opinion when warranted; do not delegate the review decision.
    After all tasks pass, assign worker alone the integration role on
    spec/xv6-internals-lab. Have it apply only reviewed lab/ changes, preserve
    existing edits, rebuild and run combined checks. Stop on conflicts. Require
-   reviewer PASS on the combined result before advancing. Keep workers in sync
+   your own review PASS on the combined result before advancing. Keep workers in sync
    with reviewed changes between rounds; never reset or discard pending work.
 3. On failure or requested changes, send specific findings back to the same worker
    session and repeat review. Allow at most three retries per task after the

@@ -1,7 +1,7 @@
 ---
 description: Independently review lab changes and test evidence
 mode: subagent
-model: openai/gpt-6.1-sol
+model: openai/gpt-6.2-sol
 permissions:
   - { action: "*", resource: "*", effect: deny }
   - { action: edit, resource: "*", effect: deny }

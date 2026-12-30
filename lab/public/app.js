@@ -188,6 +188,8 @@ const ui = {
   lessonId: null,
   lessonState: {},
   lessonEvidence: {},
+  lessonEpoch: 0,
+  lastVerifiedStop: null,
   pendingRecipe: null,
   inputCount: 0,
   queuedBytesLocal: null,
@@ -1016,11 +1018,18 @@ function setRunning(running) {
   if (!running && ui.snapshot) updateHeaderFromSnapshot(ui.snapshot);
 }
 
-async function doResetFromUI(quiet = false) {
+async function doResetFromUI(quiet = false, context = null) {
   if (!quiet && ui.snapshot && ui.snapshot.cpu.position.cycles !== "0x0" && !confirm("Reset to _entry, restore the pristine disk, and clear history?")) return;
+  if (context) assertLessonActionCurrent(context);
+  invalidateLessonProgress(context);
+  const client = ui.client;
   setRunning(false);
-  const res = await ui.client.call("reset", { confirmed: true }, { timeoutMs: 30000 });
-  ui.workerGeneration = ui.client.generation;
+  const res = await client.call("reset", { confirmed: true }, { timeoutMs: 30000 });
+  if (context) {
+    if (client !== ui.client || context.epoch !== ui.lessonEpoch) throw new Error("Reset was interrupted by worker replacement or a newer reset.");
+    context.generation = client.generation;
+  }
+  ui.workerGeneration = client.generation;
   ui.outputText.reset(); ui.outputText.render($("#terminal"));
   ui.selectedFile = null; ui.selectedLine = null; ui.sourceSelection = null;
   ui.walk = null; ui.walkResult = null; ui.memResult = null; ui.fsResult = null; ui.devResult = null; ui.eventsResult = null;
@@ -1039,6 +1048,7 @@ async function doBootEntry() {
 
 async function doRunToShell() {
   if (ui.running) return;
+  invalidateLessonProgress();
   setRunning(true);
   setStatus("running to shell", "accent");
   try {
@@ -1189,6 +1199,25 @@ function lessonStateFor(lessonId, stepId) {
   return ui.lessonState[lessonId][stepId];
 }
 
+function invalidateLessonProgress(context = null) {
+  ui.lessonEpoch++;
+  ui.lessonState = {};
+  ui.lessonEvidence = {};
+  ui.lastVerifiedStop = null;
+  if (context?.store) {
+    for (const key of Object.keys(context.store)) delete context.store[key];
+    ui.lessonEvidence[context.lessonId] = context.store;
+    context.epoch = ui.lessonEpoch;
+  }
+}
+
+function assertLessonActionCurrent(context) {
+  if (context.client !== ui.client || context.epoch !== ui.lessonEpoch ||
+      context.generation !== ui.client?.generation) {
+    throw new Error("Lesson action became stale after reset or worker replacement; restart the lesson action.");
+  }
+}
+
 function renderGuided(body) {
   const wrap = h("div", {});
   wrap.append(h("h3", { text: "Guided investigations" }));
@@ -1204,12 +1233,30 @@ function renderGuided(body) {
     text: "Return to last verified stop",
     onclick: async () => {
       const target = ui.lastVerifiedStop;
-      if (!target) { toast("No verified stop yet"); return; }
+      const client = ui.client;
+      const epoch = ui.lessonEpoch;
+      const generation = client?.generation;
+      if (!target || target.epoch !== epoch || target.generation !== generation) {
+        ui.lastVerifiedStop = null;
+        toast("No verified stop yet; reset or restart cleared stale lesson state");
+        return;
+      }
       try {
-        await ui.client.call("seek", { position: target });
-        ui.outputText.reset(); await syncOutputFromWorker(); await refreshSnapshot();
-        toast(`Returned to last verified stop ${target}`);
-      } catch (e) { toast(e.message, 5000); }
+        if (client !== ui.client || epoch !== ui.lessonEpoch || generation !== client.generation) {
+          toast("Verified stop expired after reset or worker replacement; restart the lesson");
+          return;
+        }
+        await client.call("seek", { position: target.position });
+        if (client !== ui.client || epoch !== ui.lessonEpoch || generation !== client.generation) return;
+        ui.outputText.reset();
+        await syncOutputFromWorker();
+        if (client !== ui.client || epoch !== ui.lessonEpoch || generation !== client.generation) return;
+        await refreshSnapshot();
+        if (client !== ui.client || epoch !== ui.lessonEpoch || generation !== client.generation) return;
+        toast(`Returned to last verified stop ${target.position}`);
+      } catch (e) {
+        if (client === ui.client && epoch === ui.lessonEpoch && generation === client.generation) toast(e.message, 5000);
+      }
     },
   });
   wrap.append(h("div", { class: "field" }, h("label", { text: "Investigation:" }), sel, returnBtn));
@@ -1230,17 +1277,24 @@ function renderGuided(body) {
     for (const action of step.actions || []) {
       const btn = h("button", { class: "btn small", text: action.label, onclick: async () => {
         ui.lessonState[lesson.id].activeIndex = idx;
+        const context = { client: ui.client, generation: ui.client.generation, epoch: ui.lessonEpoch, lessonId: lesson.id };
         btn.disabled = true;
         try {
-          const res = await runLessonAction(lesson, step, action);
-          await checkAndRenderLessonStep(lesson, step, body);
+          const res = await runLessonAction(lesson, step, action, context);
+          assertLessonActionCurrent(context);
+          await checkAndRenderLessonStep(lesson, step, body, context);
+          assertLessonActionCurrent(context);
           const current = lessonStateFor(lesson.id, step.id);
           if (current.done) {
             if (res?.toast) toast(res.toast, 4000);
           } else {
             toast(`Unmet condition: ${current.message || "the action did not satisfy this step's evidence predicate"}`, 6000);
           }
-        } catch (e) { toast(`Action failed: ${e.message}`, 6000); }
+        } catch (e) {
+          if (context.client === ui.client && context.epoch === ui.lessonEpoch && context.generation === ui.client.generation) {
+            toast(`Action failed: ${e.message}`, 6000);
+          }
+        }
         finally { btn.disabled = false; }
       }});
       actions.append(btn);
@@ -1261,31 +1315,45 @@ function renderGuided(body) {
   body.replaceChildren(wrap);
 }
 
-async function checkAndRenderLessonStep(lesson, step, body) {
+async function checkAndRenderLessonStep(lesson, step, body, context) {
+  assertLessonActionCurrent(context);
   const st = lessonStateFor(lesson.id, step.id);
-  const res = await evaluateLessonPredicate(lesson, step);
+  let res = await evaluateLessonPredicate(lesson, step);
+  assertLessonActionCurrent(context);
+  await refreshSnapshot({ refreshInspector: false });
+  assertLessonActionCurrent(context);
+  if (res.met && res.evidence?.position !== ui.snapshot?.cpu?.position?.cycles) {
+    res = { met: false, message: "The current UI stop moved after predicate evaluation; return to the observed boundary or rerun this bounded action.", evidence: { ...(res.evidence || {}), renderedPosition: ui.snapshot?.cpu?.position?.cycles } };
+  }
   st.done = !!res.met;
   st.evidence = res.evidence || null;
   st.message = res.met ? "Predicate met by live recorded evidence. " + (res.message || "") : "Unmet predicate: " + (res.message || "required evidence is not present at the current stop. Explore or restart the bounded action.");
   if (st.done) {
-    ui.lastVerifiedStop = ui.snapshot?.cpu?.position?.cycles;
+    ui.lastVerifiedStop = { position: res.evidence.position, generation: context.generation, epoch: context.epoch };
     // Mark previous/next active index.
     const idx = lesson.steps.indexOf(step);
     ui.lessonState[lesson.id].activeIndex = Math.min(lesson.steps.length - 1, idx + 1);
   }
-  await refreshSnapshot({ refreshInspector: false });
   renderGuided(body);
 }
 
-async function ensureAtShellPrompt() {
+async function ensureAtShellPrompt(context = null) {
   const snap = await ui.client.call("inspect", { kind: "snapshot", eventLimit: 1 });
   const out = await ui.client.call("inspect", { kind: "output" });
   const text = new TextDecoder().decode(hexToBytes(out.bytesHex));
   if (text.includes("$ ") && snap.cpu.stop?.reason !== "reset") return true;
   // Explicitly boot to shell as part of this bounded action.
-  await ui.client.call("reset", { confirmed: true });
+  if (context) assertLessonActionCurrent(context);
+  invalidateLessonProgress(context);
+  const client = ui.client;
+  await client.call("reset", { confirmed: true });
+  if (context) {
+    if (client !== ui.client || context.epoch !== ui.lessonEpoch) throw new Error("Shell preparation was interrupted by reset or worker replacement.");
+    context.generation = client.generation;
+  }
   ui.outputText.reset(); ui.outputText.render($("#terminal"));
-  const res = await ui.client.call("boot", { mode: "shell", budget: 800000000n }, { timeoutMs: 180000 });
+  const res = await client.call("boot", { mode: "shell", budget: 800000000n }, { timeoutMs: 180000 });
+  if (context) assertLessonActionCurrent(context);
   await syncOutputFromWorker();
   await refreshSnapshot();
   return !!res.promptSeen;
@@ -1334,19 +1402,24 @@ async function setBreakpointsAndRun(addresses, runOpts = {}) {
   return await ui.client.call("run", { budget: runOpts.budget ?? 900000000n, ...runOpts }, { timeoutMs: 180000 });
 }
 
-async function runLessonAction(lesson, step, action) {
+async function runLessonAction(lesson, step, action, context) {
+  assertLessonActionCurrent(context);
   const id = `${lesson.id}.${step.id}`;
   const store = (ui.lessonEvidence[lesson.id] ||= {});
+  context.lessonId = lesson.id;
+  context.store = store;
   const actions = actionHandlers;
   if (!actions[action.kind]) throw new Error(`unsupported lesson action ${action.kind}`);
-  const res = await actions[action.kind]({ lesson, step, action, store, id });
+  const res = await actions[action.kind]({ lesson, step, action, store, id, context });
+  assertLessonActionCurrent(context);
   await syncOutputFromWorker();
+  assertLessonActionCurrent(context);
   return res || {};
 }
 
 const actionHandlers = {
-  async resetEntry() {
-    await doResetFromUI(true);
+  async resetEntry({ context }) {
+    await doResetFromUI(true, context);
     return { toast: "Paused at _entry" };
   },
   async runToBreakpoint({ action, store, id }) {
@@ -1395,9 +1468,9 @@ const actionHandlers = {
     store[id] = { stop: res };
     return {};
   },
-  async prepareB2({ action, store, id }) {
+  async prepareB2({ action, store, id, context }) {
     // B: submit echo hello and stop at echo entry
-    const atShell = await ensureAtShellPrompt();
+    const atShell = await ensureAtShellPrompt(context);
     const snapBefore = await ui.client.call("inspect", { kind: "processes" });
     const sh = snapBefore.active.find((p) => p.name === "sh");
     store.shellPid = sh?.pid ?? null;
@@ -1524,7 +1597,7 @@ const actionHandlers = {
     store[id] = { returnPc, stop: res, a0: cpu.registers[10].value, position: cpu.position };
     return { toast: "Replayed write to return PC" };
   },
-  async prepareC1({ action, store, id }) {
+  async prepareC1({ action, store, id, context }) {
     const manifest = await fetch("./assets/manifest.json", { cache: "no-store" }).then((r) => {
       if (!r.ok) throw new Error(`Fixture gate unavailable (HTTP ${r.status}); rebuild assets and restart.`);
       return r.json();
@@ -1547,7 +1620,7 @@ const actionHandlers = {
     if (await digest(kernel) !== fixture.kernelSha256 || await digest(disk) !== fixture.diskSha256 || await digest(log) !== fixture.logSha256) {
       throw new Error("Native lazy_alloc fixture digest mismatch (stale/corrupt evidence). Rebuild and restart.");
     }
-    const ok = await ensureAtShellPrompt();
+    const ok = await ensureAtShellPrompt(context);
     store.c1ShellReady = ok;
     await ui.client.call("breakpoint", { action: "clear-all" });
     await ui.client.call("breakpoint", { addr: fixture.referenceFault.sepc, image: "usertests" });
@@ -1619,22 +1692,23 @@ const actionHandlers = {
     const a5 = cpu.registers.find(r => r.abi === "a5")?.value;
     if (step.reason !== "retired" || val !== BigInt(a5).toString(16)) throw new Error("Retried store did not retire with its original a5 value; restart investigation C.");
     store[id] = { stop: res, pid: cpu.currentProcess.pid, pc: cpu.pc, registers: regs, walk: walk.walk, step, stored: `0x${val}`,
-      originalRegisters: original, vmfault: { entry: vmfaultEntry, entryRa: returnPc, returnPc: returnedCpu.pc, returnA0: pa, returnStop, entryStop } };
+      storedBytesHex: mem.bytesHex, originalRegisters: original,
+      vmfault: { entry: vmfaultEntry, entryRa: returnPc, returnPc: returnedCpu.pc, returnA0: pa, returnStop, entryStop } };
     return { toast: "vmfault returned its mapped PA; original process/registers retried and store retired" };
   },
   async finishC3({ action, store, id }) {
     await ui.client.call("trapFilter", { clear: true });
     await ui.client.call("breakpoint", { action: "clear-all" });
-    const res = await ui.client.call("run", { budget: 500000000n, untilOutput: "test lazy_alloc: OK" }, { timeoutMs: 240000 });
+    const res = await ui.client.call("run", { budget: 500000000n, untilOutput: "test lazy_alloc: OK", confirmBranch: true }, { timeoutMs: 240000 });
     if (!(await outputTextLive()).includes("test lazy_alloc: OK")) {
-      await ui.client.call("run", { budget: 500000000n, untilOutput: "test lazy_alloc: OK" }, { timeoutMs: 240000 });
+      await ui.client.call("run", { budget: 500000000n, untilOutput: "test lazy_alloc: OK", confirmBranch: true }, { timeoutMs: 240000 });
     }
     await refreshSnapshot();
     store[id] = { stop: res };
     return {};
   },
-  async compareC4({ action, store, id }) {
-    const ready = await ensureAtShellPrompt();
+  async compareC4({ action, store, id, context }) {
+    const ready = await ensureAtShellPrompt(context);
     if (!ready) throw new Error("Could not reach a real shell prompt; reset and restart investigation C.");
     await ui.client.call("trapFilter", { clear: true });
     await ui.client.call("breakpoint", { action: "clear-all" });
@@ -1707,8 +1781,8 @@ const actionHandlers = {
     };
     return { toast: `Restored ${target} and replayed to ${cpu.position.cycles}` };
   },
-  async prepareD1({ action, store, id }) {
-    await ensureAtShellPrompt();
+  async prepareD1({ action, store, id, context }) {
+    await ensureAtShellPrompt(context);
     await ui.client.call("trapFilter", { cause: "8", privMask: 1 });
     await ui.client.call("breakpoint", { action: "clear-all" });
     const blockingSyms = ["sleep_prepare", "sleep", "sched", "swtch"];
@@ -1771,8 +1845,8 @@ const actionHandlers = {
     store[id] = { syscalls, processObs: processObs.slice(-120), blocking, pipes, outputDone };
     return { toast: `Observed ${syscalls.length} syscalls, blocking hits: ${blocking.map((b) => b.name).join(",") || "none"}` };
   },
-  async prepareE1({ action, store, id }) {
-    await ensureAtShellPrompt();
+  async prepareE1({ action, store, id, context }) {
+    await ensureAtShellPrompt(context);
     const src = ui.meta.sources["kernel/log.c"] || "";
     const lines = src.split("\n");
     const whLineStart = lines.findIndex((l) => l.includes("write_head(void)")) + 1;
@@ -2018,9 +2092,10 @@ const lessonPredicates = {
     const paMatches = rec.vmfault?.returnA0 === rec.walk?.physicalPage;
     const stored = rec.stored && rec.registers?.find(r => r[0] === "a5")?.[1] === rec.stored;
     const retired = rec.step?.reason === "retired";
-    return met(mapped && same && sameRegisters && returned && paMatches && stored && retired,
-      mapped && same && sameRegisters && returned && paMatches && stored && retired ? "Observed vmfault entry and its actual return boundary; returned a0 matches the installed physical page. Original registers/process retried at the same PC and the store retired with its value." : "Retry evidence incomplete: require same-process vmfault entry/return, returned PA matching installed mapping, unchanged original registers, and retired store. Reset and restart C after divergence/budget stop.",
-      { firstFaultVa: store.c1FaultVa, originalRegisters: store.c1OriginalRegisters, retry: { pid: rec.pid, pc: rec.pc, registers: rec.registers, flags, vmfault: rec.vmfault, step: rec.step, stored: rec.stored }, livePcAfterStep: cpu.pc });
+    const atRetiredPosition = rec.step?.position?.cycles === cpu.position.cycles;
+    return met(mapped && same && sameRegisters && returned && paMatches && stored && retired && atRetiredPosition,
+      mapped && same && sameRegisters && returned && paMatches && stored && retired && atRetiredPosition ? "Observed vmfault entry and its actual return boundary; returned a0 matches the installed physical page. Original registers/process retried at the same PC and the store retired with its value." : "Retry evidence incomplete: require same-process vmfault entry/return, returned PA matching installed mapping, unchanged original registers, and retired store at the current UI position. Reset and restart C after divergence/budget stop.",
+      { firstFaultVa: store.c1FaultVa, originalRegisters: store.c1OriginalRegisters, retry: { pid: rec.pid, pc: rec.pc, registers: rec.registers, flags, vmfault: rec.vmfault, step: rec.step, stored: rec.stored, storedBytesHex: rec.storedBytesHex }, livePcAfterStep: cpu.pc });
   },
   async "C3"({ out, met }) {
     return met(out.includes("test lazy_alloc: OK"), "Expected usertests lazy_alloc to print test lazy_alloc: OK.", { tail: out.slice(-300) });
@@ -2155,6 +2230,7 @@ function setupEvents() {
 }
 
 async function restartWorker() {
+  invalidateLessonProgress();
   if (ui.running) { try { await ui.client.call("pause", {}, { timeoutMs: 5000 }); } catch {} }
   ui.client.terminate();
   ui.client = new WorkerClient();
