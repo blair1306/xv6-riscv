@@ -1,0 +1,10 @@
+{
+  "name": "xv6 Internals Lab",
+  "short_name": "xv6 Lab",
+  "description": "Browser-based single-hart xv6 workbench with deterministic execution, debugging, memory translation, and guided investigations.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f7f7f5",
+  "theme_color": "#1f5eff"
+}

@@ -1,0 +1,13 @@
+{
+  "name": "xv6-lab-browser-boot-gate",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:boot": "node boot-gate.mjs",
+    "test:lazy-alloc": "node lazy-alloc.mjs",
+    "test:lazy-alloc-guided": "node lazy-alloc-guided.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.58.2"
+  }
+}

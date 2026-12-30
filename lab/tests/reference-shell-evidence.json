@@ -1,0 +1,134 @@
+{
+  "buildId": "be38820fc8257f02817775c049117e515658be0463a023438a07816ac6d3ca9f",
+  "artifactDigests": {
+    "disk": "dbdf6f9a7cefba874b7238c0ddf59c621b009df60dc891a605eeabe848765341",
+    "kernel": "6ca1c72e9f967b3e00973415270f373e15c3b3f233662e7f0757a3b2a3d4246b",
+    "metadata": "092b3f8b94b273e6531545d0745e34945dda662845afde239d156a54ac47b09d"
+  },
+  "browser": {
+    "version": "159.0.8154.112",
+    "executable": "/usr/bin/google-chrome",
+    "results": [
+      {
+        "label": "boot",
+        "raw": "\nxv6 kernel is booting\n\ninit: starting sh\n$ ",
+        "stop": "idle",
+        "normalized": "\nxv6 kernel is booting\n\ninit: starting sh\n$ "
+      },
+      {
+        "label": "echo",
+        "raw": "echo hello\nhello\n$ ",
+        "stop": "idle",
+        "normalized": "echo hello\nhello\n$ "
+      },
+      {
+        "label": "ls",
+        "raw": "ls\n.              1 1 1024\n..             1 1 1024\nREADME         2 2 2441\ncat            2 3 35344\necho           2 4 34256\nforktest       2 5 17344\ngrep           2 6 42696\ninit           2 7 34728\nkill           2 8 34192\nln             2 9 34008\nls             2 10 41480\nmkdir          2 11 34232\nrm             2 12 34224\nsh             2 13 56072\nstressfs       2 14 35104\nusertests      2 15 206848\ngrind          2 16 50248\nwc             2 17 36224\nzombie         2 18 33600\nlogstress      2 19 36144\nforphan        2 20 35048\ndorphan        2 21 34512\nsync           2 22 33664\nconsole        3 23 0\n$ ",
+        "stop": "idle",
+        "normalized": "ls\n.              1 1 1024\n..             1 1 1024\nREADME         2 2 2441\ncat            2 3 35344\necho           2 4 34256\nforktest       2 5 17344\ngrep           2 6 42696\ninit           2 7 34728\nkill           2 8 34192\nln             2 9 34008\nls             2 10 41480\nmkdir          2 11 34232\nrm             2 12 34224\nsh             2 13 56072\nstressfs       2 14 35104\nusertests      2 15 206848\ngrind          2 16 50248\nwc             2 17 36224\nzombie         2 18 33600\nlogstress      2 19 36144\nforphan        2 20 35048\ndorphan        2 21 34512\nsync           2 22 33664\nconsole        3 23 0\n$ "
+      },
+      {
+        "label": "pipe",
+        "raw": "echo hello | wc\n1 1 6 \n$ ",
+        "stop": "idle",
+        "normalized": "echo hello | wc\n1 1 6 \n$ "
+      },
+      {
+        "label": "redirect",
+        "raw": "echo hello > note\n$ ",
+        "stop": "idle",
+        "normalized": "echo hello > note\n$ "
+      },
+      {
+        "label": "readback",
+        "raw": "cat note\nhello\n$ ",
+        "stop": "idle",
+        "normalized": "cat note\nhello\n$ "
+      }
+    ]
+  },
+  "native": {
+    "command": "qemu-system-riscv64 -machine virt -bios none -kernel /home/zhen/workspace/xv6-riscv/lab/build/artifacts/kernel -m 128M -smp 1 -nographic -monitor none -serial stdio -global virtio-mmio.force-legacy=false -drive file=/tmp/opencode/reference-shell-578920/native-fresh.img,if=none,format=raw,id=x0 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0",
+    "freshDiskSha256": "dbdf6f9a7cefba874b7238c0ddf59c621b009df60dc891a605eeabe848765341",
+    "results": [
+      {
+        "label": "boot",
+        "raw": "\nxv6 kernel is booting\n\ninit: starting sh\n$ ",
+        "normalized": "\nxv6 kernel is booting\n\ninit: starting sh\n$ ",
+        "stop": "shell prompt after kernel banner/init startup"
+      },
+      {
+        "label": "echo",
+        "raw": "echo hello\nhello\n$ ",
+        "normalized": "echo hello\nhello\n$ ",
+        "stop": "fresh shell prompt after command completion"
+      },
+      {
+        "label": "ls",
+        "raw": "ls\n.              1 1 1024\n..             1 1 1024\nREADME         2 2 2441\ncat            2 3 35344\necho           2 4 34256\nforktest       2 5 17344\ngrep           2 6 42696\ninit           2 7 34728\nkill           2 8 34192\nln             2 9 34008\nls             2 10 41480\nmkdir          2 11 34232\nrm             2 12 34224\nsh             2 13 56072\nstressfs       2 14 35104\nusertests      2 15 206848\ngrind          2 16 50248\nwc             2 17 36224\nzombie         2 18 33600\nlogstress      2 19 36144\nforphan        2 20 35048\ndorphan        2 21 34512\nsync           2 22 33664\nconsole        3 23 0\n$ ",
+        "normalized": "ls\n.              1 1 1024\n..             1 1 1024\nREADME         2 2 2441\ncat            2 3 35344\necho           2 4 34256\nforktest       2 5 17344\ngrep           2 6 42696\ninit           2 7 34728\nkill           2 8 34192\nln             2 9 34008\nls             2 10 41480\nmkdir          2 11 34232\nrm             2 12 34224\nsh             2 13 56072\nstressfs       2 14 35104\nusertests      2 15 206848\ngrind          2 16 50248\nwc             2 17 36224\nzombie         2 18 33600\nlogstress      2 19 36144\nforphan        2 20 35048\ndorphan        2 21 34512\nsync           2 22 33664\nconsole        3 23 0\n$ ",
+        "stop": "fresh shell prompt after command completion"
+      },
+      {
+        "label": "pipe",
+        "raw": "echo hello | wc\n1 1 6 \n$ ",
+        "normalized": "echo hello | wc\n1 1 6 \n$ ",
+        "stop": "fresh shell prompt after command completion"
+      },
+      {
+        "label": "redirect",
+        "raw": "echo hello > note\n$ ",
+        "normalized": "echo hello > note\n$ ",
+        "stop": "fresh shell prompt after command completion"
+      },
+      {
+        "label": "readback",
+        "raw": "cat note\nhello\n$ ",
+        "normalized": "cat note\nhello\n$ ",
+        "stop": "fresh shell prompt after command completion"
+      }
+    ]
+  },
+  "comparisons": [
+    {
+      "label": "echo",
+      "normalizedEqual": true,
+      "nativeBytesHex": "6563686f2068656c6c6f0a68656c6c6f0a2420",
+      "browserBytesHex": "6563686f2068656c6c6f0a68656c6c6f0a2420",
+      "nativeStop": "fresh shell prompt",
+      "browserStop": "idle"
+    },
+    {
+      "label": "ls",
+      "normalizedEqual": true,
+      "nativeBytesHex": "6c730a2e202020202020202020202020202031203120313032340a2e2e2020202020202020202020202031203120313032340a524541444d4520202020202020202032203220323434310a6361742020202020202020202020203220332033353334340a6563686f20202020202020202020203220342033343235360a666f726b74657374202020202020203220352031373334340a6772657020202020202020202020203220362034323639360a696e697420202020202020202020203220372033343732380a6b696c6c20202020202020202020203220382033343139320a6c6e202020202020202020202020203220392033343030380a6c7320202020202020202020202020322031302034313438300a6d6b64697220202020202020202020322031312033343233320a726d20202020202020202020202020322031322033343232340a736820202020202020202020202020322031332035363037320a737472657373667320202020202020322031342033353130340a75736572746573747320202020202032203135203230363834380a6772696e6420202020202020202020322031362035303234380a776320202020202020202020202020322031372033363232340a7a6f6d626965202020202020202020322031382033333630300a6c6f67737472657373202020202020322031392033363134340a666f727068616e2020202020202020322032302033353034380a646f727068616e2020202020202020322032312033343531320a73796e632020202020202020202020322032322033333636340a636f6e736f6c6520202020202020203320323320300a2420",
+      "browserBytesHex": "6c730a2e202020202020202020202020202031203120313032340a2e2e2020202020202020202020202031203120313032340a524541444d4520202020202020202032203220323434310a6361742020202020202020202020203220332033353334340a6563686f20202020202020202020203220342033343235360a666f726b74657374202020202020203220352031373334340a6772657020202020202020202020203220362034323639360a696e697420202020202020202020203220372033343732380a6b696c6c20202020202020202020203220382033343139320a6c6e202020202020202020202020203220392033343030380a6c7320202020202020202020202020322031302034313438300a6d6b64697220202020202020202020322031312033343233320a726d20202020202020202020202020322031322033343232340a736820202020202020202020202020322031332035363037320a737472657373667320202020202020322031342033353130340a75736572746573747320202020202032203135203230363834380a6772696e6420202020202020202020322031362035303234380a776320202020202020202020202020322031372033363232340a7a6f6d626965202020202020202020322031382033333630300a6c6f67737472657373202020202020322031392033363134340a666f727068616e2020202020202020322032302033353034380a646f727068616e2020202020202020322032312033343531320a73796e632020202020202020202020322032322033333636340a636f6e736f6c6520202020202020203320323320300a2420",
+      "nativeStop": "fresh shell prompt",
+      "browserStop": "idle"
+    },
+    {
+      "label": "pipe",
+      "normalizedEqual": true,
+      "nativeBytesHex": "6563686f2068656c6c6f207c2077630a3120312036200a2420",
+      "browserBytesHex": "6563686f2068656c6c6f207c2077630a3120312036200a2420",
+      "nativeStop": "fresh shell prompt",
+      "browserStop": "idle"
+    },
+    {
+      "label": "redirect",
+      "normalizedEqual": true,
+      "nativeBytesHex": "6563686f2068656c6c6f203e206e6f74650a2420",
+      "browserBytesHex": "6563686f2068656c6c6f203e206e6f74650a2420",
+      "nativeStop": "fresh shell prompt",
+      "browserStop": "idle"
+    },
+    {
+      "label": "readback",
+      "normalizedEqual": true,
+      "nativeBytesHex": "636174206e6f74650a68656c6c6f0a2420",
+      "browserBytesHex": "636174206e6f74650a68656c6c6f0a2420",
+      "nativeStop": "fresh shell prompt",
+      "browserStop": "idle"
+    }
+  ]
+}

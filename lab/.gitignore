@@ -1,0 +1,6 @@
+/.worktrees/
+/build/
+/public/assets/
+/public/worker/
+__pycache__/
+*.pyc
