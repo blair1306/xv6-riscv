@@ -1,9 +1,9 @@
 {
-  "buildId": "be38820fc8257f02817775c049117e515658be0463a023438a07816ac6d3ca9f",
+  "buildId": "4c438a43fd44f47353c8e2d0f6f23925b4a0d8a910c9513131ac2ae1a4bc0389",
   "artifactDigests": {
     "disk": "dbdf6f9a7cefba874b7238c0ddf59c621b009df60dc891a605eeabe848765341",
     "kernel": "6ca1c72e9f967b3e00973415270f373e15c3b3f233662e7f0757a3b2a3d4246b",
-    "metadata": "092b3f8b94b273e6531545d0745e34945dda662845afde239d156a54ac47b09d"
+    "metadata": "9e2f38b2f9885977907c586fded4e29db736d391c1b3c45a7b07ae5b40373669"
   },
   "browser": {
     "version": "159.0.8154.112",
@@ -48,8 +48,25 @@
     ]
   },
   "native": {
-    "command": "qemu-system-riscv64 -machine virt -bios none -kernel /home/zhen/workspace/xv6-riscv/lab/build/artifacts/kernel -m 128M -smp 1 -nographic -monitor none -serial stdio -global virtio-mmio.force-legacy=false -drive file=/tmp/opencode/reference-shell-578920/native-fresh.img,if=none,format=raw,id=x0 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0",
+    "command": "qemu-system-riscv64 -machine virt -bios none -kernel /home/zhen/workspace/xv6-riscv/lab/build/artifacts/kernel -m 128M -smp 1 -nographic -monitor none -serial stdio -global virtio-mmio.force-legacy=false -drive file=/tmp/opencode/reference-shell-597310/native-fresh.img,if=none,format=raw,id=x0 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0",
     "freshDiskSha256": "dbdf6f9a7cefba874b7238c0ddf59c621b009df60dc891a605eeabe848765341",
+    "kernelElf": {
+      "path": "lab/build/artifacts/kernel",
+      "sha256": "d58ac08e0072cf8ac801006917a89d2ccb794aedb9397070a80a9fe57542f9fb",
+      "bytes": 275696,
+      "loadBase": "0x80000000",
+      "loadableBytes": 144936,
+      "loadableSha256": "6ca1c72e9f967b3e00973415270f373e15c3b3f233662e7f0757a3b2a3d4246b",
+      "segments": [
+        {
+          "index": 1,
+          "paddr": 2147483648,
+          "fileOffset": 4096,
+          "filesz": 41712,
+          "memsz": 144936
+        }
+      ]
+    },
     "results": [
       {
         "label": "boot",
@@ -89,7 +106,20 @@
       }
     ]
   },
+  "negativeChecks": {
+    "bootMismatchRejected": true,
+    "elfLoadImageMismatchRejected": true,
+    "method": "in-memory altered boot text and copied PT_LOAD image; source artifacts unchanged"
+  },
   "comparisons": [
+    {
+      "label": "boot",
+      "normalizedEqual": true,
+      "nativeBytesHex": "0a787636206b65726e656c20697320626f6f74696e670a0a696e69743a207374617274696e672073680a2420",
+      "browserBytesHex": "0a787636206b65726e656c20697320626f6f74696e670a0a696e69743a207374617274696e672073680a2420",
+      "nativeStop": "fresh shell prompt",
+      "browserStop": "idle"
+    },
     {
       "label": "echo",
       "normalizedEqual": true,

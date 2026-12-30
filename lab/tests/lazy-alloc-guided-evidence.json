@@ -1,6 +1,7 @@
 {
-  "buildId": "be38820fc8257f02817775c049117e515658be0463a023438a07816ac6d3ca9f",
+  "buildId": "4c438a43fd44f47353c8e2d0f6f23925b4a0d8a910c9513131ac2ae1a4bc0389",
   "browser": "159.0.8154.112",
+  "port": 40183,
   "negativeGate": {
     "message": "Action failed: Native lazy_alloc fixture is absent, failed, or stale for these artifacts. Rebuild and verify native QEMU evidence, then restart the lesson.",
     "outcome": "failed fixture rejected before guest execution"
@@ -150,7 +151,7 @@
           "pa": null,
           "note": "invalid PTE at level 0"
         },
-        "fixtureBuild": "be38820fc8257f02817775c049117e515658be0463a023438a07816ac6d3ca9f"
+        "fixtureBuild": "4c438a43fd44f47353c8e2d0f6f23925b4a0d8a910c9513131ac2ae1a4bc0389"
       }
     },
     {
@@ -635,7 +636,8 @@
               "attempts": "0x67a10adf"
             }
           },
-          "stored": "0x15000"
+          "stored": "0x15000",
+          "storedBytesHex": "0050010000000000"
         },
         "livePcAfterStep": "0x4b08"
       }
@@ -779,5 +781,19 @@
         "sourceContract": "MAXVAplus forks, stores at MAXVA, waits, and requires xstatus == -1 (user/usertests.c:2242-2258)"
       }
     }
-  ]
+  ],
+  "regression": {
+    "c2Position": "0x680d6a89",
+    "advancedLabel": "position 1745709706 ticks · retired 1738573313 · paused",
+    "returnedLabel": "position 1745709705 ticks · retired 1738573312 · history (read-only)",
+    "storedBytesHex": "0050010000000000",
+    "returnedBytesHex": "0050010000000000",
+    "returnedStoredValue": "0x15000",
+    "returnedBytesMatchStored": true,
+    "storedValue": "0x15000",
+    "resetClearedLessonEvidence": true,
+    "obsoleteSeekBlockedAfterReset": true,
+    "inFlightActionInvalidatedOnWorkerReplacement": true,
+    "obsoleteSeekBlockedAfterWorkerReplacement": true
+  }
 }
