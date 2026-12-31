@@ -221,3 +221,15 @@ UI boot-generation failures as SPEC-GAP findings rather than hiding them.
 Offline coverage waits for the versioned service-worker cache, then reloads and
 boots with the network disabled before confirming online reload recovery.
 For the complementary manual checklist, see [`manual-walkthrough.md`](manual-walkthrough.md).
+
+## Guided byte-journey investigation B
+
+Run `node lab/tests/byte-journey.mjs <repo>/lab/public` in real Chromium. The
+runner drives every B1–B5 guided action and checks the retained predicate JSON:
+child-vs-shell identity, write-stub arguments and `hello` bytes, trap state and
+saved `epc + 4`, the observed kernel write path and post-`sret` count, seek/replay
+identity, and the distinct newline write. After B4 it opens Traps & calls and
+checks the four aligned byte-stage columns against live memory, UART event, and
+raw output evidence. Kernel-copy bytes are sampled at `uartwrite` entry; any
+unavailable stage is reported rather than fabricated. Run twice for the required
+repeatability check; this is bounded evidence for the current build/browser.
