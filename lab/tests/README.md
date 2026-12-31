@@ -233,3 +233,15 @@ checks the four aligned byte-stage columns against live memory, UART event, and
 raw output evidence. Kernel-copy bytes are sampled at `uartwrite` entry; any
 unavailable stage is reported rather than fabricated. Run twice for the required
 repeatability check; this is bounded evidence for the current build/browser.
+
+## Machine correctness smoke coverage (SPEC §7)
+
+Requires gdb-multiarch (or set GDB_MULTIARCH) and qemu-system-riscv64.
+Run `node lab/tests/machine-correctness.mjs` after `python3 lab/build.py`.
+The bounded runner compares single-hart QEMU/GDB and browser-worker stops at
+kernel entry, `main`, a compressed instruction, an atomic swap, and a timer
+trap entry, including selected registers and memory windows. It also records
+explicit NOT-COVERED items: PTE faults reference the native lazy_alloc fixture;
+trap return, timer wakeup, PLIC claim/completion, and disk DMA are not duplicated
+by this smoke runner. This is a practical comparison subset, not full SPEC §7
+coverage.
