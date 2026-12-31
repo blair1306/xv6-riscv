@@ -208,3 +208,16 @@ and clicks the real “Restart from clean image” action; it checks the recover
 build label and paused guest state. Denied-storage verifies graceful in-memory degradation with a visible notice. Unresponsive guest is
 NOT-COVERED: no safe deterministic guest hang trigger is exposed. Canceled
 seeks are covered by `seek-rollback.mjs`; this runner intentionally omits them.
+
+## Browser experience smoke coverage (SPEC §7)
+
+Run `node browser-experience.mjs` for keyboard desktop, touch layout, themes,
+zoom-layout stress, reduced motion, and offline reload checks in real Chromium.
+The keyboard scenario records the actual focus path; touch/theme/zoom/motion and
+offline scenarios retain computed styles, layout, cache evidence, and screenshots.
+Headless Playwright cannot set browser-chrome zoom, so CSS zoom plus device scale
+is reported honestly and true zoom remains NOT-COVERED. The current runner records
+UI boot-generation failures as SPEC-GAP findings rather than hiding them.
+Offline coverage waits for the versioned service-worker cache, then reloads and
+boots with the network disabled before confirming online reload recovery.
+For the complementary manual checklist, see [`manual-walkthrough.md`](manual-walkthrough.md).
