@@ -194,3 +194,17 @@ bounded-capture samples as per-PID state lanes, with hart-0 ownership markers
 and click-to-seek segments. Its panel states that only observed boundaries are
 shown and missing intervals are not reconstructed; lane continuity is not
 inferred between samples.
+
+## Resilience smoke coverage (SPEC §7)
+
+Run `node lab/tests/resilience.mjs <repo>/lab/public` to exercise missing kernel/WASM assets, stale metadata,
+denied browser storage, and worker failure/recovery in fresh browser pages.
+Each test serves a private temporary copy of `lab/public`; tampering never
+changes the checked-in public bundle. Asset/metadata failures are observed up
+to 60 seconds with a 500 ms poll, and the summary includes visible surface text,
+console/page errors, observation duration, and an end-of-observation screenshot.
+The worker case serves an invalid worker module, then swaps in the clean module
+and clicks the real “Restart from clean image” action; it checks the recovered
+build label and paused guest state. Denied-storage verifies graceful in-memory degradation with a visible notice. Unresponsive guest is
+NOT-COVERED: no safe deterministic guest hang trigger is exposed. Canceled
+seeks are covered by `seek-rollback.mjs`; this runner intentionally omits them.

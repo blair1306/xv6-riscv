@@ -205,6 +205,14 @@ const ui = {
   workerGeneration: 0,
   schedulerSamples: [],
   schedulerCaptureStartedAt: null,
+  previousCpuValues: null,
+  previousCpuPosition: null,
+  cpuChanges: {},
+  cpuChangeClient: null,
+  cpuChangeGeneration: null,
+  cpuChangeClearPending: false,
+  storageUnavailable: false,
+  storageNoticeShown: false,
 };
 
 function toast(text, ms = 3000) {
@@ -272,6 +280,7 @@ async function syncOutputFromWorker() {
 async function refreshSnapshot({ preserveSourceSelection = true, refreshInspector = true } = {}) {
   const snap = await ui.client.call("inspect", { kind: "snapshot", eventLimit: 100 });
   ui.snapshot = snap;
+  updateCpuChangeComparison(snap);
   if (ui.inspectorTab === "processes" && !ui.running) await captureSchedulerSample(snap);
   ui.queuedBytesLocal = null;
   ui.workerGeneration = ui.client.generation;
@@ -307,8 +316,59 @@ async function captureSchedulerSample(snap = ui.snapshot) {
   catch (e) { ui.schedulerSampleError = e.message; }
 }
 
+function cpuStopValues(cpu) {
+  const values = {};
+  for (const r of cpu.registers || []) values[`reg.${r.abi}`] = String(r.value);
+  const visit = (prefix, value) => {
+    if (value === undefined) return;
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      values[prefix] = JSON.stringify(value);
+      for (const [key, child] of Object.entries(value)) visit(`${prefix}.${key}`, child);
+    } else values[prefix] = String(value);
+  };
+  visit("csr", cpu.csrs);
+  visit("tf", cpu.currentProcess?.trapframe);
+  visit("ctx", cpu.currentProcess?.savedContext);
+  return values;
+}
+
+function updateCpuChangeComparison(snap) {
+  const cpu = snap.cpu;
+  const position = cpu.position?.cycles ?? null;
+  const generation = ui.client?.generation ?? 0;
+  const discontinuity = ui.cpuChangeClearPending || ui.cpuChangeClient !== ui.client ||
+    ui.cpuChangeGeneration !== generation || ["reset", "restore"].includes(cpu.stop?.reason);
+  if (discontinuity || ui.previousCpuValues == null) {
+    ui.cpuChanges = {};
+    ui.previousCpuValues = cpuStopValues(cpu);
+    ui.previousCpuPosition = position;
+  } else if (position !== ui.previousCpuPosition) {
+    const current = cpuStopValues(cpu), changes = {};
+    for (const [key, value] of Object.entries(current)) {
+      const old = ui.previousCpuValues[key];
+      if (old !== undefined && old !== value) changes[key] = { old, value };
+    }
+    ui.cpuChanges = changes;
+    ui.previousCpuValues = current;
+    ui.previousCpuPosition = position;
+  }
+  ui.cpuChangeClient = ui.client;
+  ui.cpuChangeGeneration = generation;
+  ui.cpuChangeClearPending = false;
+}
+
+function clearCpuChangeBaseline() {
+  ui.previousCpuValues = null;
+  ui.previousCpuPosition = null;
+  ui.cpuChanges = {};
+  ui.cpuChangeClearPending = true;
+}
+
 function updateHeaderFromSnapshot(snap) {
   const stop = snap.cpu.stop;
+  const privilege = String(snap.cpu.privilege || "").toLowerCase();
+  document.body.dataset.priv = privilege;
+
   const reason = stop?.reason || "paused";
   let cls = "badge";
   if (["panic", "engine_failure"].includes(reason)) cls = "badge error";
@@ -342,26 +402,26 @@ function renderCpu(cpu) {
   const detail = $("#cpuDetail");
   if (ui.cpuTab === "registers") {
     const rows = cpu.registers.map((r) => ({
-      __class: r.changed ? "changed" : "",
-      cells: [`x${r.num}`, r.abi, r.value, r.old ?? "—", r.changed ? "changed" : ""],
+      __class: ui.cpuChanges[`reg.${r.abi}`] ? "changed" : "",
+      cells: [`x${r.num}`, r.abi, r.value, ui.cpuChanges[`reg.${r.abi}`]?.old ?? "—", ui.cpuChanges[`reg.${r.abi}`] ? "changed" : ""],
     }));
     detail.replaceChildren(table(["#", "ABI", "value (hex)", "old (previous stop)", "delta"], rows));
-    if (cpu.changes?.registers?.length) {
-      detail.prepend(h("div", { class: "callout" }, `Changed since previous stop: ${cpu.changes.registers.map((c) => `${c.name}: ${c.old} → ${c.new}`).join("; ")}`));
-    } else detail.prepend(h("p", { class: "note label-observed", text: "Observed live register file (64-bit values shown losslessly in hexadecimal)." }));
+    const registerChanges = cpu.registers.map(r => ({ name: r.abi, ...ui.cpuChanges[`reg.${r.abi}`] })).filter(c => c.old !== undefined);
+    if (registerChanges.length) detail.prepend(h("div", { class: "callout" }, `Changed since previous stop: ${registerChanges.map(c => `${c.name}: ${c.old} → ${c.value}`).join("; ")}`));
+    else detail.prepend(h("p", { class: "note label-observed", text: "Observed live register file (64-bit values shown losslessly in hexadecimal)." }));
   } else if (ui.cpuTab === "csrs") {
     const c = cpu.csrs;
     const parts = [
       h("h4", { text: "satp" }),
-      kvBlock({ mode: c.satp.mode, asid: c.satp.asid, ppn: c.satp.ppn, rootPa: c.satp.rootPa, raw: c.satp.raw }),
+      kvBlock({ mode: c.satp.mode, asid: c.satp.asid, ppn: c.satp.ppn, rootPa: c.satp.rootPa, raw: c.satp.raw }, "csr.satp."),
       h("h4", { text: "sstatus" }),
-      kvBlock(c.sstatus),
+      kvBlock(c.sstatus, "csr.sstatus."),
       h("h4", { text: "Trap CSRs" }),
-      kvBlock({ stvec: `${c.stvec.base} mode ${c.stvec.mode}`, sepc: c.sepc.raw, scause: `${c.scause.name} (code ${c.scause.code})`, stval: c.stval.raw, sie: c.sie.raw, sip: c.sip.raw }),
+      kvBlock({ stvec: `${c.stvec.base} mode ${c.stvec.mode}`, sepc: c.sepc.raw, scause: `${c.scause.name} (code ${c.scause.code})`, stval: c.stval.raw, sie: c.sie.raw, sip: c.sip.raw }, "csr."),
       h("h4", { text: "Timer / env" }),
-      kvBlock({ time: c.time.raw, stimecmp: c.stimecmp.raw, timerPending: c.stimecmp.pending, menvcfg: c.menvcfg.raw, STCE: c.menvcfg.STCE, ADUE: c.menvcfg.ADUE, mcounteren: c.mcounteren.raw }),
+      kvBlock({ time: c.time.raw, stimecmp: c.stimecmp.raw, timerPending: c.stimecmp.pending, menvcfg: c.menvcfg.raw, STCE: c.menvcfg.STCE, ADUE: c.menvcfg.ADUE, mcounteren: c.mcounteren.raw }, "csr."),
       h("h4", { text: "Machine CSRs" }),
-      kvBlock({ mstatus: c.mstatus.raw, mepc: c.mepc.raw, mcause: c.mcause.raw, mtval: c.mtval.raw, mtvec: c.mtvec.raw, medeleg: c.medeleg.raw, mideleg: c.mideleg.raw, mie: c.mie.raw, mip: c.mip.raw, pmpaddr0: c.pmpaddr0.raw, pmpcfg0: c.pmpcfg0.raw, misa: c.misa.raw, mhartid: c.mhartid }),
+      kvBlock({ mstatus: c.mstatus.raw, mepc: c.mepc.raw, mcause: c.mcause.raw, mtval: c.mtval.raw, mtvec: c.mtvec.raw, medeleg: c.medeleg.raw, mideleg: c.mideleg.raw, mie: c.mie.raw, mip: c.mip.raw, pmpaddr0: c.pmpaddr0.raw, pmpcfg0: c.pmpcfg0.raw, misa: c.misa.raw, mhartid: c.mhartid }, "csr."),
     ];
     detail.replaceChildren(...parts);
   } else if (ui.cpuTab === "trapframe") {
@@ -371,13 +431,19 @@ function renderCpu(cpu) {
     } else {
       detail.replaceChildren();
       detail.append(h("div", { class: "callout" }, h("strong", { text: "Saved trapframe (user state) vs live registers" }), h("div", { class: "small", text: "Trapframe is saved user state; the live CPU state above may be kernel code after the trap. epc = " + tf.epc + ", kernel_satp = " + tf.kernelSatp + ", kernel_sp = " + tf.kernelSp + ", kernel_trap = " + tf.kernelTrap })));
-      const tfRows = Object.entries(tf.regs).map(([k, v]) => [`tf.${k}`, v]);
-      detail.append(table(["Saved field", "hex"], tfRows, { caption: "Observed trapframe contents at " + tf.address }));
+      const tfRows = Object.entries({ epc: tf.epc, ...tf.regs }).map(([k, v]) => ({
+        __class: ui.cpuChanges[`tf.${k === "epc" ? "epc" : `regs.${k}`}`] ? "changed" : "",
+        cells: [`tf.${k}`, v, ui.cpuChanges[`tf.${k === "epc" ? "epc" : `regs.${k}`}`]?.old ?? "—"],
+      }));
+      detail.append(table(["Saved field", "hex", "previous stop"], tfRows, { caption: "Observed trapframe contents at " + tf.address }));
       const ctx = cpu.currentProcess?.savedContext;
       if (ctx) {
         detail.append(h("h4", { text: "Saved kernel context (swtch)" }));
-        const ctxRows = Object.entries(ctx).map(([k, v]) => ({ __class: ["ra", "sp", "s0", "s1"].includes(k) ? "changed" : "", cells: [`ctx.${k}`, v, ["ra", "sp", "s0", "s1"].includes(k) ? "highlighted saved register" : ""] }));
-        detail.append(table(["Context field", "hex", ""], ctxRows));
+        const ctxRows = Object.entries(ctx).map(([k, v]) => ({
+          __class: ui.cpuChanges[`ctx.${k}`] ? "changed" : "",
+          cells: [`ctx.${k}`, v, ui.cpuChanges[`ctx.${k}`]?.old ?? "—"],
+        }));
+        detail.append(table(["Context field", "hex", "previous stop"], ctxRows));
       }
       detail.append(h("p", { class: "note label-interpretation", text: "The trapframe and kernel context are separate saved states; context switches save the kernel context, not the user trapframe." }));
     }
@@ -403,12 +469,14 @@ function renderCpu(cpu) {
       }
     }
   }
+  detail.prepend(h("p", { class: "note changed-legend", "aria-label": "Changed-value highlight legend", text: "Highlighted = differs from previous stop (consecutive observed stops only)." }));
 }
-function kvBlock(obj) {
+function kvBlock(obj, changePrefix = "") {
   const wrap = h("div", { class: "grid2" });
   for (const [k, v] of Object.entries(obj)) {
     if (typeof v === "object" && v !== null) continue;
-    wrap.append(h("div", { class: "kv" }, h("span", { text: k }), h("span", { text: String(v) })));
+    const change = ui.cpuChanges[`${changePrefix}${k}`];
+    wrap.append(h("div", { class: `kv${change ? " changed" : ""}`, title: change ? `Previous stop: ${change.old}` : "" }, h("span", { text: k }), h("span", { text: String(v) })));
   }
   return wrap;
 }
@@ -1267,6 +1335,7 @@ async function doResetFromUI(quiet = false, context = null) {
   invalidateLessonProgress(context);
   const client = ui.client;
   setRunning(false);
+  clearCpuChangeBaseline();
   const res = await client.call("reset", { confirmed: true }, { timeoutMs: 30000 });
   if (context) {
     if (client !== ui.client || context.epoch !== ui.lessonEpoch) throw new Error("Reset was interrupted by worker replacement or a newer reset.");
@@ -1296,6 +1365,7 @@ async function doRunToShell() {
   setStatus("running to shell", "accent");
   try {
     // Clean boot from reset for the boot-gate experience.
+    clearCpuChangeBaseline();
     await ui.client.call("reset", { confirmed: true });
     ui.outputText.reset(); ui.outputText.render($("#terminal"));
     ui.history = []; ui.historyPos = 0;
@@ -1593,6 +1663,7 @@ async function ensureAtShellPrompt(context = null) {
   if (context) assertLessonActionCurrent(context);
   invalidateLessonProgress(context);
   const client = ui.client;
+  clearCpuChangeBaseline();
   await client.call("reset", { confirmed: true });
   if (context) {
     if (client !== ui.client || context.epoch !== ui.lessonEpoch) throw new Error("Shell preparation was interrupted by reset or worker replacement.");
@@ -2974,18 +3045,31 @@ const lessonPredicates = {
 
 // ------------------------------------------------------------------ theme/init/keys/service worker
 
+function showStorageDegradedNotice() {
+  if (ui.storageNoticeShown) return;
+  ui.storageNoticeShown = true;
+  const text = "Browser storage denied — session continues in memory; recipes/notes won't persist.";
+  const notice = h("span", { id: "storageNotice", class: "storage-notice small", role: "status", text });
+  $("#statusBadge").after(notice);
+  toast(text, 7000);
+}
+
 function initTheme() {
-  const saved = localStorage.getItem("xv6-lab-theme");
+  let saved = null;
+  try { saved = window.localStorage.getItem("xv6-lab-theme"); }
+  catch { ui.storageUnavailable = true; }
   const theme = saved === "dark" ? "dark" : "light";
   document.documentElement.dataset.theme = theme;
   $("#btnTheme").textContent = theme === "dark" ? "Light" : "Dark";
+  if (ui.storageUnavailable) showStorageDegradedNotice();
 }
 
 function toggleTheme() {
   const cur = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
   const next = cur === "dark" ? "light" : "dark";
   document.documentElement.dataset.theme = next;
-  localStorage.setItem("xv6-lab-theme", next);
+  try { window.localStorage.setItem("xv6-lab-theme", next); }
+  catch { ui.storageUnavailable = true; showStorageDegradedNotice(); }
   $("#btnTheme").textContent = next === "dark" ? "Light" : "Dark";
 }
 
@@ -3060,6 +3144,7 @@ function setupEvents() {
 }
 
 async function restartWorker() {
+  clearCpuChangeBaseline();
   invalidateLessonProgress();
   if (ui.running) { try { await ui.client.call("pause", {}, { timeoutMs: 5000 }); } catch {} }
   ui.client.terminate();

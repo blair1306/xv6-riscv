@@ -15,6 +15,9 @@
   --code: #f2f4f7;
   --highlight: #fff3bf;
   --focus: #0b57d0;
+  --priv-u: #3974b8;
+  --priv-s: #79509a;
+  --priv-m: #aa6500;
   --radius: 10px;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
   --sans: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
@@ -36,6 +39,9 @@ html[data-theme="dark"] {
   --code: #1d232c;
   --highlight: #4a3f16;
   --focus: #8ab4ff;
+  --priv-u: #82b9ff;
+  --priv-s: #c19ce0;
+  --priv-m: #ffc47a;
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -242,3 +248,12 @@ html.no-motion * { scroll-behavior: auto !important; }
 .scheduler-segment.state-sleeping,.scheduler-key.state-sleeping { background:var(--warn); color:var(--warn); }
 .scheduler-segment.state-zombie,.scheduler-key.state-zombie { background:var(--muted); color:var(--muted); }
 @media (max-width:700px) { .scheduler-lane { grid-template-columns:6rem minmax(0,1fr); gap:.25rem; } .scheduler-lane-name { font-size:.65rem; } }
+
+/* Ambient privilege cue; the textual privilege badge remains authoritative. */
+main { border-top: 3px solid transparent; }
+body[data-priv="u"] main { border-top-color: var(--priv-u); }
+body[data-priv="s"] main { border-top-color: var(--priv-s); }
+body[data-priv="m"] main { border-top-color: var(--priv-m); }
+@media (prefers-reduced-motion: reduce) { body main { transition: none !important; } }
+.kv.changed { background: var(--highlight); border-radius: 4px; }
+.storage-notice { color: var(--warn); font-weight: 600; }
