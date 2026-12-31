@@ -275,6 +275,10 @@ async function refreshSnapshot({ preserveSourceSelection = true, refreshInspecto
   updateHeaderFromSnapshot(snap);
   renderCpu(snap.cpu);
   renderSourceAndDisasm(snap.cpu);
+  if (ui.inspectorTab === "memory" && ui.walk && refreshInspector) {
+    try { ui.walkResult = await ui.client.call("inspect", walkRequest(ui.walk)); }
+    catch (e) { ui.walkResult = { error: e.message }; }
+  }
   if (refreshInspector) await renderInspector();
   return snap;
 }
@@ -507,6 +511,14 @@ function selectSourceLine(file, line) {
 
 // ------------------------------------------------------------------ inspectors
 
+function walkRequest(st) {
+  const common = { kind: "walk", va: st.va, access: st.access || "read", priv: st.priv || "U" };
+  if (st.rootKind === "active" || st.rootKind === "kernel") return { ...common, rootKind: st.rootKind };
+  if (st.rootKind === "process") return { ...common, rootKind: "process", procIndex: st.procIndex };
+  const raw = st.satpInput || "0";
+  return { ...common, root: (toBN(raw) >> 60n) === 8n ? { satp: raw, label: "explicit satp" } : { pagetable: raw, label: "explicit root PA" } };
+}
+
 function switchInspector(tab) {
   ui.inspectorTab = tab;
   for (const b of $$("[data-inspector]")) b.classList.toggle("active", b.dataset.inspector === tab);
@@ -621,7 +633,7 @@ async function renderMemory(body) {
     h("option", { value: "satp", text: "explicit satp/root" }));
   const procIdx = h("input", { type: "number", placeholder: "slot", value: ui.walk?.procIndex ?? "", style: "width:80px" });
   const satpIn = h("input", { type: "text", placeholder: "satp or root PA hex", value: ui.walk?.satpInput || "", style: "min-width:190px" });
-  const vaIn = h("input", { type: "text", value: ui.walk?.va || "0x1000", style: "min-width:160px" });
+  const vaIn = h("input", { type: "text", value: ui.walk?.va || ui.snapshot?.cpu?.pc || "0x0", style: "min-width:160px", "aria-label": "Virtual address" });
   const accessSel = h("select", {}, ...["read", "write", "exec"].map((x) => h("option", { value: x, text: x, selected: (ui.walk?.access || "read") === x ? true : undefined })));
   const privSel = h("select", {}, ...["U", "S", "M"].map((x) => h("option", { value: x, text: x, selected: (ui.walk?.priv || "U") === x ? true : undefined })));
   const walkBtn = h("button", { class: "btn primary small", text: "Walk", onclick: async () => {
@@ -644,7 +656,10 @@ async function renderMemory(body) {
       await renderMemory(body);
     } catch (e) { toast(`Walk failed: ${e.message}`, 5000); }
   }});
-  wrap.append(h("div", { class: "field" }, h("label", { text: "Root:" }), rootSel, procIdx, satpIn, h("label", { text: "VA:" }), vaIn, h("label", { text: "access:" }), accessSel, h("label", { text: "effective privilege:" }), privSel, walkBtn));
+  const preset = (label, value) => h("button", { class: "btn small", text: label, onclick: () => { vaIn.value = value; } });
+  const currentPc = ui.snapshot?.cpu?.pc || "0x0";
+  const currentSp = ui.snapshot?.cpu?.registers?.sp || ui.snapshot?.cpu?.regs?.sp || currentPc;
+  wrap.append(h("div", { class: "field" }, h("label", { text: "Root:" }), rootSel, procIdx, satpIn, h("label", { text: "VA:" }), vaIn, preset("Current PC", currentPc), preset("SP", currentSp), h("label", { text: "access:" }), accessSel, h("label", { text: "effective privilege:" }), privSel, walkBtn));
 
   if (ui.walkResult?.walk) {
     const w = ui.walkResult.walk;
@@ -662,6 +677,56 @@ async function renderMemory(body) {
       ],
     }));
     if (rows.length) wrap.append(table(["level", "VPN idx", "PTE address", "raw PTE", "flags", "PPN", "next/leaf", "fault note"], rows));
+    const pteCards = h("div", { class: "sv39-pte-cards" });
+    for (const level of (w.levels || [])) {
+      const flags = "VRWXUGAD".split("").map((name) => h("span", { class: `sv39-flag ${level.flags?.[name] ? "set" : "clear"}`, text: `${name} ${level.flags?.[name] ? 1 : 0}` }));
+      pteCards.append(h("article", { class: `sv39-pte-card ${level.flags?.V ? "" : "invalid"}` }, h("strong", { text: `L${level.level} · PTE @ ${level.pteAddr}` }), h("code", { class: "sv39-raw", text: level.pte }), h("div", { class: "sv39-flags" }, ...flags), h("span", { class: "mono", text: `PPN ${level.ppn}` })));
+    }
+    if (pteCards.childNodes.length) wrap.append(pteCards);
+    const va = toBN(w.va), vpnParts = [Number((va >> 30n) & 0x1ffn), Number((va >> 21n) & 0x1ffn), Number((va >> 12n) & 0x1ffn)], offset = va & 0xfffn;
+    const bitPart = (name, range, value, cls) => h("div", { class: `sv39-bit ${cls}` }, h("strong", { text: name }), h("span", { text: `bits ${range}` }), h("code", { text: value }));
+    wrap.append(h("section", { class: "sv39-walk-visual", "aria-label": "Sv39 translation walk" },
+      h("h4", { text: "Virtual address fields" }),
+      h("div", { class: "sv39-bitfield", role: "img", "aria-label": `VPN 2 ${vpnParts[0]}, VPN 1 ${vpnParts[1]}, VPN 0 ${vpnParts[2]}, offset ${offset}` },
+        bitPart("VPN[2]", "38:30", `0x${vpnParts[0].toString(16)}`, "vpn2"), bitPart("VPN[1]", "29:21", `0x${vpnParts[1].toString(16)}`, "vpn1"), bitPart("VPN[0]", "20:12", `0x${vpnParts[2].toString(16)}`, "vpn0"), bitPart("Offset", "11:0", `0x${offset.toString(16)}`, "offset")),
+      h("div", { class: "sv39-path", "aria-label": "Walk path" }, ...["L2 index", "L1 index", "L0 index", "physical address"].map((label, i) => h("span", { class: `sv39-step ${w.levels?.[i]?.pte ? "lit" : (w.status !== "ok" && i === (w.levels?.length || 0) ? "dead" : "")}`, text: `${i + 1} · ${label}` })))));
+    if (w.status === "fault") wrap.append(h("p", { class: "callout error label-interpretation", text: w.levels?.length ? `${w.levels.at(-1).error || w.note} — this read-only walk stops here; a hardware access would fault.` : `Interpretation: ${w.note || "walk did not reach a page-table entry"}.` }));
+    const gridHost = h("div", { class: "sv39-levels" });
+    for (const level of (w.levels || [])) {
+      const idx = Number(level.vpnIndex), tablePa = toBN(level.pteAddr) - BigInt(idx * 8), start = Math.max(0, idx - 8), count = Math.min(17, 512 - start);
+      try {
+        const read = await ui.client.call("inspect", { kind: "memory", memKind: "physical", pa: hx(tablePa + BigInt(start * 8)), length: count * 8 });
+        const raw = read.bytesHex || "";
+        const cells = [];
+        for (let i = 0; i < count; i++) {
+          let pte = 0n;
+          for (let b = 7; b >= 0; b--) pte = (pte << 8n) | BigInt(parseInt(raw.slice((i * 8 + b) * 2, (i * 8 + b + 1) * 2) || "00", 16));
+          const n = start + i, active = n === idx, flags = "VRWXUGAD".split("").map((f, bit) => `${f}${(pte & (1n << BigInt(bit))) ? 1 : 0}`).join(" ");
+          cells.push({ __class: active ? (level.flags?.V ? "sv39-walked" : "sv39-invalid") : "", cells: [n, hx(pte), flags, hx((pte >> 10n) & ((1n << 44n) - 1n))] });
+        }
+        const windowTable = table(["index", "raw PTE", "V R W X U G A D", "PPN"], cells);
+        const fullBtn = h("button", { class: "btn small", text: "Expand to all 512 entries", onclick: async () => {
+          try {
+            const full = await ui.client.call("inspect", { kind: "memory", memKind: "physical", pa: hx(tablePa), length: 4096 });
+            const all = [];
+            for (let n = 0; n < 512; n++) {
+              let pte = 0n;
+              for (let b = 7; b >= 0; b--) pte = (pte << 8n) | BigInt(parseInt(full.bytesHex.slice((n * 8 + b) * 2, (n * 8 + b + 1) * 2) || "00", 16));
+              all.push({ __class: n === idx ? (level.flags?.V ? "sv39-walked" : "sv39-invalid") : "", cells: [n, hx(pte), "VRWXUGAD".split("").map((f, bit) => `${f}${(pte & (1n << BigInt(bit))) ? 1 : 0}`).join(" "), hx((pte >> 10n) & ((1n << 44n) - 1n))] });
+            }
+            details.replaceChild(table(["index", "raw PTE", "V R W X U G A D", "PPN"], all), windowTable);
+            fullBtn.textContent = "Full table loaded"; fullBtn.disabled = true;
+          } catch (e) { toast(`Full table read failed: ${e.message}`, 5000); }
+        }});
+        const details = h("details", { class: "sv39-level" }, h("summary", { text: `L${level.level} page-table · PA ${hx(tablePa)} · walked index ${idx} · entries ${start}–${start + count - 1}` }), fullBtn, windowTable);
+        gridHost.append(details);
+      } catch (e) { gridHost.append(h("p", { class: "note", text: `L${level.level} entry window unavailable: ${e.message}` })); }
+    }
+    if (gridHost.childNodes.length) wrap.append(gridHost);
+    if (w.status === "ok" && w.pa) {
+      const leaf = w.levels?.find((l) => l.leaf), computed = leaf ? hx((toBN(leaf.ppn) << 12n) | offset) : w.pa;
+      wrap.append(h("div", { class: "sv39-final" }, h("strong", { text: `Computed PA ${computed}` }), h("span", { text: `Worker PA ${w.pa}` }), computed !== w.pa ? h("strong", { class: "callout error", text: "MISMATCH: PTE-derived PA disagrees with worker result" }) : h("span", { class: "badge ok", text: "PTE recomputation agrees" })));
+    }
     if (w.status === "ok" && w.pa) {
       wrap.append(kvBlock({ pa: w.pa, physicalPage: w.physicalPage, offset: w.offset, leafLevel: w.leafLevel, cause: w.cause, aBit: w.aBit, dBit: w.dBit, adUpdate: w.adBehavior?.note }));
       const readBtn = h("button", { class: "btn small", text: "Read physical bytes at resulting PA", onclick: async () => {

@@ -166,3 +166,13 @@ RUNNER
 The host log is the durable evidence (includes `PASS` lines and build/worker
 hashes). The runner filesystem is temporary; rerun only when you need a fresh
 verification.
+
+## Sv39 translation-walk visualization
+
+Run `node lab/tests/sv39-walker.mjs <repo>/lab/public` to test the Memory tab
+against a real xv6 guest in Chrome. The runner compares the rendered three-level
+walk with independent physical PTE reads, checks the PTE-derived PA against the
+walk result, and verifies an invalid-PTE dead-end. It also exercises expansion
+to all 512 entries, captures light/dark screenshots for mapped, unmapped, and
+expanded-table views, and checks that the page fits one viewport while the
+inspector scrolls internally.

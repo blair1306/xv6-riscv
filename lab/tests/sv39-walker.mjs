@@ -1,0 +1,137 @@
+#!/usr/bin/env node
+// Real xv6 UI Sv39 walk: verifies rendered PTE evidence against independent guest RAM reads.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createServer } from "node:http";
+import { mkdir, readFile } from "node:fs/promises";
+import { extname, resolve, sep } from "node:path";
+import { chromium } from "playwright-core";
+
+const publicDir = resolve(process.argv[2] || new URL("../public", import.meta.url).pathname);
+assert(process.argv[2], "usage: node lab/tests/sv39-walker.mjs /tmp/opencode/<clone>/lab/public");
+const root = resolve(publicDir, "../..");
+const sourceRevision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+const manifest = JSON.parse(await readFile(resolve(publicDir, "assets/manifest.json"), "utf8"));
+assert.equal(manifest.engineApiVersion, 2);
+assert.equal(manifest.nativeBoot?.passed, true);
+assert.equal(manifest.nativeFixture?.passed, true);
+assert.equal(manifest.sourceRevision, sourceRevision);
+assert.equal(manifest.nativeFixture?.buildId, manifest.buildId);
+const mime = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".wasm": "application/wasm", ".json": "application/json", ".img": "application/octet-stream", ".bin": "application/octet-stream" };
+const server = createServer(async (req, res) => {
+  try {
+    const pathname = decodeURIComponent(new URL(req.url, "http://localhost").pathname);
+    const file = resolve(publicDir, pathname === "/" ? "index.html" : `.${pathname}`);
+    assert(file === publicDir || file.startsWith(publicDir + sep));
+    res.writeHead(200, { "content-type": mime[extname(file)] || "application/octet-stream", "cache-control": "no-store" });
+    res.end(await readFile(file));
+  } catch { if (!res.headersSent) res.writeHead(404); if (!res.writableEnded) res.end("not found"); }
+});
+let browser;
+try {
+  await new Promise((resolveListen, reject) => server.listen(0, "127.0.0.1", resolveListen).once("error", reject));
+  browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || "/usr/bin/google-chrome", headless: true, args: ["--no-sandbox"] });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(180_000);
+  await page.addInitScript(() => {
+    window.__sv39Workers = [];
+    const NativeWorker = window.Worker;
+    window.Worker = class extends NativeWorker {
+      constructor(...args) {
+        super(...args); this.__sv39Generation = 0; this.__sv39Serial = 0;
+        this.addEventListener("message", ({ data }) => { if (data.type === "reply" && Number.isInteger(data.generation)) this.__sv39Generation = data.generation; });
+        window.__sv39Workers.push(this);
+      }
+    };
+  });
+  await page.goto(`http://127.0.0.1:${server.address().port}/`, { waitUntil: "load" });
+  await page.waitForFunction(() => document.querySelector("#buildLabel")?.textContent.includes("build "));
+  await page.locator("#btnShell").click();
+  await page.waitForFunction(() => /\$ $/.test(document.querySelector("#terminal")?.textContent || ""));
+  await page.locator("#terminalInput").fill("echo hello");
+  await page.locator("#terminalForm button[type=submit]").click();
+  await page.locator("#btnRun").click();
+  await page.waitForFunction(() => /echo hello\r?\nhello\r?\n\$ $/.test(document.querySelector("#terminal")?.textContent || ""));
+  if (!(await page.locator("#btnPause").isDisabled())) await page.locator("#btnPause").click();
+  await page.waitForFunction(() => !document.querySelector("#btnRun")?.disabled);
+  await page.locator('[data-inspector="memory"]').click();
+  await page.locator("#inspectorBody select").first().selectOption("process");
+  await page.locator("#inspectorBody input[type=number]").first().fill("0");
+  const vaInput = page.locator("#inspectorBody input[type=text]").nth(1);
+  await vaInput.fill("0x392");
+  await page.getByRole("button", { name: "Walk", exact: true }).click();
+  await page.waitForFunction(() => document.querySelector(".sv39-final")?.textContent.includes("Computed PA"));
+  const rendered = await page.evaluate(() => ({
+    text: document.querySelector("#inspectorBody")?.innerText,
+    rows: [...document.querySelectorAll(".sv39-level table tbody tr.sv39-walked")].map((tr) => [...tr.cells].map((c) => c.textContent.trim())),
+    pa: document.querySelector(".sv39-final")?.innerText,
+    worker: window.__sv39Workers.at(-1),
+  }));
+  assert.equal(rendered.rows.length, 3, `expected 3 lit walked entries, got ${rendered.rows.length}`);
+  const checks = await page.evaluate(async () => {
+    const worker = window.__sv39Workers.at(-1);
+    const call = (type, args) => new Promise((resolve, reject) => {
+      const requestId = `sv39-independent-${++worker.__sv39Serial}`;
+      const onMessage = ({ data }) => {
+        if (data.type !== "reply" || data.requestId !== requestId) return;
+        worker.removeEventListener("message", onMessage);
+        data.ok ? resolve(data.result) : reject(new Error(data.error?.message || JSON.stringify(data.error)));
+      };
+      worker.addEventListener("message", onMessage);
+      worker.postMessage({ type, requestId, generation: worker.__sv39Generation, args });
+    });
+    const walk = await call("inspect", { kind: "walk", va: "0x392", access: "exec", priv: "U", rootKind: "process", procIndex: 0 });
+    const records = [];
+    for (const level of walk.walk.levels) {
+      const read = await call("inspect", { kind: "memory", memKind: "physical", pa: level.pteAddr, length: 8 });
+      let value = 0n;
+      for (let i = 7; i >= 0; i--) value = (value << 8n) | BigInt(parseInt(read.bytesHex.slice(i * 2, i * 2 + 2), 16));
+      records.push({ level: level.level, expected: level.pte, observed: `0x${value.toString(16)}`, bytesHex: read.bytesHex });
+    }
+    return { walk, records };
+  });
+  assert.equal(checks.walk.walk.levels.length, 3);
+  for (let i = 0; i < checks.records.length; i++) {
+    assert.equal(checks.records[i].observed, checks.walk.walk.levels[i].pte, `worker PTE bytes mismatch at L${checks.records[i].level}`);
+    assert.equal(rendered.rows[i][1], checks.records[i].observed, `rendered raw PTE mismatch at L${checks.records[i].level}`);
+  }
+  const leaf = checks.walk.walk.levels.find((x) => x.leaf);
+  const expectedPa = `0x${((BigInt(leaf.ppn) << 12n) | 0x392n).toString(16)}`;
+  assert.match(rendered.pa, new RegExp(expectedPa));
+  assert.equal(checks.walk.walk.pa, expectedPa);
+  const screenshotDir = resolve(root, "../sv39-screenshots");
+  const scrollToPanelPart = async (selector) => page.locator("#inspectorBody").evaluate((body, target) => { const el = body.querySelector(target); body.scrollTop = Math.max(0, el?.offsetTop || 0); }, selector);
+  await mkdir(screenshotDir, { recursive: true });
+  await scrollToPanelPart(".sv39-walk-visual");
+  await page.screenshot({ path: resolve(screenshotDir, "user-walk-light.png"), fullPage: true });
+  await page.locator("#btnTheme").click();
+  await page.screenshot({ path: resolve(screenshotDir, "user-walk-dark.png"), fullPage: true });
+  await page.locator("#btnTheme").click();
+  await page.locator(".sv39-level summary").first().click();
+  await page.locator(".sv39-level button").first().click();
+  await page.waitForFunction(() => document.querySelector(".sv39-level table tbody tr")?.parentElement?.children.length === 512);
+  await scrollToPanelPart(".sv39-level");
+  await page.screenshot({ path: resolve(screenshotDir, "pte-expanded-light.png"), fullPage: true });
+  await page.locator("#btnTheme").click();
+  await page.screenshot({ path: resolve(screenshotDir, "pte-expanded-dark.png"), fullPage: true });
+  await page.locator("#btnTheme").click();
+
+  await vaInput.fill("0x100000");
+  await page.getByRole("button", { name: "Walk", exact: true }).click();
+  await page.waitForFunction(() => document.querySelector(".sv39-level tr.sv39-invalid"));
+  const dead = await page.locator("#inspectorBody").innerText();
+  assert.match(dead, /fault/i);
+  assert.match(dead, /invalid PTE|V=0/);
+  assert.match(dead, /0x0/);
+  await scrollToPanelPart(".sv39-walk-visual");
+  await page.screenshot({ path: resolve(screenshotDir, "unmapped-light.png"), fullPage: true });
+  await page.locator("#btnTheme").click();
+  await page.screenshot({ path: resolve(screenshotDir, "unmapped-dark.png"), fullPage: true });
+  const geometry = await page.evaluate(() => ({ innerHeight, scrollHeight: document.documentElement.scrollHeight, panelClient: document.querySelector("#inspectorBody").clientHeight, panelScroll: document.querySelector("#inspectorBody").scrollHeight }));
+  console.log("GEOMETRY", JSON.stringify(geometry));
+  console.log("SCREENSHOTS", screenshotDir);
+  assert(geometry.scrollHeight <= geometry.innerHeight, `single viewport overflow: ${JSON.stringify(geometry)}`);
+  console.log("PASS real UI Sv39 walk: three observed PTEs match independent guest RAM reads; computed PA agrees");
+  console.log(`PASS unmapped VA dead-end: ${dead.match(/L[0-2].{0,180}/s)?.[0] || "invalid PTE shown"}`);
+  console.log(JSON.stringify({ buildId: manifest.buildId, checks, geometry }, null, 2));
+} finally { await browser?.close(); server.close(); }

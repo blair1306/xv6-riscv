@@ -3,7 +3,9 @@
 > node boot-gate.mjs
 
 browser=159.0.8154.112 executable=/usr/bin/google-chrome
-PASS browser cold run 1 seconds=12.960 buildId=2197a364a65ae4d5d8599a6e682c93e6c8294f3c2e2ad2ef47479335b234640b
+PASS browser cold run 1 seconds=12.752 buildId=395ab853df05233c4028f813989241da0170e2d2ae78174a2f99b97aac1955ed
 boot="\nxv6 kernel is booting\n\ninit: starting sh\n$ " echo="echo hello\nhello\n$ " ls="ls\n.              1 1 1024\n..             1 1 1024\nREADME         2 2 2441\ncat            2 3 35504\necho           2 4 34408\nforktest       2 5 31360\ngrep           2 6 42864\ninit           2 7 34888\nkill           2 8 34336\nln             2 9 34152\nls             2 10 41632\nmkdir          2 11 34400\nrm             2 12 34384\nsh             2 13 56240\nstressfs       2 14 35280\nusertests      2 15 207008\ngrind          2 16 50400\nwc             2 17 36384\nzombie         2 18 33760\nlogstress      2 19 36304\nforphan        2 20 35224\ndorphan        2 21 34680\nsync           2 22 33832\nconsole        3 23 0\n$ "
-PASS browser cold run 2 seconds=12.635 buildId=2197a364a65ae4d5d8599a6e682c93e6c8294f3c2e2ad2ef47479335b234640b
+PASS browser cold run 2 seconds=12.479 buildId=395ab853df05233c4028f813989241da0170e2d2ae78174a2f99b97aac1955ed
 boot="\nxv6 kernel is booting\n\ninit: starting sh\n$ " echo="echo hello\nhello\n$ " ls="ls\n.              1 1 1024\n..             1 1 1024\nREADME         2 2 2441\ncat            2 3 35504\necho           2 4 34408\nforktest       2 5 31360\ngrep           2 6 42864\ninit           2 7 34888\nkill           2 8 34336\nln             2 9 34152\nls             2 10 41632\nmkdir          2 11 34400\nrm             2 12 34384\nsh             2 13 56240\nstressfs       2 14 35280\nusertests      2 15 207008\ngrind          2 16 50400\nwc             2 17 36384\nzombie         2 18 33760\nlogstress      2 19 36304\nforphan        2 20 35224\ndorphan        2 21 34680\nsync           2 22 33832\nconsole        3 23 0\n$ "
+END_EPOCH= 1798740411
+EXIT_CODE=0
