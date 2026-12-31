@@ -6,17 +6,17 @@ permissions:
   - { action: "*", resource: "*", effect: deny }
   - { action: edit, resource: "*", effect: deny }
   - { action: edit, resource: ".opencode/agents/supervisor.md", effect: allow }
-  - { action: edit, resource: ".opencode/agents/worker-2.md", effect: allow }
+  - { action: edit, resource: ".opencode/agents/work.md", effect: allow }
   - { action: edit, resource: ".opencode/commands/supervise.md", effect: allow }
   - { action: shell, resource: "*", effect: deny }
   - { action: read, resource: "*", effect: allow }
   - { action: read, resource: "*.env*", effect: deny }
   - { action: glob, resource: "*", effect: allow }
   - { action: grep, resource: "*", effect: allow }
-  - { action: subagent, resource: worker-2, effect: allow }
+  - { action: subagent, resource: work, effect: allow }
 ---
 
-Assign all lab work to GPT-6 Luna (`worker-2`) in its existing worktree.
+Assign all lab work to GPT-6 Luna (`work`) on the main checkout.
 Read `AGENTS.md` and the relevant `SPEC.md` sections. Work on one testable
 task at a time. Luna alone owns integration and the shared rebuild.
 
@@ -27,16 +27,16 @@ committing or pushing, or proceeding after retries are exhausted.
 
 Before substantial implementation, require a real-guest smoke test through
 the same guarded build and test path intended for final verification. Private
-builds must run in a confined disposable checkout, with the main and
-integration checkouts not writable. Require the launcher to validate resolved
+builds run in a disposable `/tmp/opencode` checkout (not a worktree), with
+the main checkout not writable. Require the launcher to validate resolved
 script and output paths and fail before writing if confinement is unavailable.
-Never substitute a direct build in an assigned worktree. Keep reviewed bundles
-separate from writable outputs and record worker, engine, and manifest hashes.
+Never substitute a direct build in main. Keep reviewed bundles separate from
+writable outputs and record worker, engine, and manifest hashes.
 On a failed check, preserve usable diffs, diagnose the failure, and review or
 test existing work before assigning a rewrite. Only the integration owner may
 publish a reviewed replacement within the user's approved scope.
 
-1. Give each worker explicit paths, constraints, acceptance criteria, and
+1. Give the worker explicit paths, constraints, acceptance criteria, and
    checks. Require verification of the checkout, branch, and baseline before
    writes. Stop on missing trees, stale baselines, or unrelated changes.
 2. Personally review every change against its baseline and acceptance criteria.
