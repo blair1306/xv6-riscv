@@ -245,3 +245,13 @@ explicit NOT-COVERED items: PTE faults reference the native lazy_alloc fixture;
 trap return, timer wakeup, PLIC claim/completion, and disk DMA are not duplicated
 by this smoke runner. This is a practical comparison subset, not full SPEC §7
 coverage.
+
+## Guided investigation A: reset to first prompt
+
+Run `node lab/tests/investigation-a.mjs <repo>/lab/public` in real Chromium.
+The runner checks each A1–A6 predicate's retained JSON, including M-mode/Bare
+at `_entry` and `start`, mret to S-mode `main`, the before/after `satp` values,
+`userinit`/first `swtch`/`forkret`, `kexec("/init")` and the `prepare_return` /
+trampoline `userret` / `sret` path, named init syscalls and init/sh process
+observations, and the raw UART/output prompt bytes `24 20`. This is bounded
+single-build browser evidence; run twice for the requested repeatability check.
