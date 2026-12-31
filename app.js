@@ -891,11 +891,25 @@ async function renderTimeline(body) {
   const targetIn = h("input", { type: "text", placeholder: "target position (hex or decimal)", value: ui.seekTarget || "", style: "min-width:190px" });
   const seekBtn = h("button", { class: "btn small", text: "Seek / restore boundary", onclick: async () => {
     ui.seekTarget = targetIn.value.trim();
-    const res = await callMaybeBranch("seek", { position: ui.seekTarget }, `Restore position ${ui.seekTarget}?`);
-    if (res) {
-      ui.outputText.reset(); await syncOutputFromWorker();
-      await refreshSnapshot();
-      toast(res.restored ? `Restored ${res.restored.target} (from ${res.restored.fromCheckpoint})` : "Restored");
+    setRunning(true);
+    try {
+      try {
+        const res = await callMaybeBranch("seek", { position: ui.seekTarget }, `Restore position ${ui.seekTarget}?`);
+        if (res) {
+          ui.outputText.reset(); await syncOutputFromWorker();
+          await refreshSnapshot();
+          toast(res.restored ? `Restored ${res.restored.target} (from ${res.restored.fromCheckpoint})` : "Restored");
+        }
+      } catch (e) {
+        if (e.reply?.error?.cancelled && e.reply.error.preservedPreviousState) {
+          setStatus("seek cancelled — state preserved at last consistent stop", "warn");
+          toast("Seek cancelled; previous stop was preserved");
+        } else {
+          toast(`Seek failed: ${e.message}`, 6000);
+        }
+      }
+    } finally {
+      setRunning(false);
     }
   }});
   const branchBtn = h("button", { class: "btn small", text: "Confirm branch (abandon future)", onclick: async () => {
@@ -1081,6 +1095,7 @@ async function callMaybeBranch(type, args, promptText) {
       }
       return null;
     }
+    if (type === "seek" && e.reply?.error?.cancelled) throw e;
     toast(e.message, 6000);
     return null;
   }
@@ -1181,7 +1196,11 @@ async function doRun() {
 async function doPause() {
   if (!ui.running) return;
   try {
-    await ui.client.call("pause", {}, { timeoutMs: 10000 });
+    const res = await ui.client.call("pause", {}, { timeoutMs: 10000 });
+    if (res.seekCancelled) {
+      setStatus("seek cancelled — state preserved at last consistent stop", "warn");
+      toast("Seek cancelled; previous stop was preserved");
+    }
   } catch (e) { toast(e.message, 4000); }
 }
 
