@@ -4,6 +4,7 @@
 // its real build identity and native gate evidence are asserted below.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { extname, resolve, sep } from "node:path";
@@ -12,11 +13,13 @@ import { chromium } from "playwright-core";
 const privatePublic = process.argv[2] && resolve(process.argv[2]);
 assert(privatePublic, "usage: node lab/tests/seek-ui.mjs /tmp/opencode/<private-api2>/public");
 const timeoutMs = Number(process.env.SEEK_UI_TIMEOUT_MS || 180_000);
+const sourceRoot = resolve(privatePublic, "../..");
+const sourceRevision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: sourceRoot, encoding: "utf8" }).trim();
 const manifest = JSON.parse(await readFile(resolve(privatePublic, "assets/manifest.json"), "utf8"));
 assert.equal(manifest.engineApiVersion, 2, "private bundle must use normal engine API 2");
 assert.equal(manifest.nativeBoot?.passed, true, "nativeBoot gate must pass");
 assert.equal(manifest.nativeFixture?.passed, true, "nativeFixture gate must pass");
-assert.equal(manifest.sourceRevision, "f0dba1a30a2d11ddbe39be715018d72d0a2d8b1e", "manifest must record the requested Git source identity");
+assert.equal(manifest.sourceRevision, sourceRevision, "manifest must record the requested Git source identity");
 assert.equal(manifest.nativeFixture?.buildId, manifest.buildId, "native fixture evidence must bind to this build");
 const workerSource = await readFile(resolve(privatePublic, "../worker/worker.js"));
 const workerPublished = await readFile(resolve(privatePublic, "worker/worker.js"));
@@ -165,6 +168,7 @@ try {
     return req && trace.replies.some((r) => r.requestId === req.requestId) &&
       trace.replies.some((r) => trace.requests.some((p) => p.requestId === r.requestId && p.type === "pause"));
   }, cancellationTarget, { timeout: timeoutMs });
+  await page.waitForFunction(() => /seek cancelled.*state preserved/i.test(document.querySelector("#statusBadge")?.textContent || ""), null, { timeout: timeoutMs });
   const cancelled = await page.evaluate(() => {
     const trace = window.__seekUiTrace;
     const seekReq = trace.requests.findLast((r) => r.type === "seek");
