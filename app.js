@@ -1793,8 +1793,8 @@ const actionHandlers = {
     await ui.client.call("breakpoint", { action: "clear-all" });
     await ui.client.call("breakpoint", { action: "set", addr, image: bpImage });
     const res = await ui.client.call("run", { budget: action.budget ?? 900000000n }, { timeoutMs: 180000 });
-    await refreshSnapshot();
-    store[id] = { symbol: action.symbol, addr, stop: res };
+    const snapshot = await refreshSnapshot();
+    store[id] = { symbol: action.symbol, addr, stop: res, snapshot };
     return {};
   },
   async runToOutput({ action, store, id }) {
@@ -1821,9 +1821,76 @@ const actionHandlers = {
     await ui.client.call("breakpoint", { action: "clear-all" });
     await ui.client.call("trapFilter", { clear: true });
     const res = await ui.client.call("run", { budget: action.budget ?? 100000000n, untilOutput: action.untilOutput }, { timeoutMs: 180000 });
-    await refreshSnapshot();
-    store[id] = { stop: res };
+    const snapshot = await refreshSnapshot();
+    const output = await ui.client.call("inspect", { kind: "output" });
+    const eventResult = await ui.client.call("inspect", { kind: "events", limit: 800 });
+    store[id] = { stop: res, snapshot, outputBytesHex: output.bytesHex || "", syscallEvents: eventResult.events.filter((e) => e.kind === "ecall") };
     return {};
+  },
+  async observeA1({ store, id, context }) {
+    await doResetFromUI(true, context);
+    const entry = await ui.client.call("inspect", { kind: "cpu" });
+    const startSym = ui.meta.kernel.symbols.start;
+    if (!startSym) throw new Error("kernel symbol start is unavailable");
+    const startAddr = "0x" + BigInt(startSym.addr).toString(16);
+    const stop = await setBreakpointsAndRun([startAddr], { budget: 1000000n });
+    const snapshot = await refreshSnapshot();
+    store[id] = {
+      entry: { pc: entry.pc, privilege: entry.privilege, satp: entry.csrs.satp, position: entry.position },
+      start: { addr: startAddr, pc: snapshot.cpu.pc, privilege: snapshot.cpu.privilege, satp: snapshot.cpu.csrs.satp, position: snapshot.cpu.position, stop },
+    };
+    return { toast: "Observed _entry and start in M-mode" };
+  },
+  async traceA4({ action, store, id }) {
+    const stopAt = async symbol => {
+      const sym = ui.meta.kernel.symbols[symbol];
+      if (!sym) throw new Error(`kernel symbol ${symbol} is unavailable`);
+      const addr = "0x" + BigInt(sym.addr).toString(16);
+      await ui.client.call("breakpoint", { action: "clear-all" });
+      await ui.client.call("breakpoint", { action: "set", addr, image: "kernel" });
+      const stop = await ui.client.call("run", { budget: action.budget ?? 900000000n }, { timeoutMs: 180000 });
+      const snapshot = await refreshSnapshot({ refreshInspector: false });
+      const current = snapshot.processes.active.find(p => p.ownedByHart0) || null;
+      return { symbol, addr, pc: snapshot.cpu.pc, privilege: snapshot.cpu.privilege, tick: snapshot.cpu.position.cycles, stop, current };
+    };
+    const userinit = await stopAt("userinit");
+    const firstSwtch = await stopAt("swtch");
+    const forkret = await stopAt("forkret");
+    store[id] = { userinit, firstSwtch, forkret };
+    return { toast: "Observed userinit, first swtch, and forkret" };
+  },
+  async traceA5({ action, store, id }) {
+    const stopAt = async (symbol, addrOverride = null, image = "kernel") => {
+      const sym = ui.meta.kernel.symbols[symbol];
+      const addr = addrOverride || (sym ? "0x" + BigInt(sym.addr).toString(16) : null);
+      if (!addr) throw new Error(`kernel symbol ${symbol} is unavailable`);
+      await ui.client.call("breakpoint", { action: "clear-all" });
+      await ui.client.call("breakpoint", { action: "set", addr, ...(image ? { image } : {}) });
+      const stop = await ui.client.call("run", { budget: action.budget ?? 50000000n }, { timeoutMs: 120000 });
+      const snapshot = await refreshSnapshot({ refreshInspector: false });
+      return { symbol, addr, stop, pc: snapshot.cpu.pc, privilege: snapshot.cpu.privilege, tick: snapshot.cpu.position.cycles, cpu: snapshot.cpu, current: snapshot.processes.active.find(p => p.ownedByHart0) || null };
+    };
+    const kexec = await stopAt("kexec");
+    const kexecRegs = Object.fromEntries(kexec.cpu.registers.map(r => [r.abi, r.value]));
+    let pathBytesHex = "";
+    try {
+      const pathRead = await ui.client.call("inspect", { kind: "memory", memKind: "virtual", va: kexecRegs.a0, length: 6, rootKind: "kernel", priv: "S" });
+      pathBytesHex = pathRead.bytesHex || "";
+    } catch {}
+    kexec.pathPointer = kexecRegs.a0;
+    kexec.pathBytesHex = pathBytesHex;
+    const prepareReturn = await stopAt("prepare_return");
+    const trampoline = ui.meta.kernel.symbols.trampoline;
+    const userret = ui.meta.kernel.symbols.userret;
+    if (!trampoline || !userret) throw new Error("trampoline/userret symbols are unavailable");
+    const userretAlias = "0x" + (0x3ffffff000n + BigInt(userret.addr) - BigInt(trampoline.addr)).toString(16);
+    const userretStop = await stopAt("userret", userretAlias, null);
+    const entry = "0x" + BigInt(ui.meta.userImages.init.entry).toString(16);
+    const initEntry = await stopAt("init-entry", entry, "init");
+    const eventResult = await ui.client.call("inspect", { kind: "events", limit: 800 });
+    const sret = eventResult.events.filter(e => e.kind === "trap_return" && e.toPriv === 0 && e.target === entry).at(-1) || null;
+    store[id] = { kexec, prepareReturn, userret: userretStop, initEntry, sret };
+    return { toast: `Observed kexec(/init), userret, and sret to init ${entry}` };
   },
   async prepareB2({ action, store, id, context }) {
     // B: submit echo hello and stop at echo entry
@@ -2721,36 +2788,70 @@ async function evaluateLessonPredicate(lesson, step) {
 }
 
 const lessonPredicates = {
-  async "A1"({ cpu, met }) {
-    return met(cpu.privilege === "M" && cpu.pc === "0x80000000" && cpu.csrs.satp.mode === "Bare", "Expected M-mode at _entry (0x80000000) with Bare addressing.");
+  async "A1"({ cpu, store, met }) {
+    const rec = store["A.A1"] || {};
+    const entryOk = rec.entry?.pc === "0x80000000" && rec.entry?.privilege === "M" && rec.entry?.satp?.raw === "0x0" && rec.entry?.satp?.mode === "Bare";
+    const startOk = rec.start?.pc === rec.start?.addr && rec.start?.privilege === "M" && rec.start?.satp?.raw === "0x0" && rec.start?.satp?.mode === "Bare";
+    return met(entryOk && startOk && cpu.pc === rec.start?.pc,
+      "Expected observed M-mode at _entry and start, with satp=0/Bare at both boundaries.",
+      { entry: rec.entry || null, start: rec.start ? { symbol: "start", addr: rec.start.addr, pc: rec.start.pc, privilege: rec.start.privilege, satp: rec.start.satp, position: rec.start.position } : null });
   },
-  async "A2"({ cpu, events, met }) {
+  async "A2"({ cpu, events, store, met }) {
     const main = ui.meta.kernel.symbols.main;
     const mainAddr = main ? "0x" + BigInt(main.addr).toString(16) : null;
     const mretEv = events.find((e) => e.kind === "trap_return" && e.target === mainAddr && e.toPriv === 1);
-    return met(cpu.pc === mainAddr && cpu.privilege === "S" && mretEv, "Expected S-mode at main with recorded mret transition to main.", { mainAddr, mretEvent: mretEv || null });
+    const before = store["A.A1"]?.start?.satp || null;
+    const after = cpu.csrs.satp;
+    return met(cpu.pc === mainAddr && cpu.privilege === "S" && !!mretEv && before?.mode === "Bare" && before?.raw === "0x0" && after.mode === "Bare" && after.raw === "0x0",
+      "Expected M→S mret into main with satp still Bare; retain the pre-kvminithart satp value for comparison.",
+      { mainAddr, privilege: cpu.privilege, mretEvent: mretEv || null, satpBeforeKvminithart: before, satpAtMain: after });
   },
-  async "A3"({ cpu, met }) {
-    const kp = ui.meta.kernel.symbols.kernel_pagetable;
-    return met(cpu.csrs.satp.mode === "Sv39" && cpu.csrs.satp.rootPa !== "0x0", "Expected satp mode Sv39 with a nonzero root after kvminithart (compare with Bare in A2).", { satp: cpu.csrs.satp });
+  async "A3"({ cpu, store, met }) {
+    const before = store["A.A2"]?.snapshot?.cpu?.csrs?.satp || null;
+    const after = cpu.csrs.satp;
+    const ppnMatchesRoot = after.rootPa === "0x" + (BigInt(after.ppn) * 4096n).toString(16);
+    return met(before?.mode === "Bare" && before?.raw === "0x0" && after.mode === "Sv39" && after.modeCode === 8 && after.ppn !== "0x0" && ppnMatchesRoot,
+      "Expected satp to change from Bare/zero at main to Sv39 mode 8 with a nonzero root PPN after kvminithart.",
+      { beforeKvminithart: before, afterKvminithart: after, rootPpn: after.ppn, ppnMatchesRoot });
   },
-  async "A4"({ snap, cpu, met }) {
-    const forkret = ui.meta.kernel.symbols.forkret;
-    const addr = forkret ? "0x" + BigInt(forkret.addr).toString(16) : null;
-    const cur = snap.processes.active.find((p) => p.ownedByHart0);
-    return met(cpu.pc === addr && cur && cur.pid === 1 && cur.state === "RUNNING", "Expected the first scheduled process (pid 1) running on hart 0 at forkret.", { current: cur || null });
+  async "A4"({ cpu, store, met }) {
+    const rec = store["A.A4"] || {};
+    const sameInitPid = rec.firstSwtch?.current?.pid === 1 && rec.forkret?.current?.pid === 1;
+    const ok = rec.userinit?.pc === rec.userinit?.addr && rec.firstSwtch?.pc === rec.firstSwtch?.addr && rec.forkret?.pc === rec.forkret?.addr && sameInitPid && rec.forkret?.current?.state === "RUNNING" && cpu.pc === rec.forkret.pc;
+    return met(ok, "Expected real stops at userinit, the first scheduler swtch, and forkret with pid 1 running at forkret.",
+      { userinit: rec.userinit || null, firstSwtch: rec.firstSwtch || null, forkret: rec.forkret || null });
   },
-  async "A5"({ snap, cpu, events, met }) {
-    const entry = "0x" + BigInt(ui.meta.userImages.init.entry).toString(16);
-    const cur = snap.processes.active.find((p) => p.ownedByHart0);
-    const sawSret = events.find((e) => e.kind === "trap_return" && e.target === entry && e.toPriv === 0);
-    return met(cpu.pc === entry && cpu.privilege === "U" && cur?.name === "init" && sawSret, "Expected user-mode init at its ELF entry with a recorded sret transition.", { entry, current: cur || null, sret: sawSret || null });
+  async "A5"({ cpu, store, met }) {
+    const rec = store["A.A5"] || {};
+    const init = "0x" + BigInt(ui.meta.userImages.init.entry).toString(16);
+    const kexecPath = rec.kexec?.pathBytesHex === "2f696e697400";
+    const ok = kexecPath && rec.kexec?.symbol === "kexec" && rec.prepareReturn?.symbol === "prepare_return" && rec.userret?.pc === rec.userret?.addr && rec.initEntry?.pc === init && rec.initEntry?.privilege === "U" && rec.initEntry?.current?.name === "init" && rec.sret?.target === init && rec.sret?.toPriv === 0 && cpu.pc === init;
+    return met(ok, "Expected observed kexec('/init'), prepare_return, trampoline userret, and sret to init's U-mode entry.",
+      { kexec: rec.kexec ? { pc: rec.kexec.pc, privilege: rec.kexec.privilege, pathPointer: rec.kexec.pathPointer, pathBytesHex: rec.kexec.pathBytesHex } : null, prepareReturn: rec.prepareReturn ? { pc: rec.prepareReturn.pc, privilege: rec.prepareReturn.privilege } : null, userret: rec.userret ? { pc: rec.userret.pc, addr: rec.userret.addr, privilege: rec.userret.privilege } : null, initEntry: rec.initEntry ? { pc: rec.initEntry.pc, privilege: rec.initEntry.privilege, current: rec.initEntry.current } : null, sret: rec.sret || null });
   },
-  async "A6"({ cpu, events, out, met }) {
-    const names = new Set(events.filter((e) => e.kind === "ecall").map((e) => e.syscallName));
-    const hasPrompt = out.includes("init: starting sh") && out.includes("$ ");
-    const needed = ["open", "fork", "exec"].filter((n) => !names.has(n));
-    return met(hasPrompt && needed.length === 0, hasPrompt ? (needed.length ? `Prompt observed; missing recorded syscalls: ${needed.join(", ")}` : "Prompt observed from UART with init open/fork/exec evidence.") : "Shell prompt not observed in UART output.", { observedSyscalls: [...names].sort() });
+  async "A6"({ cpu, snap, events, out, store, met }) {
+    const rec = store["A.A6"] || {};
+    const syscalls = rec.syscallEvents || events.filter(e => e.kind === "ecall");
+    const required = ["open", "fork", "exec"];
+    const observed = syscalls.filter(e => required.includes(e.syscallName)).map(e => ({ name: e.syscallName, syscall: e.syscall, args: e.args, seq: e.seq, before: e.before, after: e.after }));
+    const names = new Set(observed.map(e => e.name));
+    const consoleOpen = syscalls.find(e => e.syscallName === "open") || null;
+    let consolePathHex = "";
+    if (consoleOpen?.args?.[0]) {
+      try {
+        const path = await ui.client.call("inspect", { kind: "memory", memKind: "virtual", va: consoleOpen.args[0], length: 8, rootKind: "process", pid: 1, priv: "U" });
+        consolePathHex = path.bytesHex || "";
+      } catch {}
+    }
+    const processes = snap.processes.active.filter(p => p.name === "init" || p.name === "sh").map(p => ({ pid: p.pid, name: p.name, state: p.state, ownedByHart0: p.ownedByHart0 }));
+    const outputHex = rec.outputBytesHex || "";
+    const uartPrompt = events.filter(e => e.kind === "uart_tx").slice(-2).map(e => Number(e.byte));
+    const promptBytesHex = bytesToHex(uartPrompt);
+    const hasPrompt = out.includes("init: starting sh") && out.endsWith("$ ") && outputHex.endsWith("2420") && promptBytesHex === "2420";
+    const missing = required.filter(n => !names.has(n));
+    return met(hasPrompt && missing.length === 0 && consolePathHex === "636f6e736f6c6500" && processes.some(p => p.name === "sh"),
+      hasPrompt ? (missing.length ? `Prompt observed; missing named init syscalls: ${missing.join(", ")}` : (consolePathHex !== "636f6e736f6c6500" ? "The first init open path was not observed as console." : "Observed init open(\"console\"), fork, exec, init/sh process state, and raw UART prompt bytes 24 20.")) : "Shell prompt not verified in raw output and UART event bytes.",
+      { observedSyscalls: observed, consoleOpen: consoleOpen ? { seq: consoleOpen.seq, args: consoleOpen.args } : null, consolePathHex, processEvidence: processes, outputBytesHex: outputHex.slice(-96), promptBytesHex, promptText: out.slice(-48), currentPc: cpu.pc, currentPrivilege: cpu.privilege });
   },
   async "B1"({ snap, cpu, out, store, met }) {
     const cur = snap.processes.active.find((p) => p.ownedByHart0);
