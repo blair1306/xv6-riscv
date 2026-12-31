@@ -176,3 +176,12 @@ walk result, and verifies an invalid-PTE dead-end. It also exercises expansion
 to all 512 entries, captures light/dark screenshots for mapped, unmapped, and
 expanded-table views, and checks that the page fits one viewport while the
 inspector scrolls internally.
+
+## Observer effects
+
+Run `node lab/tests/observer-effects.mjs <repo>/lab/public` against a private build.
+It repeats the same real `echo hello | wc` shell recipe twice with inspectors
+closed, then with lightweight and heavy read polling. Heavy polling includes
+physical RAM windows, a kernel Sv39 walk, and device queues. The runner compares
+position, output, sampled state, retained event stream, and device state; it
+prints the build-bound JSON summary only after all comparisons pass.
