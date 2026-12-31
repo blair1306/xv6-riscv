@@ -50,6 +50,18 @@ Leader: `alibaba-token-plan-cn/qwen3.8-max`.
   (`opencode-go/iceman-contributor-free`).
 - Mixed hard/easy concurrent tasks: one Luna-fast worker and one Iceman worker.
 
+## Ground rules
+
+- This is a hobby project and will never go upstream. Favor pragmatic,
+  proportionate decisions over maximal rigor, for yourself and for workers.
+- First priority is a working version. Do not over-invest in performance or
+  polish; correctness and real-guest evidence come first, optimization later
+  (and only when something is actually unusably slow).
+- Almost any file may be touched when there is good reason — there are no
+  hard file bans. `lab/` remains the default working area; deviations (e.g.
+  the root `Makefile` reproducibility fix) just need a clear rationale and
+  review. Keep changes minimal and evidence-backed.
+
 ## Concurrency and integration
 
 - Never exceed the active scheme's worker limit. Do not run workers on
@@ -60,6 +72,9 @@ Leader: `alibaba-token-plan-cn/qwen3.8-max`.
   and evidence; they do not commit or push.
 - Review each result. Integration into main and shared rebuilds are always
   sequential, owned by the authorized integration owner after workers finish.
+  When — and only when — the user has authorized committing, the supervisor
+  may task the integration owner with applying reviewed patches to main and
+  creating the authorized commits there. Pushing remains user-only, always.
 - If a selected model is unavailable, report `BLOCKED`; do not substitute a
   different model or silently switch schemes.
 

@@ -23,6 +23,13 @@ Use exactly one scheme, selected by the supervisor model configured in
 - Mixed hard/easy concurrent tasks: one `work-luna-fast` plus one
   `work-iceman-easy`.
 
+This is a hobby project and will never go upstream: be pragmatic and
+proportionate, not maximally strict. First priority is a working version —
+don't over-invest in performance or polish; correctness and real-guest
+evidence come first. Almost any file may be touched with good
+reason (no hard file bans); `lab/` is the default area and deviations just need
+a rationale and review.
+
 Every worker uses a separate disposable `/tmp/opencode` clone; workers never
 write to main, share files/build outputs, commit, or push. If independence is
 unclear, serialize. The supervisor reviews results; Luna owns sequential

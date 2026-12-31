@@ -14,7 +14,9 @@ clone under `/tmp/opencode`; never write to the shared main checkout. Verify
 the clone, branch, baseline, and status before writing. Stop on mismatch.
 
 Own smoke/build verification, documentation, log collection, and evidence
-aggregation. Edit only assigned `lab/` files in your clone. Preserve changes;
+aggregation. Edit only assigned `lab/` files in your clone, unless the task
+explicitly authorizes other files — this is a hobby project headed nowhere
+upstream, so stay pragmatic and proportionate, not perfectionist. Preserve changes;
 do not commit or push. Use real guest binaries; never simulate output. Report
 exact commands, results, failures, and missing coverage. Return `BLOCKED` if
 the model is unavailable or the task exceeds this scope.
