@@ -412,6 +412,19 @@ def main():
             "flags": flags,
             "artifacts": artifact_hashes,
             "engine": engine_info,
+            "ui": {
+                path: sha256_file(LAB / path)
+                for path in sorted([
+                    "public/index.html",
+                    "public/app.js",
+                    "public/styles.css",
+                    "public/terminal.js",
+                    "public/lessons.js",
+                    "public/sw.js",
+                    "public/manifest.webmanifest",
+                    "worker/worker.js",
+                ])
+            },
         }
         build_id = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         native_fixture = {

@@ -64,16 +64,16 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   if (!url.pathname.startsWith(new URL("./", self.location).pathname)) return;
   event.respondWith((async () => {
-    const cached = await caches.match(req, { ignoreSearch: true });
-    if (cached) return cached;
     try {
       const res = await fetch(req);
       if (res.ok && CACHE_NAME) {
         const cache = await caches.open(CACHE_NAME);
-        cache.put(req, res.clone()).catch(() => {});
+        await cache.put(req, res.clone());
       }
       return res;
     } catch (e) {
+      const cached = await caches.match(req);
+      if (cached) return cached;
       const fallback = await caches.match(new URL("index.html", self.location).href);
       if (fallback) return fallback;
       throw e;
