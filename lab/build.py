@@ -350,7 +350,7 @@ def main():
             "make": tool_version(["make", "--version"]),
         }
         flags = {
-            "make": " ".join(make_cmd),
+            "make": " ".join(make_cmd).replace(str(tmp), "<build-dir>"),
             "cpus": 1,
             "qemu": "-machine virt -bios none -m 128M -smp 1 -nographic -global virtio-mmio.force-legacy=false -drive file=<fresh fs.img>,if=none,format=raw,id=x0 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0",
             "defines": "Makefile CFLAGS/LDFLAGS (unchanged)",

@@ -75,7 +75,7 @@ OBJCOPY = $(TOOLPREFIX)objcopy
 OBJDUMP = $(TOOLPREFIX)objdump
 
 # Deterministic builds.
-DETFLAGS = -ffile-prefix-map=$(srctree)=.
+DETFLAGS = -ffile-prefix-map=$(CURDIR)=/xv6-src -ffile-prefix-map=$(abspath $(objtree))=/xv6-build
 
 CFLAGS = -Wall -Werror -Wno-unknown-attributes -O -fno-omit-frame-pointer -ggdb -gdwarf-2
 CFLAGS += $(DETFLAGS)
