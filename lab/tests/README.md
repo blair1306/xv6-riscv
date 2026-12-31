@@ -105,3 +105,64 @@ transaction count, and evidence are retained in
 console transcript is in [`filesystem-guided-browser.log`](filesystem-guided-browser.log).
 This is a single-build, single-browser smoke run with bounded transaction
 capture, not proof of every scheduler interleaving, storage fault, or browser.
+
+## Isolated Docker runner build + smoke (host command)
+
+Run this on the Docker host from the directory containing `compose.yaml` and
+`compose.runner.yaml` (not inside the OpenCode container). It keeps the main
+checkout read-only, builds from a disposable `/tmp/opencode` clone, and leaves
+main unchanged. Requires the runner image to include native `build-essential`
+(for `mkfs`) and `CHROME_BIN=/usr/bin/chromium`. No Docker socket, privileged
+mode, or Bubblewrap needed.
+
+```sh
+set -o pipefail
+docker compose -f compose.yaml -f compose.runner.yaml --profile xv6 \
+  run --rm -T xv6-runner bash -seu <<'RUNNER' 2>&1 | tee "xv6-replay-$(date +%Y%m%d-%H%M%S).log"
+set -o pipefail
+main=/input/xv6-riscv
+
+test -d "$main"
+findmnt -n -o OPTIONS -T "$main" | grep -Eq '(^|,)ro(,|$)' ||
+  { echo "STOP: $main is not mounted read-only"; exit 1; }
+
+mkdir -p /tmp/opencode
+scratch=$(mktemp -d /tmp/opencode/xv6-replay.XXXXXXXX)
+git -c safe.directory="$main" clone --no-local --no-checkout "$main" "$scratch/src"
+cd "$scratch/src"
+git checkout --detach HEAD
+
+for f in lab/build.py lab/engine/engine.c lab/public/app.js \
+         lab/public/lessons.js lab/worker/worker.js \
+         lab/tests/replay-full-state.mjs; do
+  install -m 644 "$main/$f" "$f"
+done
+cp -aL "$main/lab/tests/node_modules" lab/tests/
+
+build=$(realpath lab/build.py)
+test "$build" = "$scratch/src/lab/build.py"
+python3 "$build"
+
+python3 - <<'PY'
+import json
+from pathlib import Path
+m = json.loads(Path("lab/public/assets/manifest.json").read_text())
+assert m["engineApiVersion"] == 2
+assert m["nativeBoot"]["passed"] is True and m["nativeBoot"]["runs"] == 2
+assert m["nativeFixture"]["passed"] is True
+assert m["nativeFixture"]["buildId"] == m["buildId"]
+print("Native gates PASS:", m["buildId"])
+PY
+
+cmp lab/worker/worker.js lab/public/worker/worker.js
+sha256sum lab/public/worker/worker.js lab/public/assets/{manifest.json,engine.js,engine.wasm}
+
+export CHROME_BIN=/usr/bin/chromium
+node lab/tests/boot-gate.mjs
+node lab/tests/replay-full-state.mjs "$PWD/lab/public"
+RUNNER
+```
+
+The host log is the durable evidence (includes `PASS` lines and build/worker
+hashes). The runner filesystem is temporary; rerun only when you need a fresh
+verification.
