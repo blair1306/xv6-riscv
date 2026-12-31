@@ -205,6 +205,8 @@ const ui = {
   workerGeneration: 0,
   schedulerSamples: [],
   schedulerCaptureStartedAt: null,
+  initReady: false,
+  initPromise: null,
   previousCpuValues: null,
   previousCpuPosition: null,
   cpuChanges: {},
@@ -1318,7 +1320,7 @@ async function callMaybeBranch(type, args, promptText) {
 
 function setRunning(running) {
   ui.running = running;
-  $("#btnRun").disabled = running;
+  $("#btnRun").disabled = running || !ui.initReady;
   $("#btnPause").disabled = !running;
   $("#btnStep").disabled = running;
   $("#btnBack").disabled = running;
@@ -1327,6 +1329,16 @@ function setRunning(running) {
   $("#btnShell").disabled = running;
   updatePositionLabel();
   if (!running && ui.snapshot) updateHeaderFromSnapshot(ui.snapshot);
+}
+
+function setTransportReady(ready) {
+  ui.initReady = ready;
+  for (const id of ["btnRun", "btnEntry", "btnWelcomeEntry", "btnFollow"]) {
+    const button = $(`#${id}`);
+    if (button) button.disabled = !ready || (id === "btnRun" && ui.running);
+  }
+  const submit = $('#terminalForm button[type="submit"]');
+  if (submit) submit.disabled = !ready;
 }
 
 async function doResetFromUI(quiet = false, context = null) {
@@ -1354,12 +1366,15 @@ async function doResetFromUI(quiet = false, context = null) {
 }
 
 async function doBootEntry() {
+  await ui.initPromise;
+  if (!ui.initReady) return;
   await doResetFromUI(true);
   toast("Paused at _entry in machine mode");
 }
 
 async function doRunToShell() {
-  if (ui.running) return;
+  await ui.initPromise;
+  if (!ui.initReady || ui.running) return;
   invalidateLessonProgress();
   setRunning(true);
   setStatus("running to shell", "accent");
@@ -1488,6 +1503,7 @@ function setupTerminal() {
   const input = $("#terminalInput");
   form.addEventListener("submit", async (ev) => {
     ev.preventDefault();
+    if (!ui.initReady) return;
     const raw = input.value;
     if (!raw.length) return;
     const text = raw + "\n";
@@ -3144,6 +3160,7 @@ function setupEvents() {
 }
 
 async function restartWorker() {
+  setTransportReady(false);
   clearCpuChangeBaseline();
   invalidateLessonProgress();
   if (ui.running) { try { await ui.client.call("pause", {}, { timeoutMs: 5000 }); } catch {} }
@@ -3152,7 +3169,10 @@ async function restartWorker() {
   wireClient();
   $("#crashBanner").hidden = true;
   try {
-    await initWithWorker();
+    ui.initPromise = initWithWorker();
+    await ui.initPromise;
+    setTransportReady(true);
+    setRunning(false);
     toast("Worker restarted from clean image; previous state was lost");
   } catch (e) {
     showCrash(`restart failed: ${e.message}`);
@@ -3191,6 +3211,7 @@ async function initWithWorker() {
 }
 
 async function init() {
+  setTransportReady(false);
   initTheme();
   setupEvents();
   setupResizer();
@@ -3198,7 +3219,10 @@ async function init() {
   ui.client = new WorkerClient();
   wireClient();
   try {
-    await initWithWorker();
+    ui.initPromise = initWithWorker();
+    await ui.initPromise;
+    setTransportReady(true);
+    setRunning(false);
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("./sw.js").catch(() => {});
     }

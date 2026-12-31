@@ -257,3 +257,5 @@ body[data-priv="m"] main { border-top-color: var(--priv-m); }
 @media (prefers-reduced-motion: reduce) { body main { transition: none !important; } }
 .kv.changed { background: var(--highlight); border-radius: 4px; }
 .storage-notice { color: var(--warn); font-weight: 600; }
+
+button:disabled { opacity: .58; cursor: not-allowed; filter: saturate(.55); }
