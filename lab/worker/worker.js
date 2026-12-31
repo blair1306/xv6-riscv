@@ -5,7 +5,7 @@
 // The UI talks to it only through versioned request/reply records.
 
 const SCHEMA_VERSION = 1;
-const ENGINE_API_VERSION = 1;
+const ENGINE_API_VERSION = 2;
 const RAM_BASE = 0x80000000n;
 const RAM_SIZE = 128n * 1024n * 1024n;
 const PHYSTOP = RAM_BASE + RAM_SIZE;
@@ -147,6 +147,7 @@ const session = {
   loaded: false,
   output: new Uint8Array(1 << 18),
   outputLen: 0,
+  outputDropped: 0,
   outputMax: 8 << 20,
   events: [],
   eventsMax: 120000,
@@ -156,6 +157,7 @@ const session = {
   inputEvents: [],
   inputMax: 8192,
   checkpoints: [],
+  resetBaseline: null,
   checkpointId: 1,
   maxCheckpoints: 32,
   checkpointInterval: 5_000_000n,
@@ -183,13 +185,15 @@ const control = {
   pauseRequest: null,
   abort: false,
   running: false,
+  seeking: false,
+  seekCancelReason: null,
   activeRequest: null,
 };
 
 // ------------------------------------------------------------------ engine load
 
 function makeReply(req, ok, payload) {
-  const base = session.M ? positionObject(readCpu()) : { cycles: "0x0", retired: "0x0", attempts: "0x0", time: "0x0" };
+  const base = machine.M ? positionObject(readCpu()) : { cycles: "0x0", retired: "0x0", attempts: "0x0", time: "0x0", eventSeq: "0x0" };
   const r = {
     type: "reply",
     requestId: req?.requestId ?? null,
@@ -303,6 +307,9 @@ function installPristineMachine() {
   machine.disk.fill(0);
   machine.disk.set(machine.pristineDisk, 0);
   M._eng_reset(0);
+  // _eng_reset pushes the reset event after sync_public(), so refresh the
+  // public registers once more before capturing the baseline event cursor.
+  M._eng_snapshot_devices();
   M._eng_evt_clear();
   M._eng_out_clear();
   M._eng_dirty_clear();
@@ -312,11 +319,13 @@ function installPristineMachine() {
   M._eng_watch_clear();
   M._eng_trap_filter_clear();
   session.outputLen = 0;
+  session.outputDropped = 0;
   session.events = [];
   session.eventsDroppedBefore = 0n;
   session.inputEvents = [];
   session.checkpoints = [];
   session.checkpointId = 1;
+  session.diskBaseline = machine.disk.slice();
   session.lastCheckpointCycle = -1n;
   session.furthestCycle = 0n;
   session.furthestAttempts = 0n;
@@ -329,6 +338,25 @@ function installPristineMachine() {
   machine.procGenerations.fill(0);
   machine.procLastPid.fill(0);
   session.eventSeq = 1n;
+  const cpu = readCpu();
+  session.resetBaseline = {
+    pinned: true,
+    id: 0,
+    cycles: cpu.cycles,
+    retired: cpu.retired,
+    attempts: cpu.attempts,
+    state: engineStateSnapshot(),
+    patch: new Map(),
+    diskCopy: false,
+    disk: null,
+    inputCount: 0,
+    lastInputEvent: null,
+    outputLength: 0,
+    outputDropped: 0,
+    eventSeq: cpu.evtSeq,
+    eventIndex: 0,
+    createdAt: Date.now(),
+  };
 }
 
 // ------------------------------------------------------------------ memory access
@@ -456,8 +484,10 @@ function appendOutput(bytes) {
     // Bound guest-derived output; keep the tail and mark overflow.
     const keep = Math.max(0, session.outputMax - bytes.length);
     if (session.outputLen > keep) {
+      const dropped = session.outputLen - keep;
       session.output.copyWithin(0, session.outputLen - keep, session.outputLen);
       session.outputLen = keep;
+      session.outputDropped += dropped;
     }
   }
   if (session.outputLen + bytes.length > session.output.length) {
@@ -584,6 +614,23 @@ function decodeEvent(raw) {
   return rec;
 }
 
+function eventArgsEqual(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function eventReplayMatches(expected, actual) {
+  return expected.kind === actual.kind &&
+    (expected.kindCode === undefined || expected.kindCode === actual.kindCode) &&
+    expected.flags === actual.flags &&
+    expected.before === actual.before && expected.after === actual.after &&
+    expected.pc === actual.pc && expected.a === actual.a &&
+    expected.b === actual.b && expected.c === actual.c &&
+    eventArgsEqual(expected.args, actual.args);
+}
+
 function drainEngineEvents({ replay = false, replayEvents = null } = {}) {
   const count = machine.M._eng_evt_count() >>> 0;
   if (!count) return null;
@@ -623,7 +670,7 @@ function drainEngineEvents({ replay = false, replayEvents = null } = {}) {
     for (const rec of decoded) {
       const expected = replayEvents?.get(rec.seq.toString());
       if (expected) {
-        if (expected.kind !== rec.kind || expected.before !== rec.before || expected.after !== rec.after || expected.pc !== rec.pc || expected.a !== rec.a || expected.b !== rec.b || expected.c !== rec.c) {
+        if (!eventReplayMatches(expected, rec)) {
           return { divergence: { component: "events", seq: hx(rec.seq), expected: eventToPortable(expected), actual: eventToPortable(rec) } };
         }
       }
@@ -697,21 +744,45 @@ function publicEvents({ sinceSeq = null, beforeSeq = null, limit = 500, eventKin
 
 // ------------------------------------------------------------------ checkpoints/history
 
+// Keep in sync with STATE_BUF_CAP / loader status codes in engine.c.
+const ENGINE_STATE_MAX = 65536;
+const ENGINE_STATE_LOAD_ERRORS = {
+  "-1": "invalid snapshot length",
+  "-2": "snapshot exceeds engine state buffer",
+  "-3": "invalid snapshot header",
+  "-4": "unsupported snapshot version",
+  "-5": "truncated snapshot payload",
+  "-6": "snapshot length mismatch",
+  "-7": "invalid input queue state",
+  "-8": "invalid snapshot field",
+};
+
 function engineStateSnapshot() {
   const M = machine.M;
   M._eng_state_save();
   const len = M._eng_state_size() >>> 0;
+  if (!len) throw new Error("engine state serialization failed");
+  if (len > ENGINE_STATE_MAX) throw new Error(`engine state snapshot too large (${len} > ${ENGINE_STATE_MAX})`);
   const ptr = M._eng_state_ptr() >>> 0;
   return new Uint8Array(M.HEAPU8.buffer, ptr, len).slice();
 }
 
 function engineStateRestore(bytes) {
   const M = machine.M;
+  if (!(bytes instanceof Uint8Array)) throw new TypeError("state snapshot must be a Uint8Array");
+  if (bytes.length === 0) throw new Error("state snapshot is empty");
+  if (bytes.length > ENGINE_STATE_MAX) throw new Error(`state snapshot too large (${bytes.length} > ${ENGINE_STATE_MAX})`);
   const ptr = M._eng_state_ptr() >>> 0;
-  // Engine state buffer cap is 64 KiB; saved length is bounded by that.
-  if (bytes.length > 65536) throw new Error("state snapshot too large");
+  if (ptr + bytes.length > M.HEAPU8.length) throw new Error("state snapshot buffer out of bounds");
   M.HEAPU8.set(bytes, ptr);
-  M._eng_state_load();
+  const rc = M._eng_state_load(bytes.length >>> 0) | 0;
+  if (rc !== 0) {
+    const detail = ENGINE_STATE_LOAD_ERRORS[String(rc)] || "unknown state loader error";
+    const err = new Error(`state snapshot restore failed (${rc}: ${detail})`);
+    err.code = "state_load_failed";
+    err.engineCode = rc;
+    throw err;
+  }
 }
 
 function dirtyPageIndices() {
@@ -749,6 +820,18 @@ function takeCheckpoint({ force = false } = {}) {
     const last = session.checkpoints[session.checkpoints.length - 1];
     if (last.cycles === cpu.cycles) return last;
   }
+  // Record only inputs queued at or before this cycle.  Inputs queued later
+  // remain replay inputs when seeking forward from this checkpoint, even if
+  // they already exist in the worker's retained history while browsing.
+  let inputCount = 0;
+  let lastInputEvent = null;
+  for (const ev of session.inputEvents) {
+    const queuedAt = parseBigIntStrict(ev?.queuedAt);
+    if (queuedAt === null || queuedAt <= cpu.cycles) {
+      inputCount++;
+      lastInputEvent = ev;
+    }
+  }
   const state = engineStateSnapshot();
   const pages = dirtyPageIndices();
   const patch = new Map();
@@ -761,8 +844,14 @@ function takeCheckpoint({ force = false } = {}) {
   if (dDirty) {
     disk = diskBytesCopy();
   } else {
-    const last = session.checkpoints.length ? session.checkpoints[session.checkpoints.length - 1] : null;
-    disk = last ? last.disk : session.diskBaseline || (session.diskBaseline = diskBytesCopy());
+    // When browsing an older position, the last retained checkpoint can be in
+    // the future relative to the current CPU.  Share the disk of the nearest
+    // retained checkpoint at or before this position instead of a future one.
+    let nearest = null;
+    for (const c of session.checkpoints) {
+      if (c.cycles <= cpu.cycles && (!nearest || c.cycles > nearest.cycles)) nearest = c;
+    }
+    disk = nearest ? nearest.disk : session.diskBaseline || (session.diskBaseline = diskBytesCopy());
   }
   machine.M._eng_dirty_clear();
   machine.M._eng_ddisk_clear();
@@ -775,8 +864,10 @@ function takeCheckpoint({ force = false } = {}) {
     patch,
     disk,
     diskCopy: dDirty,
-    inputCount: session.inputEvents.length,
+    inputCount,
+    lastInputEvent,
     outputLength: session.outputLen,
+    outputDropped: session.outputDropped,
     eventSeq: cpu.evtSeq,
     eventIndex: session.events.length,
     createdAt: Date.now(),
@@ -814,6 +905,8 @@ function restorePristineRam() {
 }
 
 function restoreCheckpoint(cp) {
+  if (!cp) return false;
+  if (cp.pinned) return restoreBaseline();
   const M = machine.M;
   restorePristineRam();
   // Find cp's position in retained list and apply patches in order from the
@@ -836,19 +929,31 @@ function restoreCheckpoint(cp) {
 }
 
 function restoreBaseline() {
-  installPristineMachine();
+  const baseline = session.resetBaseline;
   const M = machine.M;
-  // keep worker-level future history? Caller decides.
-  M._eng_evt_clear();
-  M._eng_out_clear();
+  if (!baseline || !baseline.state) return false;
+  restorePristineRam();
+  const disk = session.diskBaseline || machine.pristineDisk;
+  if (!disk) return false;
+  machine.disk.set(disk, 0);
+  engineStateRestore(baseline.state);
+  // Non-destructive restore: worker history, output cursor, checkpoints and
+  // future remain intact; only the guest baseline state is reapplied.
   M._eng_dirty_clear();
   M._eng_ddisk_clear();
-  session.outputLen = 0;
+  M._eng_out_clear();
+  M._eng_evt_clear();
+  session.lastCheckpointCycle = baseline.cycles;
+  return true;
 }
 
 function checkpointInfo() {
   const cps = session.checkpoints;
-  const current = session.M ? readCpu() : null;
+  const current = machine.M ? readCpu() : null;
+  let preceding = null;
+  if (current) {
+    for (const c of cps) if (c.cycles <= current.cycles && (!preceding || c.cycles > preceding.cycles)) preceding = c;
+  }
   return {
     retained: cps.map((c) => ({
       id: c.id,
@@ -867,7 +972,7 @@ function checkpointInfo() {
     current: current ? hx(current.cycles) : "0x0",
     furthest: hx(session.furthestCycle),
     browsing: session.browsing,
-    replayCostHint: current && cps.length ? hx(current.cycles - cps[cps.length - 1].cycles) : "0x0",
+    replayCostHint: current && preceding ? hx(current.cycles - preceding.cycles) : "0x0",
     eventsRetained: {
       firstSeq: session.events.length ? hx(session.events[0].seq) : null,
       lastSeq: session.events.length ? hx(session.events[session.events.length - 1].seq) : null,
@@ -1097,10 +1202,14 @@ function decodeTrapframe(pa) {
 
 function decodeContext(procAddr) {
   const st = struct("context");
+  const procSt = struct("proc");
   if (!st) return null;
+  const contextOff = procSt ? memberOff("proc", "context") : null;
+  if (contextOff === null) return null;
+  const base = procAddr + BigInt(contextOff);
   const out = {};
   for (const m of st.members) {
-    out[m.name] = hx(readPhys(procAddr + BigInt(m.offset), 8));
+    out[m.name] = hx(readPhys(base + BigInt(m.offset), 8));
   }
   return out;
 }
@@ -1575,21 +1684,26 @@ function decodeBufferCache() {
 }
 
 function diskBlockBytes(blockNo, source = "durable") {
-  const off = Number(blockNo) * 1024;
-  if (off < 0 || off + 1024 > machine.diskView.length) return null;
+  const n = Number(blockNo);
+  if (!Number.isSafeInteger(n) || n < 0) return null;
+  const off = n * 1024;
+  if (!machine.diskView || off < 0 || off + 1024 > machine.diskView.length) return null;
   if (source === "durable") return machine.diskView.slice(off, off + 1024);
   if (source === "cached") {
     const bcSym = sym("bcache") || sym("$bcache");
     const bufSt = struct("buf");
     if (!bcSym || !bufSt) return null;
-    const base = BigInt(bcSym.addr);
+    const bcSt = struct("$bcache");
     const bufOff = memberOff("$bcache", "buf");
-    const count = Math.floor((Number(struct("$bcache").size) - Number(bufOff)) / Number(bufSt.size));
+    if (!bcSt || bufOff === null) return null;
+    const base = BigInt(bcSym.addr);
+    const count = Math.floor((Number(bcSt.size) - Number(bufOff)) / Number(bufSt.size));
     for (let i = 0; i < count; i++) {
       const addr = base + BigInt(bufOff) + BigInt(i) * BigInt(bufSt.size);
       if (!readStruct32(addr, "buf", "valid")) continue;
-      if (readStruct32(addr, "buf", "blockno") === Number(blockNo)) {
+      if (readStruct32(addr, "buf", "blockno") === n) {
         const dataOff = memberOff("buf", "data");
+        if (dataOff === null) return null;
         const bytes = readPhysBytes(addr + dataOff, 1024);
         if (bytes) return bytes;
       }
@@ -1599,12 +1713,29 @@ function diskBlockBytes(blockNo, source = "durable") {
   return null;
 }
 
-function inspectFilesystem(opts = {}) {
+function decodeDiskLogHeader(log) {
+  if (!log || !Number.isSafeInteger(log.start) || log.start < 0) return null;
+  const bytes = diskBlockBytes(log.start, "durable");
+  if (!bytes) return null;
+  const n = bytes[0] | (bytes[1] << 8) | (bytes[2] << 16) | (bytes[3] << 24);
+  if (!Number.isSafeInteger(n) || n < 0) return null;
+  const boundedN = Math.min(n, 30);
+  const blocks = [];
+  for (let i = 0; i < boundedN; i++) {
+    const off = 4 + i * 4;
+    const b = bytes[off] | (bytes[off + 1] << 8) | (bytes[off + 2] << 16) | (bytes[off + 3] << 24);
+    if (!Number.isSafeInteger(b) || b < 0) blocks.push(null);
+    else blocks.push(b);
+  }
+  return { n: boundedN === n ? n : boundedN, rawN: n, headerHex: hexBytes(bytes), blocks };
+}
+
+async function inspectFilesystem(opts = {}) {
   const cpu = readCpu();
   const procs = decodeProcesses(cpu);
   const cur = procs.active.find((p) => p.ownedByHart0) || null;
   const sb = decodeSuperblock();
-  const log = decodeLogInfo();
+  let log = decodeLogInfo();
   const buffers = decodeBufferCache();
   const fds = [];
   let cwd = null;
@@ -1618,28 +1749,117 @@ function inspectFilesystem(opts = {}) {
     cwd = readStruct64(procAddr, "proc", "cwd") ? decodeInodeAt(readStruct64(procAddr, "proc", "cwd")) : null;
     if (!cwd) cwd = null;
   }
+
+  const diskHeader = log ? decodeDiskLogHeader(log) : null;
+  if (log) {
+    const diskN = diskHeader ? diskHeader.n : 0;
+    const diskBlocks = diskHeader ? diskHeader.blocks : [];
+    log = {
+      ...log,
+      diskHeaderN: diskN,
+      diskHeaderRawN: diskHeader ? diskHeader.rawN : null,
+      diskHeaderBlocks: diskBlocks,
+      diskHeaderBlocksHex: diskBlocks.map((x) => x === null ? null : "0x" + x.toString(16)),
+    };
+  }
+
+  const size = sb ? Number(sb.raw.size) : null;
+  const makeMappings = (source, headerN, headerBlocks) => {
+    const out = [];
+    if (!log || !Array.isArray(headerBlocks)) return out;
+    const boundedN = Math.min(Math.max(0, Number(headerN) || 0), 30, headerBlocks.length);
+    for (let tail = 0; tail < boundedN; tail++) {
+      const homeBlock = headerBlocks[tail];
+      const logBlock = log.start + tail + 1;
+      if (!Number.isSafeInteger(homeBlock) || homeBlock < 0) continue;
+      if (Number.isSafeInteger(size) && (logBlock < 0 || logBlock >= size || homeBlock < 0 || homeBlock >= size)) continue;
+      out.push({ source, tail, homeBlock, logBlock });
+    }
+    return out;
+  };
+
+  const diskMappings = diskHeader
+    ? makeMappings("disk", diskHeader.n, diskHeader.blocks)
+    : [];
+  const memoryHeaderBlocks = Array.isArray(log?.headerBlocks) ? log.headerBlocks : [];
+  const memoryMappings = log
+    ? makeMappings("memory", log.headerN, memoryHeaderBlocks)
+    : [];
+  const mappings = [...diskMappings, ...memoryMappings];
+
+  const includeBlockData = opts.includeBlockData === true;
+  const logEntries = [];
+  if (includeBlockData) {
+    const seen = new Set();
+    for (const m of mappings) {
+      if (logEntries.length >= 30) break;
+      const key = `${m.source}:${m.tail}:${m.homeBlock}:${m.logBlock}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const logBytes = diskBlockBytes(m.logBlock, "durable");
+      const homeBytes = diskBlockBytes(m.homeBlock, "durable");
+      const cachedBytes = diskBlockBytes(m.homeBlock, "cached");
+      logEntries.push({
+        ...m,
+        logBlockHex: logBytes ? hexBytes(logBytes) : null,
+        logBlockSha256: logBytes ? await sha256Hex(logBytes) : null,
+        homeBlockHex: homeBytes ? hexBytes(homeBytes) : null,
+        homeBlockSha256: homeBytes ? await sha256Hex(homeBytes) : null,
+        cachedHomeBlockHex: cachedBytes ? hexBytes(cachedBytes) : null,
+        cachedHomeBlockSha256: cachedBytes ? await sha256Hex(cachedBytes) : null,
+      });
+    }
+  }
+
   const blockViews = [];
   const requestedBlocks = [];
-  if (opts.blockNo !== undefined) requestedBlocks.push(Number(opts.blockNo));
-  if (log) for (const b of log.headerBlocks) requestedBlocks.push(b);
+  if (opts.blockNo !== undefined) {
+    const b = Number(opts.blockNo);
+    if (Number.isSafeInteger(b)) requestedBlocks.push(b);
+  }
+  if (log) {
+    for (const b of diskMappings.map((m) => m.homeBlock)) if (Number.isSafeInteger(b)) requestedBlocks.push(b);
+    for (const b of memoryMappings.map((m) => m.homeBlock)) if (Number.isSafeInteger(b)) requestedBlocks.push(b);
+  }
   for (const b of [...new Set(requestedBlocks)].slice(0, 16)) {
+    if (!Number.isSafeInteger(b) || b < 0) continue;
+    const mapping = mappings.find((m) => m.homeBlock === b);
     const durable = diskBlockBytes(b, "durable");
     const cached = diskBlockBytes(b, "cached");
-    const logged = log && log.headerBlocks.includes(b) ? cached : null;
+    const logged = mapping ? diskBlockBytes(mapping.logBlock, "durable") : null;
     blockViews.push({
       blockNo: b,
-      inRange: sb ? b >= 0 && b < sb.raw.size : false,
+      inRange: sb && Number.isSafeInteger(sb.raw.size) ? b >= 0 && b < sb.raw.size : false,
+      logBlockNo: mapping ? mapping.logBlock : null,
+      homeBlockNo: b,
+      mappingSource: mapping ? mapping.source : null,
+      mappingTail: mapping ? mapping.tail : null,
       durableHex: durable ? hexBytes(durable) : null,
       cachedHex: cached ? hexBytes(cached) : null,
       loggedHex: logged ? hexBytes(logged) : null,
-      note: "cached, logged and durable bytes are shown separately; a console write does not imply a file data block write",
+      loggedSha256: logged ? await sha256Hex(logged) : null,
+      durableSha256: durable ? await sha256Hex(durable) : null,
+      cachedSha256: cached ? await sha256Hex(cached) : null,
+      note: "logged bytes come from the durable on-disk log data block; durable bytes come from the home block; cached bytes come from the live buffer cache",
     });
   }
+
   return {
     readOnly: true,
     source: "on-disk fs.img and decoded kernel structures",
     superblock: sb,
     log,
+    diskHeader: diskHeader ? {
+      block: log.start,
+      n: diskHeader.n,
+      rawN: diskHeader.rawN,
+      blocks: diskHeader.blocks,
+      rawHex: includeBlockData ? diskHeader.headerHex : undefined,
+    } : null,
+    logEntries,
+    logMappings: diskMappings,
+    memoryMappings,
+    mappings,
     buffers,
     currentProcess: cur ? { index: cur.index, pid: cur.pid, name: cur.name, cwd } : null,
     fileDescriptors: fds,
@@ -2123,10 +2343,18 @@ function queueInput(opts = {}) {
   const cpu = readCpu();
   const boundary = toBig(opts.boundary ?? cpu.cycles);
   if (boundary < cpu.cycles) throw new Error("input boundary is in the past");
+  const enginePending = cpu.inputTail - cpu.inputHead;
+  const engineCap = 4096n; // keep in sync with INPUT_CAP in engine.c
+  if (enginePending < 0n || enginePending > engineCap) throw new Error("engine input ring state is invalid");
+  if (BigInt(bytes.length) > engineCap - enginePending) throw new Error("input queue full");
+  let nextIndex = session.inputEvents.length
+    ? Number(session.inputEvents[session.inputEvents.length - 1].index) + 1
+    : 0;
+  if (!Number.isSafeInteger(nextIndex) || nextIndex < 0) throw new Error("input history index is invalid");
   for (const b of bytes) {
     const r = machine.M._eng_input_at(Number(b) >>> 0, boundary);
     if (r !== 0) throw new Error("input queue full");
-    session.inputEvents.push({ index: session.inputEvents.length, byte: b, time: boundary, queuedAt: cpu.cycles });
+    session.inputEvents.push({ index: nextIndex++, byte: b, time: boundary, queuedAt: cpu.cycles });
     if (session.inputEvents.length > session.inputMax) session.inputEvents.shift();
   }
   // Record queued inputs in the event stream too (engine already logged
@@ -2140,137 +2368,1025 @@ function restoreConfigAfterReplay() {
   applyDebugConfigToEngine();
 }
 
-async function seekTo(targetCycle, opts = {}) {
-  const target = toBig(targetCycle);
-  const currentCpu = readCpu();
-  const currentCp = takeCheckpoint({ force: true });
-  const currentSnapshot = { cp: currentCp, outputLen: session.outputLen, inputCount: session.inputEvents.length, eventLen: session.events.length, furthestCycle: session.furthestCycle, furthestAttempts: session.furthestAttempts, furthestRetired: session.furthestRetired, browsing: session.browsing };
-  const fail = async (component, detail) => {
-    // Restore the previous state on failure.
-    restoreCheckpoint(currentSnapshot.cp);
-    session.outputLen = currentSnapshot.outputLen;
-    restoreConfigAfterReplay();
-    return { ok: false, error: { code: "restore_failed", component, detail, preservedPreviousState: true } };
-  };
-  if (target < 0n) return fail("position", "target before reset");
-  if (target > session.furthestCycle) return fail("position", "target is beyond the furthest recorded position");
-  // Choose nearest checkpoint <= target (and closest to target).
-  let cp = null;
-  for (const c of session.checkpoints) if (c.cycles <= target && (!cp || c.cycles > cp.cycles)) cp = c;
-  let startCycle = 0n;
-  let startInputCount = 0;
-  let startOutputLen = 0;
-  let replayEvents = new Map();
-  let replayOut = [];
-  let replayFromCp = false;
-  let baseCp = cp;
-  // Save debugger config and clear it during replay.
-  const savedConfig = session.debugConfig || { breakpoints: [], watches: [], trapFilter: null };
-  clearDebugConfigOnEngine();
+function parseSeekPosition(value) {
+  if (typeof value === "bigint") return value;
+  if (typeof value === "number") return Number.isSafeInteger(value) ? BigInt(value) : null;
+  if (typeof value !== "string") return null;
+  const text = value.trim();
+  if (!text) return null;
+  if (/^[+-]?0[xX][0-9a-fA-F]+$/.test(text)) {
+    const negative = text[0] === "-";
+    const body = text.replace(/^[+-]/, "");
+    const n = BigInt(body);
+    return negative ? -n : n;
+  }
+  if (/^[+-]?[0-9]+$/.test(text)) return BigInt(text);
+  return null;
+}
+
+function parseBigIntStrict(value) {
   try {
-    if (cp && cp.cycles === target) {
-      if (!restoreCheckpoint(cp)) return await fail("checkpoint", "could not restore checkpoint");
-      startCycle = cp.cycles;
-      startInputCount = cp.inputCount;
-      startOutputLen = cp.outputLength;
-      session.outputLen = Math.min(session.outputLen, cp.outputLength);
-      replayFromCp = true;
-    } else if (cp) {
-      if (!restoreCheckpoint(cp)) return await fail("checkpoint", "could not restore checkpoint");
-      startCycle = cp.cycles;
-      startInputCount = cp.inputCount;
-      startOutputLen = cp.outputLength;
-      replayFromCp = true;
+    if (typeof value === "bigint") return value;
+    if (typeof value === "number") return Number.isSafeInteger(value) ? BigInt(value) : null;
+    if (typeof value === "string" && /^[+-]?[0-9]+$/.test(value.trim())) return BigInt(value.trim());
+  } catch {}
+  return null;
+}
+
+function bytesEqual(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+const REPLAY_BATCH = 100_000n;
+
+function preflightSeekReplay(startCp, target) {
+  const startCycle = parseBigIntStrict(startCp.cycles);
+  if (startCycle === null || startCycle < 0n || startCycle > target) {
+    return { ok: false, component: "position", detail: "replay start checkpoint is invalid" };
+  }
+  const startAttempts = parseBigIntStrict(startCp.attempts);
+  if (startAttempts === null || startAttempts < 0n) {
+    return { ok: false, component: "position", detail: "replay start checkpoint attempts cursor is invalid" };
+  }
+  const startEventSeq = parseBigIntStrict(startCp.eventSeq);
+  if (startEventSeq === null || startEventSeq < 0n) {
+    return { ok: false, component: "events", detail: "checkpoint event cursor is invalid" };
+  }
+  const inputEvents = session.inputEvents;
+  if (!Array.isArray(inputEvents) || !Number.isSafeInteger(session.inputMax) || session.inputMax < 0 ||
+      inputEvents.length > session.inputMax) {
+    return { ok: false, component: "input", detail: "retained input history exceeds the configured ring bounds" };
+  }
+  let startInputIndex = 0;
+  if (Object.prototype.hasOwnProperty.call(startCp, "lastInputEvent")) {
+    if (startCp.lastInputEvent === null) {
+      if (inputEvents.length && inputEvents[0].index !== 0) {
+        return {
+          ok: false,
+          component: "input",
+          detail: "input history was evicted before replay; replay input range cannot be substantiated",
+        };
+      }
+      startInputIndex = 0;
     } else {
-      // Restore pristine baseline (position 0) and replay with recorded input.
-      restoreBaseline();
-      startCycle = 0n;
-      startInputCount = 0;
-      startOutputLen = 0;
-      // Ensure worker event history stays for comparison; engine events cleared.
-      session.eventSeq = 1n;
+      const idx = inputEvents.indexOf(startCp.lastInputEvent);
+      if (idx < 0) {
+        return {
+          ok: false,
+          component: "input",
+          detail: "input event recorded at checkpoint is no longer retained; replay input range cannot be substantiated",
+        };
+      }
+      startInputIndex = idx + 1;
     }
-    // Truncate output view to start point for comparison.
-    const expectedOutput = outputBytes().slice();
-    session.outputLen = Math.min(session.outputLen, startOutputLen);
-    // Prepare replay event comparison map from retained events.
-    for (const e of session.events) {
-      if (e.seq > 0n && e.before >= startCycle && e.before <= target) replayEvents.set(e.seq.toString(), e);
+  } else {
+    if (!Number.isSafeInteger(startCp.inputCount) || startCp.inputCount < 0 || startCp.inputCount > inputEvents.length) {
+      return { ok: false, component: "input", detail: "input event history is shorter than checkpoint cursor" };
     }
-    // Re-enqueue recorded inputs that were queued after the checkpoint and
-    // whose delivery boundary is at or before the target position.  The
-    // engine state already contains inputs queued at/before the checkpoint.
-    for (let i = startInputCount; i < session.inputEvents.length; i++) {
-      const ev = session.inputEvents[i];
-      if (ev.time > target) continue;
-      machine.M._eng_input_at(ev.byte, ev.time);
+    if (startCp.inputCount > 0 && inputEvents.length && inputEvents[0].index !== 0) {
+      return { ok: false, component: "input", detail: "input history was evicted before replay; replay input range cannot be substantiated" };
     }
-    machine.M._eng_dirty_clear();
-    machine.M._eng_ddisk_clear();
-    // Replay deterministic execution.
-    let replayOutput = [];
-    let divergence = null;
-    let batchCount = 0;
-    while (true) {
-      if (control.abort) { divergence = { component: "session", detail: "reset interrupted replay" }; break; }
-      const cpu = readCpu();
-      if (cpu.cycles === target) break;
-      if (cpu.cycles > target) { divergence = { component: "position", detail: `target ${hx(target)} is not an instruction boundary (skipped to ${hx(cpu.cycles)})` }; break; }
-      if (cpu.cycles >= session.furthestCycle && target > session.furthestCycle) break;
-      const maxStep = target - cpu.cycles;
-      const batch = maxStep < 250000n ? maxStep : 250000n;
-      const r = machine.M._eng_run(batch);
-      // Drain output and compare against recorded output.
-      const outLen = machine.M._eng_out_len() >>> 0;
-      const outBytes = outLen ? new Uint8Array(machine.M.HEAPU8.buffer, machine.outPtr, outLen).slice() : new Uint8Array(0);
-      machine.M._eng_out_clear();
+    startInputIndex = startCp.inputCount;
+  }
+  const replayInputs = [];
+  let previousInputIndex = -1;
+  let previousQueuedAt = null;
+  for (let i = startInputIndex; i < inputEvents.length; i++) {
+    const ev = inputEvents[i];
+    if (!ev || typeof ev !== "object") {
+      return { ok: false, component: "input", detail: `invalid recorded input event at index ${i}` };
+    }
+    if (!Number.isSafeInteger(ev.index) || ev.index < 0 || ev.index <= previousInputIndex) {
+      return { ok: false, component: "input", detail: `invalid or non-monotonic input history index at ${i}` };
+    }
+    previousInputIndex = ev.index;
+    const queuedAt = parseBigIntStrict(ev.queuedAt);
+    const time = parseBigIntStrict(ev.time);
+    if (queuedAt === null || queuedAt < startCycle || time === null || time < 0n || time < queuedAt) {
+      return { ok: false, component: "input", detail: `invalid recorded input event at index ${i}` };
+    }
+    if (previousQueuedAt !== null && queuedAt < previousQueuedAt) {
+      return { ok: false, component: "input", detail: `input history is not ordered by queue cycle at index ${i}` };
+    }
+    previousQueuedAt = queuedAt;
+    if (!Number.isInteger(ev.byte) || ev.byte < 0 || ev.byte > 255) {
+      return { ok: false, component: "input", detail: `invalid recorded input byte at index ${i}` };
+    }
+    if (queuedAt <= target) replayInputs.push({ byte: ev.byte, time, queuedAt });
+  }
+
+  const expectedList = [];
+  const targetInputEvents = [];
+  // drainEngineEvents() merges the engine's paired ecall_args event into the
+  // preceding decoded ecall record while the engine still consumes a raw
+  // sequence number for both.  Account for that hidden span when checking
+  // continuity and the final engine event cursor.
+  const eventRawSpan = (e) => (e.kind === "ecall" && Array.isArray(e.args) && e.args.length >= 5 ? 2n : 1n);
+  let nextEventSeq = startEventSeq;
+  const takeExpectedEvent = (e) => {
+    if (e.seq !== nextEventSeq) {
+      return `event sequence gap before ${hx(e.seq)} (expected ${hx(nextEventSeq)}); replay range cannot be substantiated`;
+    }
+    expectedList.push(e);
+    nextEventSeq += eventRawSpan(e);
+    return null;
+  };
+  for (const e of session.events) {
+    if (!e || typeof e !== "object" || typeof e.seq !== "bigint" || typeof e.before !== "bigint" ||
+        typeof e.after !== "bigint" || typeof e.kind !== "string") {
+      return { ok: false, component: "events", detail: "retained event record is malformed" };
+    }
+    if (e.seq < startEventSeq) continue;
+    if (e.before < startCycle) {
+      return {
+        ok: false,
+        component: "events",
+        detail: `retained event ${hx(e.seq)} at ${hx(e.before)} precedes replay start ${hx(startCycle)}`,
+      };
+    }
+    if (e.before > target) continue;
+    if (e.before < target) {
+      // Debugger observation artifacts are suppressed during restoration.  A
+      // breakpoint/watch event inside the executed range would also have
+      // consumed an event sequence number, so the event stream cannot be
+      // substantiated without reproducing debugger stops.
+      if (e.kind === "breakpoint" || e.kind === "watch") {
+        return {
+          ok: false,
+          component: "events",
+          detail: `replay range contains recorded ${e.kind} event ${hx(e.seq)} at ${hx(e.before)} that restoration does not reproduce`,
+        };
+      }
+      const err = takeExpectedEvent(e);
+      if (err) return { ok: false, component: "events", detail: err };
+      continue;
+    }
+    // Events recorded at the exact target boundary: input queued while
+    // stopped at the target and a breakpoint stop itself are part of the
+    // stopped state and are reproduced explicitly.  Other events at this
+    // cycle belong to a later instruction execution and are excluded.
+    if (e.kind === "input_queued") {
+      const err = takeExpectedEvent(e);
+      if (err) return { ok: false, component: "events", detail: err };
+      targetInputEvents.push(e);
+    } else if (e.kind === "breakpoint") {
+      const err = takeExpectedEvent(e);
+      if (err) return { ok: false, component: "events", detail: err };
+    }
+  }
+
+  const idleJumps = [];
+  for (const e of expectedList) {
+    if (e.kind === "idle" && (Number(e.flags) & 1) === 0 && e.after > e.before) {
+      if (target > e.before && target <= e.after) {
+        return {
+          ok: false,
+          component: "position",
+          detail: `target ${hx(target)} lies inside an idle time skip ${hx(e.before)}..${hx(e.after)}`,
+        };
+      }
+      idleJumps.push({ before: e.before, after: e.after, extra: e.after - e.before });
+    }
+  }
+  let idleExtra = 0n;
+  for (const j of idleJumps) {
+    if (j.after < target) idleExtra += j.extra;
+  }
+  const targetAttempts = startAttempts + (target - startCycle) - idleExtra;
+  if (targetAttempts < startAttempts) {
+    return { ok: false, component: "position", detail: "recorded cycle/attempt history is inconsistent" };
+  }
+  for (const cp of session.checkpoints) {
+    if (cp.cycles !== target) continue;
+    const cpAttempts = parseBigIntStrict(cp.attempts);
+    if (cpAttempts !== null && cpAttempts !== targetAttempts) {
+      return {
+        ok: false,
+        component: "position",
+        detail: `retained checkpoint attempts ${hx(cpAttempts)} disagree with replay history ${hx(targetAttempts)}`,
+      };
+    }
+  }
+  const attemptsAtCycle = (cycle) => {
+    let extra = 0n;
+    for (const j of idleJumps) if (j.after < cycle) extra += j.extra;
+    return startAttempts + (cycle - startCycle) - extra;
+  };
+  for (const ev of replayInputs) {
+    for (const j of idleJumps) {
+      if (ev.queuedAt > j.before && ev.queuedAt <= j.after) {
+        return {
+          ok: false,
+          component: "input",
+          detail: `recorded input queue cycle ${hx(ev.queuedAt)} lies inside an idle time skip`,
+        };
+      }
+    }
+    ev.attempt = attemptsAtCycle(ev.queuedAt);
+    if (ev.attempt < startAttempts || ev.attempt > targetAttempts ||
+        (ev.queuedAt === target && ev.attempt !== targetAttempts)) {
+      return { ok: false, component: "input", detail: `recorded input queue cycle ${hx(ev.queuedAt)} is unreachable in replay` };
+    }
+  }
+
+  const targetInputs = replayInputs.filter((ev) => ev.queuedAt === target);
+  if (targetInputs.length !== targetInputEvents.length) {
+    return {
+      ok: false,
+      component: "input",
+      detail: `recorded input boundary has ${targetInputEvents.length} event(s) but ${targetInputs.length} retained input(s)`,
+    };
+  }
+  for (let i = 0; i < targetInputEvents.length; i++) {
+    const e = targetInputEvents[i];
+    const ev = targetInputs[i];
+    if (Number(e.flags) !== ev.byte || e.b !== BigInt(ev.byte) || e.a !== ev.time || e.after !== ev.time) {
+      return { ok: false, component: "input", detail: `target input event ${hx(e.seq)} does not match retained input record` };
+    }
+  }
+  const targetOrder = [];
+  let ti = 0;
+  for (const e of expectedList) {
+    if (e.before !== target) continue;
+    if (e.kind === "input_queued") {
+      targetOrder.push({ type: "input", event: e, input: targetInputs[ti++] });
+    } else if (e.kind === "breakpoint") {
+      targetOrder.push({ type: "breakpoint", event: e });
+    }
+  }
+
+  const replayRangeNeedsVerification = target > startCycle || replayInputs.length > 0;
+  if (replayRangeNeedsVerification && session.eventsDroppedBefore > 0n && session.eventsDroppedBefore >= startEventSeq) {
+    return {
+      ok: false,
+      component: "events",
+      detail: `event history before ${hx(session.eventsDroppedBefore)} was evicted; replay range from ${hx(startCycle)} cannot be substantiated`,
+    };
+  }
+
+  const startOutputDropped = Number(startCp.outputDropped ?? 0);
+  if (!Number.isSafeInteger(startOutputDropped) || startOutputDropped < 0 || startOutputDropped !== session.outputDropped) {
+    return {
+      ok: false,
+      component: "output",
+      detail: "recorded output history was trimmed after the replay start; replay output range cannot be substantiated",
+    };
+  }
+
+  const expectedEvents = new Map();
+  const outputBytesList = [];
+  for (const e of expectedList) {
+    const key = e.seq.toString();
+    if (expectedEvents.has(key)) {
+      return { ok: false, component: "events", detail: `duplicate retained event sequence ${hx(e.seq)}` };
+    }
+    expectedEvents.set(key, e);
+    if (e.kind === "uart_tx") {
+      if (!Number.isInteger(e.byte) || e.byte < 0 || e.byte > 255) {
+        return { ok: false, component: "output", detail: `invalid retained uart_tx byte at event ${hx(e.seq)}` };
+      }
+      outputBytesList.push(e.byte);
+    }
+  }
+  const expectedOutput = Uint8Array.from(outputBytesList);
+  const outStart = Number(startCp.outputLength ?? 0);
+  if (!Number.isSafeInteger(outStart) || outStart < 0) {
+    return { ok: false, component: "output", detail: "checkpoint output cursor is invalid" };
+  }
+  const outEnd = outStart + expectedOutput.length;
+  if (!session.output || outStart > session.output.length || outEnd > session.output.length) {
+    return {
+      ok: false,
+      component: "output",
+      detail: `recorded output through ${outEnd} bytes is not retained (buffer ${session.output ? session.output.length : 0})`,
+    };
+  }
+  for (let i = 0; i < expectedOutput.length; i++) {
+    if (session.output[outStart + i] !== expectedOutput[i]) {
+      return {
+        ok: false,
+        component: "output",
+        detail: `recorded output history does not match replay range at byte ${outStart + i}`,
+      };
+    }
+  }
+  return {
+    ok: true,
+    startCycle,
+    startAttempts,
+    startEventSeq,
+    targetAttempts,
+    targetEndEvtSeq: nextEventSeq,
+    expectedEvents,
+    expectedEventCount: expectedList.length,
+    expectedOutput,
+    outStart,
+    outEnd,
+    replayInputs,
+    targetOrder,
+    idleJumps,
+    replayRangeNeedsVerification,
+  };
+}
+
+function mirrorEventRecord(rec) {
+  if (!rec || typeof rec !== "object") return rec;
+  const copy = { ...rec };
+  if (Array.isArray(rec.args)) copy.args = rec.args.slice();
+  return copy;
+}
+
+function eventHistoryDigest(list) {
+  let h = 2166136261 >>> 0;
+  const mix = (v) => {
+    if (typeof v === "bigint") {
+      h = Math.imul(h ^ Number(v & 0xffffffffn), 16777619) >>> 0;
+      h = Math.imul(h ^ Number((v >> 32n) & 0xffffffffn), 16777619) >>> 0;
+    } else if (typeof v === "number") {
+      h = Math.imul(h ^ (v >>> 0), 16777619) >>> 0;
+    } else if (typeof v === "boolean") {
+      h = Math.imul(h ^ (v ? 1 : 0), 16777619) >>> 0;
+    } else if (typeof v === "string") {
+      for (let i = 0; i < v.length; i++) h = Math.imul(h ^ v.charCodeAt(i), 16777619) >>> 0;
+    } else if (v === null) {
+      h = Math.imul(h ^ 0x9e3779b9, 16777619) >>> 0;
+    } else if (v === undefined) {
+      h = Math.imul(h ^ 0x85ebca6b, 16777619) >>> 0;
+    } else if (Array.isArray(v)) {
+      mix(v.length);
+      for (const item of v) mix(item);
+    } else if (v instanceof Uint8Array) {
+      mix(v.length);
+      for (let i = 0; i < v.length; i++) h = Math.imul(h ^ v[i], 16777619) >>> 0;
+    } else if (typeof v === "object") {
+      const keys = Object.keys(v).sort();
+      mix(keys.length);
+      for (const key of keys) { mix(key); mix(v[key]); }
+    }
+  };
+  if (!Array.isArray(list)) return h;
+  mix(list.length);
+  for (const rec of list) {
+    if (rec && typeof rec === "object") {
+      for (const key of Object.keys(rec).sort()) { mix(key); mix(rec[key]); }
+    } else {
+      mix(rec);
+    }
+  }
+  return h;
+}
+
+function inputHistoryDigest(list) {
+  let h = 2166136261 >>> 0;
+  const mix = (v) => {
+    if (typeof v === "bigint") {
+      h = Math.imul(h ^ Number(v & 0xffffffffn), 16777619) >>> 0;
+      h = Math.imul(h ^ Number((v >> 32n) & 0xffffffffn), 16777619) >>> 0;
+    } else if (typeof v === "number") {
+      h = Math.imul(h ^ (v >>> 0), 16777619) >>> 0;
+    } else if (typeof v === "boolean") {
+      h = Math.imul(h ^ (v ? 1 : 0), 16777619) >>> 0;
+    } else if (typeof v === "string") {
+      for (let i = 0; i < v.length; i++) h = Math.imul(h ^ v.charCodeAt(i), 16777619) >>> 0;
+    } else if (v !== null && v !== undefined) {
+      h = Math.imul(h ^ 0x5bd1e995, 16777619) >>> 0;
+    }
+  };
+  if (!Array.isArray(list)) return h;
+  mix(list.length);
+  for (const rec of list) {
+    if (rec && typeof rec === "object") {
+      for (const key of Object.keys(rec).sort()) { mix(key); mix(rec[key]); }
+    } else {
+      mix(rec);
+    }
+  }
+  return h;
+}
+
+function checkpointHistoryDigest(list) {
+  let h = 2166136261 >>> 0;
+  const mix = (v) => {
+    if (typeof v === "bigint") {
+      h = Math.imul(h ^ Number(v & 0xffffffffn), 16777619) >>> 0;
+      h = Math.imul(h ^ Number((v >> 32n) & 0xffffffffn), 16777619) >>> 0;
+    } else if (typeof v === "number") {
+      h = Math.imul(h ^ (v >>> 0), 16777619) >>> 0;
+    } else if (typeof v === "boolean") {
+      h = Math.imul(h ^ (v ? 1 : 0), 16777619) >>> 0;
+    } else if (typeof v === "string") {
+      for (let i = 0; i < v.length; i++) h = Math.imul(h ^ v.charCodeAt(i), 16777619) >>> 0;
+    }
+  };
+  if (!Array.isArray(list)) return h;
+  mix(list.length);
+  for (const cp of list) {
+    if (!cp || typeof cp !== "object") { mix(0); continue; }
+    mix(cp.id); mix(cp.cycles); mix(cp.attempts); mix(cp.retired);
+    mix(cp.outputLength); mix(cp.outputDropped); mix(cp.eventSeq);
+    mix(cp.inputCount); mix(cp.patch ? cp.patch.size : -1); mix(cp.diskCopy ? 1 : 0);
+    if (cp.state instanceof Uint8Array) {
+      mix(cp.state.length);
+      for (let i = 0; i < cp.state.length; i++) h = Math.imul(h ^ cp.state[i], 16777619) >>> 0;
+    } else {
+      mix(-1);
+    }
+    mix(cp.lastInputEvent ? cp.lastInputEvent.index : -1);
+  }
+  return h;
+}
+
+function captureSeekSnapshot() {
+  const M = machine.M;
+  const dirtySize = M._eng_dirty_size() >>> 0;
+  const ddiskSize = M._eng_ddisk_size() >>> 0;
+  const engineOutLen = M._eng_out_len() >>> 0;
+  const engineOutBytes = engineOutLen
+    ? new Uint8Array(M.HEAPU8.buffer, machine.outPtr, engineOutLen).slice()
+    : new Uint8Array(0);
+  const baseline = session.resetBaseline;
+  return {
+    engineState: engineStateSnapshot(),
+    ram: machine.ram.slice(),
+    disk: machine.disk.slice(),
+    ramDirty: new Uint8Array(M.HEAPU8.buffer, machine.dirtyPtr, dirtySize).slice(),
+    diskDirty: new Uint8Array(M.HEAPU8.buffer, machine.ddiskPtr, ddiskSize).slice(),
+    stopBytes: new Uint8Array(M.HEAPU8.buffer, machine.stopPtr, 16 * 8).slice(),
+    engineOutLen,
+    engineOutBytes,
+    engineEvtCount: M._eng_evt_count() >>> 0,
+    worker: {
+      outputBufferRef: session.output,
+      outputBuffer: session.output.slice(),
+      outputLen: session.outputLen,
+      outputDropped: session.outputDropped,
+      eventsRef: session.events,
+      eventsCopy: session.events.map(mirrorEventRecord),
+      eventsDigest: eventHistoryDigest(session.events),
+      eventsDroppedBefore: session.eventsDroppedBefore,
+      inputEventsRef: session.inputEvents,
+      inputEventsCopy: session.inputEvents.map((e) => (e && typeof e === "object" ? { ...e } : e)),
+      inputDigest: inputHistoryDigest(session.inputEvents),
+      checkpointsRef: session.checkpoints,
+      checkpointsCopy: session.checkpoints.slice(),
+      checkpointsDigest: checkpointHistoryDigest(session.checkpoints),
+      checkpointId: session.checkpointId,
+      eventSeq: session.eventSeq,
+      browsing: session.browsing,
+      paused: session.paused,
+      lastStop: session.lastStop,
+      previousStopCpu: session.previousStopCpu,
+      lastCpuRaw: session.lastCpuRaw,
+      lastCheckpointCycle: session.lastCheckpointCycle,
+      furthestCycle: session.furthestCycle,
+      furthestAttempts: session.furthestAttempts,
+      furthestRetired: session.furthestRetired,
+      debugConfig: session.debugConfig,
+      resetBaselineRef: session.resetBaseline,
+      resetBaselineState: baseline?.state instanceof Uint8Array ? baseline.state.slice() : null,
+      diskBaselineRef: session.diskBaseline,
+      diskBaselineBytes: session.diskBaseline instanceof Uint8Array ? session.diskBaseline.slice() : null,
+      procGenerations: machine.procGenerations.slice(),
+      procLastPid: machine.procLastPid.slice(),
+    },
+  };
+}
+
+function restoreSeekSnapshot(snap) {
+  const M = machine.M;
+  const w = snap.worker;
+  const restoreArray = (ref, copy) => {
+    if (!Array.isArray(ref) || !Array.isArray(copy)) return false;
+    let same = ref.length === copy.length;
+    if (same) {
+      for (let i = 0; i < copy.length; i++) {
+        if (ref[i] !== copy[i]) { same = false; break; }
+      }
+    }
+    if (!same) {
+      ref.length = 0;
+      for (const item of copy) ref.push(item);
+    }
+    return true;
+  };
+  try {
+    machine.ram.set(snap.ram, 0);
+    machine.disk.set(snap.disk, 0);
+    engineStateRestore(snap.engineState);
+    M.HEAPU8.set(snap.ramDirty, machine.dirtyPtr);
+    M.HEAPU8.set(snap.diskDirty, machine.ddiskPtr);
+    M._eng_out_clear();
+    M._eng_evt_clear();
+    M.HEAPU8.set(snap.stopBytes, machine.stopPtr);
+    session.output = w.outputBufferRef;
+    if (w.outputBufferRef && w.outputBufferRef.length === w.outputBuffer.length) {
+      w.outputBufferRef.set(w.outputBuffer, 0);
+    }
+    session.outputLen = w.outputLen;
+    session.outputDropped = w.outputDropped;
+    if (session.events !== w.eventsRef || eventHistoryDigest(session.events) !== w.eventsDigest) {
+      session.events = w.eventsRef;
+      restoreArray(w.eventsRef, w.eventsCopy);
+    }
+    if (session.inputEvents !== w.inputEventsRef || inputHistoryDigest(session.inputEvents) !== w.inputDigest) {
+      session.inputEvents = w.inputEventsRef;
+      restoreArray(w.inputEventsRef, w.inputEventsCopy);
+    }
+    session.checkpoints = w.checkpointsRef;
+    restoreArray(w.checkpointsRef, w.checkpointsCopy);
+    session.eventsDroppedBefore = w.eventsDroppedBefore;
+    session.checkpointId = w.checkpointId;
+    session.eventSeq = w.eventSeq;
+    session.browsing = w.browsing;
+    session.paused = w.paused;
+    session.lastStop = w.lastStop;
+    session.previousStopCpu = w.previousStopCpu;
+    session.lastCpuRaw = w.lastCpuRaw;
+    session.lastCheckpointCycle = w.lastCheckpointCycle;
+    session.furthestCycle = w.furthestCycle;
+    session.furthestAttempts = w.furthestAttempts;
+    session.furthestRetired = w.furthestRetired;
+    session.debugConfig = w.debugConfig;
+    session.resetBaseline = w.resetBaselineRef;
+    if (w.resetBaselineState && session.resetBaseline?.state instanceof Uint8Array &&
+        session.resetBaseline.state.length === w.resetBaselineState.length) {
+      if (!bytesEqual(session.resetBaseline.state, w.resetBaselineState)) {
+        session.resetBaseline.state.set(w.resetBaselineState, 0);
+      }
+    }
+    session.diskBaseline = w.diskBaselineRef;
+    if (w.diskBaselineBytes instanceof Uint8Array && session.diskBaseline instanceof Uint8Array &&
+        session.diskBaseline.length === w.diskBaselineBytes.length) {
+      if (!bytesEqual(session.diskBaseline, w.diskBaselineBytes)) {
+        session.diskBaseline.set(w.diskBaselineBytes, 0);
+      }
+    }
+    const restoreTracking = (target, source) => {
+      if (Array.isArray(target) && Array.isArray(source)) {
+        target.length = source.length;
+        for (let i = 0; i < source.length; i++) target[i] = source[i];
+      } else {
+        target.set(source, 0);
+      }
+    };
+    restoreTracking(machine.procGenerations, w.procGenerations);
+    restoreTracking(machine.procLastPid, w.procLastPid);
+    applyDebugConfigToEngine(w.debugConfig || {});
+  } catch (e) {
+    return { ok: false, error: `rollback restore threw: ${String(e)}` };
+  }
+
+  const problems = [];
+  const arraysEqualById = (a, b) => {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < b.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  };
+  try {
+    const resaved = engineStateSnapshot();
+    if (!bytesEqual(resaved, snap.engineState)) problems.push("engine state snapshot changed");
+    if (!bytesEqual(machine.ram, snap.ram)) problems.push("guest RAM changed");
+    if (!bytesEqual(machine.disk, snap.disk)) problems.push("guest disk changed");
+    const ramDirty = new Uint8Array(M.HEAPU8.buffer, machine.dirtyPtr, snap.ramDirty.length);
+    const diskDirty = new Uint8Array(M.HEAPU8.buffer, machine.ddiskPtr, snap.diskDirty.length);
+    if (!bytesEqual(ramDirty, snap.ramDirty)) problems.push("RAM dirty tracking changed");
+    if (!bytesEqual(diskDirty, snap.diskDirty)) problems.push("disk dirty tracking changed");
+    const stopBytes = new Uint8Array(M.HEAPU8.buffer, machine.stopPtr, snap.stopBytes.length);
+    if (!bytesEqual(stopBytes, snap.stopBytes)) problems.push("engine stop record changed");
+    const engineOutLen = M._eng_out_len() >>> 0;
+    if (engineOutLen !== snap.engineOutLen) problems.push("engine output buffer length changed");
+    else if (engineOutLen && !bytesEqual(new Uint8Array(M.HEAPU8.buffer, machine.outPtr, engineOutLen), snap.engineOutBytes)) {
+      problems.push("engine output buffer contents changed");
+    }
+    if ((M._eng_evt_count() >>> 0) !== snap.engineEvtCount) problems.push("engine event queue changed");
+    if (session.output !== w.outputBufferRef || !bytesEqual(session.output, w.outputBuffer)) {
+      problems.push("worker output buffer changed");
+    }
+    if (session.outputLen !== w.outputLen) problems.push("worker output cursor changed");
+    if (session.outputDropped !== w.outputDropped) problems.push("worker output trim cursor changed");
+    if (session.events !== w.eventsRef || !Array.isArray(session.events) ||
+        session.events.length !== w.eventsCopy.length ||
+        eventHistoryDigest(session.events) !== w.eventsDigest ||
+        session.eventsDroppedBefore !== w.eventsDroppedBefore) problems.push("worker event history changed");
+    if (session.inputEvents !== w.inputEventsRef || !Array.isArray(session.inputEvents) ||
+        session.inputEvents.length !== w.inputEventsCopy.length ||
+        inputHistoryDigest(session.inputEvents) !== w.inputDigest) {
+      problems.push("worker input history changed");
+    }
+    if (session.checkpoints !== w.checkpointsRef || !arraysEqualById(session.checkpoints, w.checkpointsCopy) ||
+        checkpointHistoryDigest(session.checkpoints) !== w.checkpointsDigest) {
+      problems.push("worker checkpoint history changed");
+    }
+    if (session.checkpointId !== w.checkpointId) problems.push("worker checkpoint cursor changed");
+    if (session.eventSeq !== w.eventSeq || session.browsing !== w.browsing || session.paused !== w.paused) {
+      problems.push("worker cursor state changed");
+    }
+    if (session.lastStop !== w.lastStop || session.previousStopCpu !== w.previousStopCpu ||
+        session.lastCpuRaw !== w.lastCpuRaw || session.lastCheckpointCycle !== w.lastCheckpointCycle) {
+      problems.push("worker stop/cursor state changed");
+    }
+    if (session.furthestCycle !== w.furthestCycle || session.furthestAttempts !== w.furthestAttempts ||
+        session.furthestRetired !== w.furthestRetired) problems.push("worker future bounds changed");
+    if (session.debugConfig !== w.debugConfig) problems.push("debugger configuration changed");
+    if (session.resetBaseline !== w.resetBaselineRef || session.diskBaseline !== w.diskBaselineRef ||
+        (w.resetBaselineState !== null && !bytesEqual(session.resetBaseline?.state, w.resetBaselineState)) ||
+        (w.diskBaselineBytes !== null && !bytesEqual(session.diskBaseline, w.diskBaselineBytes))) {
+      problems.push("pinned reset baseline changed");
+    }
+    if (!bytesEqual(machine.procGenerations, w.procGenerations) || !bytesEqual(machine.procLastPid, w.procLastPid)) {
+      problems.push("process decode tracking changed");
+    }
+  } catch (e) {
+    problems.push(`rollback verification threw: ${String(e)}`);
+  }
+  return { ok: problems.length === 0, problems };
+}
+
+async function seekTo(targetCycle, opts = {}) {
+  const parsedTarget = parseSeekPosition(targetCycle);
+  const preflightFailure = (component, detail) => {
+    control.seekCancelReason = null;
+    control.pauseRequested = false;
+    return {
+      ok: false,
+      error: {
+        code: "restore_failed",
+        component,
+        detail,
+        preservedPreviousState: true,
+        rollback: "not_needed",
+      },
+    };
+  };
+  if (parsedTarget === null) {
+    return preflightFailure("position", `invalid seek position ${String(targetCycle)}`);
+  }
+  const target = parsedTarget;
+  if (target < 0n) return preflightFailure("position", "target before reset");
+  if (target > session.furthestCycle) {
+    return preflightFailure("position", "target is beyond the furthest recorded position");
+  }
+  if (control.running || control.seeking) {
+    return preflightFailure("session", "machine is already executing; seek cannot start");
+  }
+  const baseline = session.resetBaseline;
+  if (!baseline || !baseline.state) {
+    return preflightFailure("position", "pinned reset baseline is unavailable; refusing destructive pristine reset");
+  }
+  let startCp = null;
+  if (target === baseline.cycles) {
+    startCp = baseline;
+  } else {
+    for (const c of [baseline, ...session.checkpoints]) {
+      if (c.cycles < target && (!startCp || c.cycles > startCp.cycles)) startCp = c;
+    }
+    if (!startCp && baseline.cycles <= target) startCp = baseline;
+  }
+  if (!startCp) {
+    return preflightFailure("position", `no replay start is retained at or before ${hx(target)}`);
+  }
+  const pendingEngineOutput = machine.M._eng_out_len() >>> 0;
+  if (pendingEngineOutput) {
+    return preflightFailure("engine", "pending engine output cannot be preserved across seek");
+  }
+  const pendingEngineEvents = machine.M._eng_evt_count() >>> 0;
+  if (pendingEngineEvents) {
+    return preflightFailure(
+      "engine",
+      `pending engine event batch (${pendingEngineEvents}) cannot be preserved across seek; run or step to drain events first`,
+    );
+  }
+  const plan = preflightSeekReplay(startCp, target);
+  if (!plan.ok) return preflightFailure(plan.component, plan.detail);
+
+  const snapshot = captureSeekSnapshot();
+  const savedDebugConfig = session.debugConfig;
+  let divergence = null;
+  let replayOutputLen = 0;
+  const seenEvents = new Set();
+  let inputIndex = 0;
+  let targetInputCursor = 0;
+  let targetBoundaryDone = false;
+
+  const drainReplay = () => {
+    const M = machine.M;
+    const outLen = M._eng_out_len() >>> 0;
+    if (outLen) {
+      const outBytes = new Uint8Array(M.HEAPU8.buffer, machine.outPtr, outLen).slice();
+      M._eng_out_clear();
       for (let i = 0; i < outBytes.length; i++) {
-        const idx = startOutputLen + replayOutput.length;
-        if (idx < expectedOutput.length && expectedOutput[idx] !== outBytes[i]) {
-          divergence = { component: "output", byteOffset: idx, expected: expectedOutput[idx], actual: outBytes[i] };
+        const idx = replayOutputLen;
+        if (idx >= plan.expectedOutput.length) {
+          return { component: "output", detail: `replay produced unexpected output byte ${outBytes[i]} at ${idx}` };
+        }
+        if (plan.expectedOutput[idx] !== outBytes[i]) {
+          return {
+            component: "output",
+            detail: `output byte mismatch at ${idx}: expected ${plan.expectedOutput[idx]}, got ${outBytes[i]}`,
+          };
+        }
+        replayOutputLen++;
+      }
+    }
+    const evRes = drainEngineEvents({ replay: true, replayEvents: plan.expectedEvents });
+    if (evRes?.divergence) return evRes.divergence;
+    if (evRes?.events) {
+      for (const rec of evRes.events) {
+        const key = rec.seq.toString();
+        const expected = plan.expectedEvents.get(key);
+        if (!expected) {
+          return { component: "events", detail: `replay produced unexpected event ${hx(rec.seq)} (${rec.kind})` };
+        }
+        if (seenEvents.has(key)) {
+          return { component: "events", detail: `replay produced duplicate event ${hx(rec.seq)}` };
+        }
+        if (!eventReplayMatches(expected, rec)) {
+          return {
+            component: "events",
+            detail: `event ${hx(rec.seq)} changed during replay (expected ${JSON.stringify(eventToPortable(expected))} got ${JSON.stringify(eventToPortable(rec))})`,
+          };
+        }
+        seenEvents.add(key);
+      }
+    }
+    return null;
+  };
+
+  const injectInputsForCycle = (cycle) => {
+    while (inputIndex < plan.replayInputs.length) {
+      const ev = plan.replayInputs[inputIndex];
+      if (ev.queuedAt === target) break;
+      if (ev.queuedAt > cycle) break;
+      if (ev.queuedAt < cycle) {
+        return {
+          component: "input",
+          detail: `replay passed recorded input queue boundary ${hx(ev.queuedAt)} (now ${hx(cycle)})`,
+        };
+      }
+      const rc = machine.M._eng_input_at(ev.byte >>> 0, ev.time);
+      if (rc !== 0) {
+        return {
+          component: "input",
+          detail: `replay input ring rejected byte ${ev.byte} queued at ${hx(ev.queuedAt)} (rc ${rc})`,
+        };
+      }
+      inputIndex++;
+    }
+    return null;
+  };
+
+  const nextInputBoundary = (cycle) => {
+    for (let i = inputIndex; i < plan.replayInputs.length; i++) {
+      const ev = plan.replayInputs[i];
+      if (ev.queuedAt === target) return null;
+      if (ev.queuedAt > cycle) return ev;
+    }
+    return null;
+  };
+
+  const consumeSeekCancellation = () => {
+    if (control.pauseRequested) {
+      control.pauseRequested = false;
+      if (!control.seekCancelReason) control.seekCancelReason = "pause";
+    }
+    if (control.abort) {
+      return { component: "session", detail: "seek replay cancelled by reset/abort", cancelled: true, cancelReason: "reset" };
+    }
+    if (control.seekCancelReason) {
+      const reason = control.seekCancelReason;
+      return { component: "session", detail: `seek replay cancelled by ${reason}`, cancelled: true, cancelReason: reason };
+    }
+    return null;
+  };
+
+  // A pause received while this seek request was starting is retained as a
+  // cancellation request; ordinary stale idle state is cleared.
+  if (!control.seekCancelReason) control.pauseRequested = false;
+  control.seeking = true;
+  try {
+    clearDebugConfigOnEngine();
+    if (!restoreCheckpoint(startCp)) {
+      divergence = { component: "checkpoint", detail: "could not restore replay start checkpoint" };
+    }
+    let batchCount = 0;
+    while (!divergence) {
+      divergence = consumeSeekCancellation();
+      if (divergence) break;
+      const cpu = readCpu();
+      if (cpu.cycles > target) {
+        divergence = { component: "position", detail: `replay passed target ${hx(target)} to ${hx(cpu.cycles)}` };
+        break;
+      }
+      if (cpu.attempts > plan.targetAttempts) {
+        divergence = { component: "position", detail: `replay passed target attempt boundary ${hx(plan.targetAttempts)}` };
+        break;
+      }
+      const injectErr = injectInputsForCycle(cpu.cycles);
+      if (injectErr) { divergence = injectErr; break; }
+      if (cpu.cycles === target) {
+        if (cpu.attempts !== plan.targetAttempts) {
+          divergence = {
+            component: "position",
+            detail: `replay reached ${hx(target)} after ${hx(cpu.attempts)} attempts, expected ${hx(plan.targetAttempts)}`,
+          };
+        }
+        break;
+      }
+      if (cpu.attempts === plan.targetAttempts) {
+        divergence = {
+          component: "position",
+          detail: `replay reached target attempt boundary at ${hx(cpu.cycles)}, not ${hx(target)}`,
+        };
+        break;
+      }
+      let remaining = plan.targetAttempts - cpu.attempts;
+      const nextInput = nextInputBoundary(cpu.cycles);
+      if (nextInput) {
+        const deltaAttempts = nextInput.attempt - cpu.attempts;
+        if (deltaAttempts <= 0n) {
+          divergence = { component: "input", detail: `input queue boundary ${hx(nextInput.queuedAt)} is not ahead of replay` };
           break;
         }
-        replayOutput.push(outBytes[i]);
+        if (deltaAttempts < remaining) remaining = deltaAttempts;
       }
-      if (divergence) break;
-      const evRes = drainEngineEvents({ replay: true, replayEvents });
-      if (evRes?.divergence) { divergence = evRes.divergence; break; }
-      if (r === STOP.PANIC) { divergence = { component: "engine", detail: "panic during replay" }; break; }
+      if (remaining <= 0n) {
+        divergence = { component: "position", detail: `replay cannot advance from ${hx(cpu.cycles)} toward ${hx(target)}` };
+        break;
+      }
+      const batch = remaining < REPLAY_BATCH ? remaining : REPLAY_BATCH;
+      let r;
+      try {
+        r = machine.M._eng_run(batch);
+      } catch (e) {
+        divergence = { component: "engine", detail: `engine run threw during replay: ${String(e)}` };
+        break;
+      }
+      const cpuAfter = readCpu();
+      if (r === STOP.BREAKPOINT || r === STOP.WATCH || r === STOP.TRAP_FILTER) {
+        divergence = { component: "engine", detail: `unexpected debugger stop ${r} during replay` };
+        break;
+      }
+      if (r === STOP.PANIC) {
+        divergence = { component: "engine", detail: "panic during replay" };
+        break;
+      }
       if (r !== STOP.BUDGET && r !== STOP.IDLE && r !== STOP.EVENT_FULL && r !== STOP.OUTPUT_FULL) {
-        // Should not happen because breakpoints/watches/filter were cleared.
         divergence = { component: "engine", detail: `unexpected stop ${r} during replay` };
         break;
       }
+      if (cpuAfter.attempts === cpu.attempts && cpuAfter.cycles === cpu.cycles) {
+        divergence = { component: "engine", detail: `engine stopped without progress at ${hx(cpu.cycles)} (stop ${r})` };
+        break;
+      }
+      const drainErr = drainReplay();
+      if (drainErr) { divergence = drainErr; break; }
       batchCount++;
-      if ((batchCount & 7) === 0) await yieldToEventLoop();
+      await yieldToEventLoop();
     }
+    if (!divergence) divergence = consumeSeekCancellation();
+    if (!divergence) {
+      const cpu = readCpu();
+      const injectErr = injectInputsForCycle(cpu.cycles);
+      if (injectErr) divergence = injectErr;
+    }
+    if (!divergence) {
+      const cpu = readCpu();
+      if (cpu.cycles !== target || cpu.attempts !== plan.targetAttempts) {
+        divergence = {
+          component: "position",
+          detail: `replay stopped at ${hx(cpu.cycles)}/${hx(cpu.attempts)} attempts, expected ${hx(target)}/${hx(plan.targetAttempts)}`,
+        };
+      }
+    }
+    if (!divergence && plan.targetOrder.length) {
+      for (const item of plan.targetOrder) {
+        if (item.type === "input") {
+          const expectedInput = plan.replayInputs[inputIndex + targetInputCursor];
+          if (expectedInput !== item.input) {
+            divergence = { component: "input", detail: "target input boundary ordering changed during replay" };
+            break;
+          }
+          const rc = machine.M._eng_input_at(item.input.byte >>> 0, item.input.time);
+          if (rc !== 0) {
+            divergence = {
+              component: "input",
+              detail: `replay input ring rejected target byte ${item.input.byte} (rc ${rc})`,
+            };
+            break;
+          }
+          targetInputCursor++;
+        } else if (item.type === "breakpoint") {
+          const e = item.event;
+          const before = readCpu();
+          const bpRc = machine.M._eng_bp_add(e.a);
+          if (bpRc < 0) {
+            divergence = { component: "events", detail: `could not install replay breakpoint at ${hx(e.a)}` };
+            break;
+          }
+          let br;
+          try {
+            br = machine.M._eng_run(1n);
+          } catch (err) {
+            divergence = { component: "engine", detail: `engine run threw reproducing target breakpoint: ${String(err)}` };
+            break;
+          }
+          const after = readCpu();
+          if (br !== STOP.BREAKPOINT) {
+            divergence = { component: "events", detail: `target breakpoint event ${hx(e.seq)} was not reproduced (stop ${br})` };
+            break;
+          }
+          if (after.cycles !== before.cycles || after.attempts !== before.attempts || after.pc !== before.pc) {
+            divergence = { component: "events", detail: `reproducing target breakpoint event ${hx(e.seq)} changed CPU position` };
+            break;
+          }
+        }
+      }
+      targetBoundaryDone = !divergence;
+    }
+    if (!divergence) {
+      const totalInputs = inputIndex + targetInputCursor;
+      if (totalInputs !== plan.replayInputs.length) {
+        divergence = {
+          component: "input",
+          detail: `replay did not enqueue ${plan.replayInputs.length - totalInputs} recorded input(s) due by ${hx(target)}`,
+        };
+      }
+    }
+    if (!divergence) divergence = drainReplay();
+    if (!divergence && replayOutputLen !== plan.expectedOutput.length) {
+      divergence = {
+        component: "output",
+        detail: `replay output ended at ${replayOutputLen} bytes, expected ${plan.expectedOutput.length}`,
+      };
+    }
+    if (!divergence && seenEvents.size !== plan.expectedEvents.size) {
+      for (const key of plan.expectedEvents.keys()) {
+        if (!seenEvents.has(key)) {
+          divergence = { component: "events", detail: `replay did not emit expected event ${hx(BigInt(key))}` };
+          break;
+        }
+      }
+    }
+    if (!divergence) {
+      const endCpu = readCpu();
+      if (endCpu.cycles !== target || endCpu.attempts !== plan.targetAttempts ||
+          endCpu.evtSeq !== plan.targetEndEvtSeq) {
+        divergence = {
+          component: "position",
+          detail: `replay ended at cycles ${hx(endCpu.cycles)}, attempts ${hx(endCpu.attempts)}, evtSeq ${hx(endCpu.evtSeq)}; expected ${hx(target)}, ${hx(plan.targetAttempts)}, ${hx(plan.targetEndEvtSeq)}`,
+        };
+      }
+    }
+
     if (divergence) {
-      session.outputLen = currentSnapshot.outputLen;
-      restoreCheckpoint(currentSnapshot.cp);
-      restoreConfigAfterReplay();
-      return { ok: false, error: { code: "restore_failed", component: divergence.component, detail: divergence.detail || JSON.stringify(divergence), preservedPreviousState: true } };
+      const rollback = restoreSeekSnapshot(snapshot);
+      const error = {
+        code: "restore_failed",
+        component: divergence.component,
+        detail: divergence.detail || JSON.stringify(divergence),
+        preservedPreviousState: rollback.ok,
+      };
+      if (divergence.cancelled) {
+        error.cancelled = true;
+        if (divergence.cancelReason) error.cancelReason = divergence.cancelReason;
+      }
+      if (!rollback.ok) {
+        error.rollbackFailed = true;
+        error.rollbackDetail = rollback.error || (rollback.problems || []).join("; ") || "unknown rollback verification failure";
+      }
+      return { ok: false, error };
     }
+
     const endCpu = readCpu();
-    if (endCpu.cycles !== target) {
-      session.outputLen = currentSnapshot.outputLen;
-      restoreCheckpoint(currentSnapshot.cp);
-      restoreConfigAfterReplay();
-      return { ok: false, error: { code: "restore_failed", component: "position", detail: `replay stopped at ${hx(endCpu.cycles)}, not requested ${hx(target)}`, preservedPreviousState: true } };
+    const newOutputLen = plan.outStart + replayOutputLen;
+    if (newOutputLen !== plan.outEnd || newOutputLen > session.output.length) {
+      const rollback = restoreSeekSnapshot(snapshot);
+      const error = {
+        code: "restore_failed",
+        component: "output",
+        detail: `replayed output length ${newOutputLen} does not match recorded boundary ${plan.outEnd}`,
+        preservedPreviousState: rollback.ok,
+      };
+      if (!rollback.ok) {
+        error.rollbackFailed = true;
+        error.rollbackDetail = rollback.error || (rollback.problems || []).join("; ") || "unknown rollback verification failure";
+      }
+      return { ok: false, error };
     }
-    // Apply replayed output to terminal history (same bytes as original
-    // prefix if verified; retain existing tail for possible future browsing).
-    const newLen = startOutputLen + replayOutput.length;
-    if (newLen < session.outputLen) {
-      // Keep old future bytes for browsing until branch.
-    }
-    session.outputLen = newLen;
-    // Set current event cursor; events beyond target remain in history for
-    // browsing but are not active.
-    session.eventSeq = endCpu.evtSeq;
+    session.outputLen = newOutputLen;
+    session.eventSeq = endCpu.evtSeq > 0n ? endCpu.evtSeq - 1n : 0n;
     const futureCheckpoints = session.checkpoints.filter((c) => c.cycles > target).length;
     const stop = {
       reason: "restore",
-      detail: { target: hx(target), from: hx(startCycle), replayedCycles: hx(target - startCycle), checkpointId: baseCp?.id ?? null, futureCheckpoints },
+      detail: {
+        target: hx(target),
+        from: hx(plan.startCycle),
+        replayedCycles: hx(target - plan.startCycle),
+        checkpointId: startCp.pinned ? null : startCp.id,
+        futureCheckpoints,
+      },
       pc: hx(endCpu.pc), priv: PRIV_NAMES[endCpu.priv] || String(endCpu.priv),
       position: positionObject(endCpu),
       engineStop: stopInfoToPortable(readStopInfo()),
@@ -2280,23 +3396,39 @@ async function seekTo(targetCycle, opts = {}) {
     session.lastCpuRaw = endCpu;
     session.browsing = target < session.furthestCycle;
     session.paused = true;
-    // Keep dirty bits relative to restored checkpoint for future branching.
-    restoreConfigAfterReplay();
+    const verified = ["position"];
+    if (plan.replayRangeNeedsVerification) verified.push("output", "events");
     return {
       ok: true,
       stop,
       restored: {
-        target: hx(target), fromCheckpoint: baseCp ? baseCp.cycles.toString(16) : "baseline",
-        replayedCycles: hx(target - startCycle), retainedCheckpoints: session.checkpoints.length,
+        target: hx(target), fromCheckpoint: startCp.pinned ? "baseline" : startCp.cycles.toString(16),
+        replayedCycles: hx(target - plan.startCycle), retainedCheckpoints: session.checkpoints.length,
         futureCheckpoints,
         browsing: session.browsing,
-        verified: ["position", "cpu", "devices", "events", "output"],
-        note: "restoration replays deterministically from the nearest checkpoint; breakpoints are suppressed during replay",
+        verified,
+        note: "restoration replays from the nearest retained preceding checkpoint or pinned reset baseline; breakpoints are suppressed during replay and only reported position/output/events checks were actually compared",
       },
     };
   } catch (e) {
-    try { restoreCheckpoint(currentSnapshot.cp); session.outputLen = currentSnapshot.outputLen; restoreConfigAfterReplay(); } catch {}
-    return { ok: false, error: { code: "restore_failed", component: "engine", detail: String(e), preservedPreviousState: true } };
+    const rollback = restoreSeekSnapshot(snapshot);
+    const error = {
+      code: "restore_failed",
+      component: "engine",
+      detail: String(e),
+      preservedPreviousState: rollback.ok,
+    };
+    if (!rollback.ok) {
+      error.rollbackFailed = true;
+      error.rollbackDetail = rollback.error || (rollback.problems || []).join("; ") || "unknown rollback verification failure";
+    }
+    return { ok: false, error };
+  } finally {
+    control.seeking = false;
+    control.seekCancelReason = null;
+    control.pauseRequested = false;
+    session.debugConfig = savedDebugConfig;
+    restoreConfigAfterReplay();
   }
 }
 
@@ -2575,7 +3707,7 @@ const handlers = {
     const w = { id, kind, addr: hx(addr), len, enabled: opts.enabled !== false };
     session.debugConfig.watches = session.debugConfig.watches.filter((x) => x.id !== id);
     session.debugConfig.watches.push(w);
-    machine.M._eng_watch_add(kind, addr, len);
+    if (w.enabled !== false) machine.M._eng_watch_add(kind, addr, len);
     return { watches: session.debugConfig.watches.map(watchToPortable) };
   },
 
@@ -2622,7 +3754,7 @@ const handlers = {
     if (kind === "walk") return inspectWalk(opts);
     if (kind === "processes") return decodeProcesses(readCpu());
     if (kind === "devices") return inspectDevices();
-    if (kind === "filesystem" || kind === "files") return inspectFilesystem(opts);
+    if (kind === "filesystem" || kind === "files") return await inspectFilesystem(opts);
     if (kind === "events") return publicEvents({ sinceSeq: opts.sinceSeq ?? null, beforeSeq: opts.beforeSeq ?? null, limit: opts.limit ?? 500, eventKind: opts.eventKind ?? null });
     if (kind === "checkpoints") return checkpointInfo();
     if (kind === "output") {
@@ -2708,8 +3840,9 @@ const handlers = {
     if (action === "save") {
       const name = String(opts.name || `branch-${session.diskBranches.size + 1}`);
       const bytes = machine.disk.slice();
-      session.diskBranches.set(name, { name, bytes, position: hx(readCpu().cycles), description: opts.description || "" });
-      return { saved: name, branches: listDiskBranches() };
+      const digest = await sha256Hex(bytes);
+      session.diskBranches.set(name, { name, bytes, digest, position: hx(readCpu().cycles), description: opts.description || "" });
+      return { saved: name, digest, branches: listDiskBranches() };
     }
     if (action === "list") return { branches: listDiskBranches() };
     if (action === "boot") {
@@ -2722,12 +3855,27 @@ const handlers = {
       machine.M._eng_reset(0);
       machine.M._eng_dirty_clear();
       machine.M._eng_ddisk_clear();
+      const restoredDigest = await sha256Hex(machine.disk);
+      if (br.digest && restoredDigest !== br.digest) {
+        throw new Error(`disk branch restore digest mismatch: expected ${br.digest}, got ${restoredDigest}`);
+      }
       session.generation++;
       session.diskBaseline = br.bytes.slice();
       session.lastStop = { reason: "reset", pc: hx(readCpu().pc), priv: "M", position: positionObject(readCpu()), detail: { diskBranch: name } };
       const stop = await runEngineBase({ budget: 900_000_000n, untilOutput: "init: starting sh" });
       if (!utf8(outputBytes()).includes("$ ")) await runEngineBase({ budget: 100_000_000n, untilOutput: "$ " });
-      return { rebooted: true, branch: name, stop: session.lastStop, outputText: utf8(outputBytes()), recoveryLogSeen: /recovering/.test(utf8(outputBytes())), diskDigest: await sha256Hex(machine.disk) };
+      const postRecoveryDigest = await sha256Hex(machine.disk);
+      return {
+        rebooted: true,
+        branch: name,
+        stop: session.lastStop,
+        outputText: utf8(outputBytes()),
+        recoveryLogSeen: /recovering/.test(utf8(outputBytes())),
+        diskDigest: postRecoveryDigest,
+        branchDigest: br.digest,
+        restoredDigest,
+        digestMatches: br.digest ? restoredDigest === br.digest : true,
+      };
     }
     if (action === "delete") {
       session.diskBranches.delete(String(opts.name || ""));
@@ -2738,7 +3886,7 @@ const handlers = {
 };
 
 function listDiskBranches() {
-  return [...session.diskBranches.values()].map((b) => ({ name: b.name, position: b.position, description: b.description, bytes: b.bytes.length }));
+  return [...session.diskBranches.values()].map((b) => ({ name: b.name, position: b.position, description: b.description, bytes: b.bytes.length, digest: b.digest || null }));
 }
 
 function watchToPortable(w) {
@@ -2808,6 +3956,7 @@ async function playRecipe(recipe) {
 // ------------------------------------------------------------------ message pump
 
 let processing = false;
+let activeCommandType = null;
 const queue = [];
 
 function dispatch(msg) {
@@ -2825,7 +3974,13 @@ async function pump() {
       const { msg, resolve } = queue.shift();
       const req = msg;
       const type = msg.type || msg.command;
-      const reply = await processMessage(req, type);
+      activeCommandType = type;
+      let reply;
+      try {
+        reply = await processMessage(req, type);
+      } finally {
+        activeCommandType = null;
+      }
       if (reply !== null && reply !== undefined) post(reply);
       resolve(reply);
     }
@@ -2880,26 +4035,48 @@ self.onmessage = async (event) => {
     return;
   }
   if (type === "pause") {
-    control.pauseRequested = true;
-    if (!control.running) {
-      try {
-        await ensureLoaded();
-        post(makeReply(msg, true, { paused: true, alreadyPaused: true, reason: "user", position: positionObject(readCpu()) }));
-      } catch (e) {
-        post(makeReply(msg, false, { code: "worker_error", message: String(e) }));
-      }
+    if (control.seeking || activeCommandType === "seek") {
+      // Seek replay yields between batches; make pause reach the active (or
+      // just-starting) seek and cancel it, restoring the pre-seek state before
+      // replying.
+      control.pauseRequested = true;
+      control.seekCancelReason = "pause";
+      const waitForSeek = async () => {
+        const start = Date.now();
+        while ((control.seeking || activeCommandType === "seek") && Date.now() - start < 15000) {
+          await yieldToEventLoop();
+        }
+        if (!control.seeking && activeCommandType !== "seek") {
+          if (control.pauseRequested) control.pauseRequested = false;
+          if (control.seekCancelReason === "pause") control.seekCancelReason = null;
+        }
+        try {
+          post(makeReply(msg, true, { paused: true, reason: "user", seekCancelled: true, position: positionObject(readCpu()) }));
+        } catch {}
+      };
+      waitForSeek();
+      return;
     }
-    // When running, the run loop stops and reports reason "user"; also reply
-    // to the pause request once stopped.
     if (control.running) {
+      control.pauseRequested = true;
+      // When running, the run loop stops and reports reason "user"; also reply
+      // to the pause request once stopped.
       const waitForStop = async () => {
         const start = Date.now();
         while (control.running && Date.now() - start < 8000) await yieldToEventLoop();
+        control.pauseRequested = false;
         try {
           post(makeReply(msg, true, { paused: true, reason: "user", position: positionObject(readCpu()) }));
         } catch {}
       };
       waitForStop();
+      return;
+    }
+    try {
+      await ensureLoaded();
+      post(makeReply(msg, true, { paused: true, alreadyPaused: true, reason: "user", position: positionObject(readCpu()) }));
+    } catch (e) {
+      post(makeReply(msg, false, { code: "worker_error", message: String(e) }));
     }
     return;
   }

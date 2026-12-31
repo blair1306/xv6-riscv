@@ -1,0 +1,11 @@
+[build] disposable tree: /tmp/opencode/xv6-lab-build-przknbh3
+[build] guest build completed in 2.5s
+[build] user executables: cat, dorphan, echo, forktest, forphan, grep, grind, init, kill, ln, logstress, ls, mkdir, rm, sh, stressfs, sync, usertests, wc, zombie
+[build] compiling WASM engine
+[build] running native QEMU boot gate (two cold starts)
+[build] native boot gate: PASS
+[build] running native lazy_alloc fixture
+[build] native lazy_alloc fixture: PASS
+[build] buildId b0633660306ec1aefe946b522dac9acb408fac1dd9388f1088489d6389145260
+[build] metadata -> lab/public/assets/metadata.json
+[build] manifest -> lab/public/assets/manifest.json

@@ -1,0 +1,804 @@
+
+> test:lazy-alloc-guided
+> node lazy-alloc-guided.mjs
+
+PASS guided lazy_alloc buildId=ad94e146677efe37fd2b1a1953b28d9ae7b9834d2fd02d23c778179247b8f9a7 browser=159.0.8154.112
+{
+  "buildId": "ad94e146677efe37fd2b1a1953b28d9ae7b9834d2fd02d23c778179247b8f9a7",
+  "browser": "159.0.8154.112",
+  "port": 34311,
+  "negativeGate": {
+    "message": "Action failed: Native lazy_alloc fixture is absent, failed, or stale for these artifacts. Rebuild and verify native QEMU evidence, then restart the lesson.",
+    "outcome": "failed fixture rejected before guest execution"
+  },
+  "positive": [
+    {
+      "step": "C1",
+      "predicateEvidence": {
+        "recentEvents": [
+          {
+            "seq": "0x20e79",
+            "kind": "trap",
+            "code": 8,
+            "fromPriv": 0,
+            "toPriv": 1,
+            "before": "0x680d0033",
+            "after": "0x680d0034",
+            "pc": "0x3ffffff000"
+          },
+          {
+            "seq": "0x20e7a",
+            "kind": "trap_return",
+            "toPriv": 0,
+            "before": "0x680d063c",
+            "after": "0x680d063d",
+            "pc": "0x3ffffff120"
+          },
+          {
+            "seq": "0x20e7b",
+            "kind": "breakpoint",
+            "before": "0x680d064a",
+            "after": "0x680d064a",
+            "pc": "0x4b06"
+          },
+          {
+            "seq": "0x20e7c",
+            "kind": "trap",
+            "code": 15,
+            "fromPriv": 0,
+            "toPriv": 1,
+            "before": "0x680d064a",
+            "after": "0x680d064b",
+            "pc": "0x3ffffff000"
+          }
+        ],
+        "position": "0x680d064b",
+        "pc": "0x3ffffff000",
+        "priv": "S",
+        "stval": "0x15000",
+        "scause": {
+          "raw": "0xf",
+          "interrupt": false,
+          "code": 15,
+          "name": "store/AMO page fault"
+        },
+        "process": "usertests",
+        "pid": 4,
+        "priorWalk": {
+          "readOnly": true,
+          "label": "read-only software walk (not an observed hardware translation; A/D bits not modified)",
+          "source": "active satp",
+          "satp": "0x8000000000080025",
+          "rootPa": "0x80025000",
+          "rootPpn": "0x80025",
+          "va": "0x15000",
+          "access": "write",
+          "priv": "U",
+          "canonical": true,
+          "xv6MaxvaPolicy": true,
+          "modeCode": 8,
+          "mode": "Sv39",
+          "levels": [
+            {
+              "level": 2,
+              "vpnIndex": 0,
+              "pteAddr": "0x80025000",
+              "pte": "0x2000a401",
+              "flags": {
+                "V": true,
+                "R": false,
+                "W": false,
+                "X": false,
+                "U": false,
+                "G": false,
+                "A": false,
+                "D": false,
+                "reserved": false
+              },
+              "ppn": "0x80029",
+              "ppnPa": "0x80029000",
+              "rawFlags": "0x1",
+              "nextTable": "0x80029000",
+              "leaf": false,
+              "nextLeaf": null
+            },
+            {
+              "level": 1,
+              "vpnIndex": 0,
+              "pteAddr": "0x80029000",
+              "pte": "0x2000a801",
+              "flags": {
+                "V": true,
+                "R": false,
+                "W": false,
+                "X": false,
+                "U": false,
+                "G": false,
+                "A": false,
+                "D": false,
+                "reserved": false
+              },
+              "ppn": "0x8002a",
+              "ppnPa": "0x8002a000",
+              "rawFlags": "0x1",
+              "nextTable": "0x8002a000",
+              "leaf": false,
+              "nextLeaf": null
+            },
+            {
+              "level": 0,
+              "vpnIndex": 21,
+              "pteAddr": "0x8002a0a8",
+              "pte": "0x0",
+              "flags": {
+                "V": false,
+                "R": false,
+                "W": false,
+                "X": false,
+                "U": false,
+                "G": false,
+                "A": false,
+                "D": false,
+                "reserved": false
+              },
+              "ppn": "0x0",
+              "ppnPa": "0x0",
+              "rawFlags": "0x0",
+              "nextTable": null,
+              "leaf": false,
+              "nextLeaf": null,
+              "error": "V=0 (invalid PTE)"
+            }
+          ],
+          "status": "fault",
+          "cause": 15,
+          "causeName": "store/AMO page fault",
+          "pa": null,
+          "note": "invalid PTE at level 0"
+        },
+        "fixtureBuild": "ad94e146677efe37fd2b1a1953b28d9ae7b9834d2fd02d23c778179247b8f9a7"
+      }
+    },
+    {
+      "step": "C2",
+      "predicateEvidence": {
+        "recentEvents": [
+          {
+            "seq": "0x20e7d",
+            "kind": "breakpoint",
+            "before": "0x680d0720",
+            "after": "0x680d0720",
+            "pc": "0x800014c0"
+          },
+          {
+            "seq": "0x20e7e",
+            "kind": "breakpoint",
+            "before": "0x680d68e6",
+            "after": "0x680d68e6",
+            "pc": "0x80002674"
+          },
+          {
+            "seq": "0x20e7f",
+            "kind": "trap_return",
+            "toPriv": 0,
+            "before": "0x680d6a87",
+            "after": "0x680d6a88",
+            "pc": "0x3ffffff120"
+          },
+          {
+            "seq": "0x20e80",
+            "kind": "breakpoint",
+            "before": "0x680d6a88",
+            "after": "0x680d6a88",
+            "pc": "0x4b06"
+          }
+        ],
+        "position": "0x680d6a89",
+        "pc": "0x4b08",
+        "priv": "U",
+        "firstFaultVa": "0x15000",
+        "originalRegisters": [
+          [
+            "zero",
+            "0x0"
+          ],
+          [
+            "ra",
+            "0x4aee"
+          ],
+          [
+            "sp",
+            "0x13ea0"
+          ],
+          [
+            "gp",
+            "0x505050505050505"
+          ],
+          [
+            "tp",
+            "0x505050505050505"
+          ],
+          [
+            "t0",
+            "0x505050505050505"
+          ],
+          [
+            "t1",
+            "0x505050505050505"
+          ],
+          [
+            "t2",
+            "0x505050505050505"
+          ],
+          [
+            "s0",
+            "0x13eb0"
+          ],
+          [
+            "s1",
+            "0x4ade"
+          ],
+          [
+            "a0",
+            "0x14000"
+          ],
+          [
+            "a1",
+            "0x2"
+          ],
+          [
+            "a2",
+            "0x15000"
+          ],
+          [
+            "a3",
+            "0x40000"
+          ],
+          [
+            "a4",
+            "0x40015000"
+          ],
+          [
+            "a5",
+            "0x15000"
+          ],
+          [
+            "a6",
+            "0x100000000000"
+          ],
+          [
+            "a7",
+            "0xc"
+          ],
+          [
+            "s2",
+            "0x8888"
+          ],
+          [
+            "s3",
+            "0x1"
+          ],
+          [
+            "s4",
+            "0x0"
+          ],
+          [
+            "s5",
+            "0x2"
+          ],
+          [
+            "s6",
+            "0x2"
+          ],
+          [
+            "s7",
+            "0xb010"
+          ],
+          [
+            "s8",
+            "0x8458"
+          ],
+          [
+            "s9",
+            "0xb470"
+          ],
+          [
+            "s10",
+            "0x8490"
+          ],
+          [
+            "s11",
+            "0x8470"
+          ],
+          [
+            "t3",
+            "0x505050505050505"
+          ],
+          [
+            "t4",
+            "0x505050505050505"
+          ],
+          [
+            "t5",
+            "0x505050505050505"
+          ],
+          [
+            "t6",
+            "0x505050505050505"
+          ]
+        ],
+        "retry": {
+          "pid": 4,
+          "pc": "0x4b06",
+          "registers": [
+            [
+              "zero",
+              "0x0"
+            ],
+            [
+              "ra",
+              "0x4aee"
+            ],
+            [
+              "sp",
+              "0x13ea0"
+            ],
+            [
+              "gp",
+              "0x505050505050505"
+            ],
+            [
+              "tp",
+              "0x505050505050505"
+            ],
+            [
+              "t0",
+              "0x505050505050505"
+            ],
+            [
+              "t1",
+              "0x505050505050505"
+            ],
+            [
+              "t2",
+              "0x505050505050505"
+            ],
+            [
+              "s0",
+              "0x13eb0"
+            ],
+            [
+              "s1",
+              "0x4ade"
+            ],
+            [
+              "a0",
+              "0x14000"
+            ],
+            [
+              "a1",
+              "0x2"
+            ],
+            [
+              "a2",
+              "0x15000"
+            ],
+            [
+              "a3",
+              "0x40000"
+            ],
+            [
+              "a4",
+              "0x40015000"
+            ],
+            [
+              "a5",
+              "0x15000"
+            ],
+            [
+              "a6",
+              "0x100000000000"
+            ],
+            [
+              "a7",
+              "0xc"
+            ],
+            [
+              "s2",
+              "0x8888"
+            ],
+            [
+              "s3",
+              "0x1"
+            ],
+            [
+              "s4",
+              "0x0"
+            ],
+            [
+              "s5",
+              "0x2"
+            ],
+            [
+              "s6",
+              "0x2"
+            ],
+            [
+              "s7",
+              "0xb010"
+            ],
+            [
+              "s8",
+              "0x8458"
+            ],
+            [
+              "s9",
+              "0xb470"
+            ],
+            [
+              "s10",
+              "0x8490"
+            ],
+            [
+              "s11",
+              "0x8470"
+            ],
+            [
+              "t3",
+              "0x505050505050505"
+            ],
+            [
+              "t4",
+              "0x505050505050505"
+            ],
+            [
+              "t5",
+              "0x505050505050505"
+            ],
+            [
+              "t6",
+              "0x505050505050505"
+            ]
+          ],
+          "flags": {
+            "V": true,
+            "R": true,
+            "W": true,
+            "X": false,
+            "U": true,
+            "G": false,
+            "A": false,
+            "D": false,
+            "reserved": false
+          },
+          "vmfault": {
+            "entry": "0x800014c0",
+            "entryRa": "0x80002674",
+            "returnPc": "0x80002674",
+            "returnA0": "0x8003e000",
+            "returnStop": {
+              "reason": "breakpoint",
+              "detail": {
+                "engineReason": 1,
+                "stopInfo": {
+                  "reason": 1,
+                  "arg0": "0x80002674",
+                  "arg1": "0x680d68e6",
+                  "arg2": "0x1",
+                  "flags": "0x0",
+                  "pa": "0x0",
+                  "pc": "0x80002674",
+                  "priv": "S",
+                  "cycles": "0x680d68e6",
+                  "retired": "0x67a0845d",
+                  "attempts": "0x67a1093c"
+                }
+              },
+              "pc": "0x80002674",
+              "priv": "S",
+              "position": {
+                "cycles": "0x680d68e6",
+                "time": "0x680d68e6",
+                "retired": "0x67a0845d",
+                "attempts": "0x67a1093c",
+                "eventSeq": "0x20e7f"
+              },
+              "engineStop": {
+                "reason": 1,
+                "arg0": "0x80002674",
+                "arg1": "0x680d68e6",
+                "arg2": "0x1",
+                "flags": "0x0",
+                "pa": "0x0",
+                "pc": "0x80002674",
+                "priv": "S",
+                "cycles": "0x680d68e6",
+                "retired": "0x67a0845d",
+                "attempts": "0x67a1093c"
+              }
+            },
+            "entryStop": {
+              "reason": "breakpoint",
+              "detail": {
+                "engineReason": 1,
+                "stopInfo": {
+                  "reason": 1,
+                  "arg0": "0x800014c0",
+                  "arg1": "0x680d0720",
+                  "arg2": "0x1",
+                  "flags": "0x0",
+                  "pa": "0x0",
+                  "pc": "0x800014c0",
+                  "priv": "S",
+                  "cycles": "0x680d0720",
+                  "retired": "0x67a02297",
+                  "attempts": "0x67a0a776"
+                }
+              },
+              "pc": "0x800014c0",
+              "priv": "S",
+              "position": {
+                "cycles": "0x680d0720",
+                "time": "0x680d0720",
+                "retired": "0x67a02297",
+                "attempts": "0x67a0a776",
+                "eventSeq": "0x20e7e"
+              },
+              "engineStop": {
+                "reason": 1,
+                "arg0": "0x800014c0",
+                "arg1": "0x680d0720",
+                "arg2": "0x1",
+                "flags": "0x0",
+                "pa": "0x0",
+                "pc": "0x800014c0",
+                "priv": "S",
+                "cycles": "0x680d0720",
+                "retired": "0x67a02297",
+                "attempts": "0x67a0a776"
+              }
+            }
+          },
+          "step": {
+            "reason": "retired",
+            "pc": "0x4b08",
+            "priv": "U",
+            "position": {
+              "cycles": "0x680d6a89",
+              "time": "0x680d6a89",
+              "retired": "0x67a08600",
+              "attempts": "0x67a10adf",
+              "eventSeq": "0x20e81"
+            },
+            "step": {
+              "reason": "retired",
+              "result": "retired",
+              "pc": "0x4b06",
+              "nextPc": "0x4b08",
+              "priv": "U",
+              "retired": true,
+              "position": {
+                "cycles": "0x680d6a89",
+                "time": "0x680d6a89",
+                "retired": "0x67a08600",
+                "attempts": "0x67a10adf",
+                "eventSeq": "0x20e81"
+              },
+              "engineStop": {
+                "reason": 7,
+                "arg0": "0x4b08",
+                "arg1": "0x680d6a89",
+                "arg2": "0x0",
+                "flags": "0x0",
+                "pa": "0x0",
+                "pc": "0x4b08",
+                "priv": "U",
+                "cycles": "0x680d6a89",
+                "retired": "0x67a08600",
+                "attempts": "0x67a10adf"
+              },
+              "instruction": {
+                "pc": "0x4b06",
+                "lookupPc": "0x4b06",
+                "image": {
+                  "kind": "user",
+                  "name": "usertests",
+                  "path": "user/_usertests",
+                  "digest": "daf7d29d909483459493dbe15b03bf08ed8271e15b0ff525e4eaec30d34e7dab",
+                  "loadAddr": "0x0",
+                  "note": null
+                },
+                "line": {
+                  "file": "user/usertests.c",
+                  "line": 2703,
+                  "start": "0x4b06",
+                  "end": "0x4b08",
+                  "text": "    *(char **)i = i;"
+                },
+                "disasm": {
+                  "bytesHex": "e39c",
+                  "mnemonic": "sd",
+                  "operands": "a5,0(a5)",
+                  "asm": "sd a5,0(a5)",
+                  "length": 2,
+                  "nextPc": "0x4b08",
+                  "target": null,
+                  "branch": false
+                }
+              }
+            },
+            "engineStop": {
+              "reason": 7,
+              "arg0": "0x4b08",
+              "arg1": "0x680d6a89",
+              "arg2": "0x0",
+              "flags": "0x0",
+              "pa": "0x0",
+              "pc": "0x4b08",
+              "priv": "U",
+              "cycles": "0x680d6a89",
+              "retired": "0x67a08600",
+              "attempts": "0x67a10adf"
+            }
+          },
+          "stored": "0x15000",
+          "storedBytesHex": "0050010000000000"
+        },
+        "livePcAfterStep": "0x4b08"
+      }
+    },
+    {
+      "step": "C3",
+      "predicateEvidence": {
+        "recentEvents": [
+          {
+            "seq": "0x2e11b",
+            "kind": "ecall",
+            "before": "0x85da9ea0",
+            "after": "0x85da9ea1",
+            "pc": "0x59c2"
+          },
+          {
+            "seq": "0x2e11d",
+            "kind": "trap",
+            "code": 8,
+            "fromPriv": 0,
+            "toPriv": 1,
+            "before": "0x85da9ea0",
+            "after": "0x85da9ea1",
+            "pc": "0x3ffffff000"
+          },
+          {
+            "seq": "0x2e11e",
+            "kind": "timer",
+            "before": "0x85dab134",
+            "after": "0x85dab135",
+            "pc": "0x800055c0"
+          },
+          {
+            "seq": "0x2e11f",
+            "kind": "trap",
+            "code": 5,
+            "fromPriv": 1,
+            "toPriv": 1,
+            "before": "0x85dab134",
+            "after": "0x85dab135",
+            "pc": "0x800055c0"
+          }
+        ],
+        "position": "0x85dacf89",
+        "pc": "0x80000c7e",
+        "priv": "S",
+        "tail": "\nxv6 kernel is booting\n\ninit: starting sh\n$ usertests lazy_alloc\nusertests starting\ntest lazy_alloc: OK\n"
+      }
+    },
+    {
+      "step": "C4",
+      "predicateEvidence": {
+        "recentEvents": [
+          {
+            "seq": "0x647bd",
+            "kind": "uart_tx",
+            "before": "0x10fad95a3",
+            "after": "0x10fad95a4",
+            "pc": "0x80000982"
+          },
+          {
+            "seq": "0x647be",
+            "kind": "uart_tx",
+            "before": "0x10fad9620",
+            "after": "0x10fad9621",
+            "pc": "0x80000982"
+          },
+          {
+            "seq": "0x647bf",
+            "kind": "uart_tx",
+            "before": "0x10fad96aa",
+            "after": "0x10fad96ab",
+            "pc": "0x80000982"
+          },
+          {
+            "seq": "0x647c0",
+            "kind": "breakpoint",
+            "before": "0x10fad98e2",
+            "after": "0x10fad98e2",
+            "pc": "0x80002006"
+          }
+        ],
+        "position": "0x10fad98e2",
+        "pc": "0x80002006",
+        "priv": "S",
+        "guestRun": true,
+        "fault": {
+          "pid": 7,
+          "process": "usertests",
+          "cause": "0xf",
+          "sepc": "0x1bda",
+          "stval": "0x4000000000"
+        },
+        "exit": {
+          "pid": 7,
+          "pc": "0x80002006",
+          "a0": "0xffffffffffffffff"
+        },
+        "exitStop": {
+          "reason": "breakpoint",
+          "detail": {
+            "engineReason": 1,
+            "stopInfo": {
+              "reason": 1,
+              "arg0": "0x80002006",
+              "arg1": "0x10fad98e2",
+              "arg2": "0x1",
+              "flags": "0x0",
+              "pa": "0x0",
+              "pc": "0x80002006",
+              "priv": "S",
+              "cycles": "0x10fad98e2",
+              "retired": "0x10f3f9b7a",
+              "attempts": "0x10f413938"
+            }
+          },
+          "pc": "0x80002006",
+          "priv": "S",
+          "position": {
+            "cycles": "0x10fad98e2",
+            "time": "0x10fad98e2",
+            "retired": "0x10f3f9b7a",
+            "attempts": "0x10f413938",
+            "eventSeq": "0x647c1"
+          },
+          "engineStop": {
+            "reason": 1,
+            "arg0": "0x80002006",
+            "arg1": "0x10fad98e2",
+            "arg2": "0x1",
+            "flags": "0x0",
+            "pa": "0x0",
+            "pc": "0x80002006",
+            "priv": "S",
+            "cycles": "0x10fad98e2",
+            "retired": "0x10f3f9b7a",
+            "attempts": "0x10f413938"
+          }
+        },
+        "transcript": "usertests MAXVAplus\nALL TESTS PASSED\n$ usertests starting\ntest MAXVAplus: usertrap(): unexpected scause 0xf pid=7\n            sepc=0x1bda stval=0x4000000000\n",
+        "sourceContract": "MAXVAplus forks, stores at MAXVA, waits, and requires xstatus == -1 (user/usertests.c:2242-2258)"
+      }
+    }
+  ],
+  "regression": {
+    "c2Position": "0x680d6a89",
+    "advancedLabel": "position 1745709706 ticks · retired 1738573313 · paused",
+    "returnedLabel": "position 1745709705 ticks · retired 1738573312 · history (read-only)",
+    "storedBytesHex": "0050010000000000",
+    "returnedBytesHex": "0050010000000000",
+    "returnedStoredValue": "0x15000",
+    "returnedBytesMatchStored": true,
+    "storedValue": "0x15000",
+    "resetClearedLessonEvidence": true,
+    "obsoleteSeekBlockedAfterReset": true,
+    "inFlightActionInvalidatedOnWorkerReplacement": true,
+    "obsoleteSeekBlockedAfterWorkerReplacement": true
+  }
+}

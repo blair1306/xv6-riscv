@@ -191,6 +191,14 @@ const ui = {
   lessonEpoch: 0,
   lastVerifiedStop: null,
   pendingRecipe: null,
+  recipePreview: null,
+  recipeExportError: "",
+  recipeExportRevision: 0,
+  recipeImportText: "",
+  recipeImportError: "",
+  recipeImportRevision: 0,
+  recipeImportPreview: null,
+  recipeImportRecipe: null,
   inputCount: 0,
   queuedBytesLocal: null,
   lastError: null,
@@ -925,63 +933,138 @@ function renderRecipe(body) {
   const targetIn = h("input", { type: "text", placeholder: "target position (default current)", value: ui.recipeTarget || "", style: "min-width:190px" });
   const exportBtn = h("button", { class: "btn small", text: "Export recipe", onclick: async () => {
     ui.recipeTarget = targetIn.value.trim();
+    const revision = ++ui.recipeExportRevision;
+    ui.pendingRecipe = null;
+    ui.recipePreview = null;
+    ui.recipeExportError = "";
+    renderRecipe(body);
     try {
       const recipe = await ui.client.call("recipe", { action: "export", target: ui.recipeTarget || undefined });
-      ui.pendingRecipe = recipe;
+      if (revision !== ui.recipeExportRevision) return;
       const preview = await ui.client.call("recipe", { action: "preview", recipe });
+      if (revision !== ui.recipeExportRevision) return;
+      ui.pendingRecipe = recipe;
       ui.recipePreview = preview;
       await renderRecipe(body);
-    } catch (e) { toast(e.message, 5000); }
+    } catch (e) {
+      if (revision !== ui.recipeExportRevision) return;
+      ui.recipeExportError = e.message;
+      await renderRecipe(body);
+    }
   }});
   wrap.append(h("div", { class: "field" }, h("label", { text: "Target position:" }), targetIn, exportBtn));
-  if (ui.pendingRecipe) {
+  if (ui.recipeExportError) wrap.append(h("div", { class: "callout warn", role: "alert", text: `Export rejected: ${ui.recipeExportError}` }));
+  if (ui.pendingRecipe && ui.recipePreview?.valid) {
     wrap.append(h("h4", { text: "Preview (included input text)" }));
     wrap.append(h("pre", { class: "hexdump", text: JSON.stringify({ preview: ui.recipePreview?.previewText, inputCount: ui.recipePreview?.inputCount, target: ui.recipePreview?.target, buildId: ui.recipePreview?.buildId }, null, 2) }));
     wrap.append(h("h4", { text: "Recipe JSON" }));
     const ta = h("textarea", { readonly: true, "aria-label": "Exported recipe JSON" });
     ta.value = JSON.stringify(ui.pendingRecipe, null, 2);
     wrap.append(ta);
+    const exportedRecipe = ui.pendingRecipe;
+    const exportPreview = ui.recipePreview;
     const playBtn = h("button", { class: "btn small danger", text: "Explicitly reset and play recipe", onclick: async () => {
       if (!confirm("Play this recipe? It will reset the current machine and replay the included inputs to the target position.")) return;
-      try {
-        setStatus("playing recipe", "warn");
-        await ui.client.call("recipe", { action: "play", recipe: ui.pendingRecipe, confirmed: true }, { timeoutMs: 180000 });
-        ui.outputText.reset(); await syncOutputFromWorker();
-        await refreshSnapshot();
-        toast("Recipe playback completed");
-      } catch (e) { toast(e.message, 5000); }
+      if (ui.pendingRecipe !== exportedRecipe || ui.recipePreview !== exportPreview || !exportPreview.valid) return;
+      await playRecipeFromUI(exportedRecipe, exportPreview, "Exported recipe");
     }});
     wrap.append(playBtn);
+  } else if (ui.recipePreview && !ui.recipePreview.valid) {
+    wrap.append(h("div", { class: "callout warn", text: `Export preview rejected: ${(ui.recipePreview?.errors || ["preview unavailable"]).join("; ")}` }));
   }
   wrap.append(h("h4", { text: "Import / validate recipe" }));
-  const importTa = h("textarea", { placeholder: "Paste recipe JSON to validate and preview. Validation never executes the recipe." });
-  const importBtn = h("button", { class: "btn small", text: "Validate and preview import", onclick: async () => {
-    try {
-      const recipe = JSON.parse(importTa.value);
-      const prev = await ui.client.call("recipe", { action: "import", recipe });
-      ui.importRecipe = recipe;
-      ui.importPreview = prev;
-      await renderRecipe(body);
-    } catch (e) { toast(`Recipe rejected: ${e.message}`, 6000); }
-  }});
-  wrap.append(importTa, h("div", { class: "field" }, importBtn));
-  if (ui.importPreview) {
-    wrap.append(h("div", { class: "callout " + (ui.importPreview.valid ? "ok" : "warn") },
-      h("strong", { text: ui.importPreview.valid ? "Recipe valid (not executed)." : "Recipe rejected: " }),
-      ui.importPreview.valid ? ` Inputs: ${ui.importPreview.inputCount}, target ${ui.importPreview.target}, preview text: ${JSON.stringify(ui.importPreview.previewText)}` : ui.importPreview.errors.join("; ")));
-    if (ui.importPreview.valid) {
-      wrap.append(h("button", { class: "btn small danger", text: "Explicitly play imported recipe", onclick: async () => {
-        if (!confirm("Play the imported recipe? The machine will reset and inputs will be delivered.")) return;
-        try {
-          await ui.client.call("recipe", { action: "play", recipe: ui.importRecipe, confirmed: true }, { timeoutMs: 180000 });
-          ui.outputText.reset(); await syncOutputFromWorker();
-          await refreshSnapshot();
-          toast("Imported recipe played");
-        } catch (e) { toast(e.message, 5000); }
-      }}));
+  wrap.append(h("p", { class: "note", text: "Recipe JSON is limited to 8 MiB of UTF-8 text; oversized input is rejected before parsing." }));
+  const importTa = h("textarea", { placeholder: "Paste recipe JSON to validate and preview. Validation never executes the recipe.", "aria-label": "Recipe JSON to import" });
+  importTa.value = ui.recipeImportText;
+  const importResult = h("div", {});
+  const importCap = 8 * 1024 * 1024;
+  importTa.addEventListener("input", () => {
+    const text = importTa.value;
+    ui.recipeImportRevision++;
+    ui.recipeImportPreview = null;
+    ui.recipeImportRecipe = null;
+    ui.recipeImportError = "";
+    importResult.replaceChildren();
+    if (text.length > importCap || new TextEncoder().encode(text).byteLength > importCap) {
+      // Do not retain a pasted over-limit payload in UI state or the textarea.
+      ui.recipeImportText = "";
+      importTa.value = "";
+      ui.recipeImportError = "Recipe text exceeds the 8 MiB UTF-8 limit; oversized text was cleared.";
+      importResult.append(h("div", { class: "callout warn", role: "alert", text: ui.recipeImportError }));
+      return;
     }
-  }
+    ui.recipeImportText = text;
+  });
+  const importBtn = h("button", { class: "btn small", text: "Validate and preview import", onclick: async () => {
+    const text = ui.recipeImportText;
+    const revision = ++ui.recipeImportRevision;
+    ui.recipeImportPreview = null;
+    ui.recipeImportRecipe = null;
+    ui.recipeImportError = "";
+    importResult.replaceChildren();
+    try {
+      // Fast upper bound avoids scanning/encoding a huge paste. UTF-8 bytes are
+      // checked before JSON.parse so multibyte input follows the documented cap.
+      if (text.length > importCap) throw new Error("Recipe text exceeds the 8 MiB UTF-8 limit.");
+      if (new TextEncoder().encode(text).byteLength > importCap) throw new Error("Recipe text exceeds the 8 MiB UTF-8 limit.");
+      const recipe = JSON.parse(text);
+      const prev = await ui.client.call("recipe", { action: "import", recipe });
+      if (revision !== ui.recipeImportRevision || text !== ui.recipeImportText) return;
+      ui.recipeImportRecipe = recipe;
+      ui.recipeImportPreview = prev;
+      if (!prev.valid) {
+        ui.recipeImportRecipe = null;
+        importResult.append(h("div", { class: "callout warn", role: "alert", text: `Recipe rejected: ${(prev.errors || []).join("; ")}` }));
+        return;
+      }
+      const result = h("div", { class: "callout ok" },
+        h("strong", { text: "Recipe valid (not executed)." }),
+        ` Inputs: ${prev.inputCount}, target ${prev.target}, preview text: ${JSON.stringify(prev.previewText)}`);
+      const playBtn = h("button", { class: "btn small danger", text: "Explicitly play imported recipe", onclick: async () => {
+        if (!confirm("Play the imported recipe? The machine will reset and inputs will be delivered.")) return;
+        if (revision !== ui.recipeImportRevision || ui.recipeImportPreview !== prev || ui.recipeImportRecipe !== recipe) return;
+        await playRecipeFromUI(recipe, prev, "Imported recipe");
+      }});
+      result.append(playBtn);
+      importResult.append(result);
+    } catch (e) {
+      if (revision !== ui.recipeImportRevision || text !== ui.recipeImportText) return;
+      ui.recipeImportError = e.message;
+      importResult.append(h("div", { class: "callout warn", role: "alert", text: `Recipe rejected: ${e.message}` }));
+    }
+  }});
+  wrap.append(importTa, h("div", { class: "field" }, importBtn), importResult);
   body.replaceChildren(wrap);
+}
+
+async function playRecipeFromUI(recipe, preview, label) {
+  const target = preview?.target;
+  const refresh = async () => {
+    ui.outputText.reset();
+    await syncOutputFromWorker();
+    await refreshSnapshot();
+  };
+  setStatus("playing recipe", "warn");
+  try {
+    const result = await ui.client.call("recipe", { action: "play", recipe, confirmed: true }, { timeoutMs: 180000 });
+    await refresh();
+    const actual = result?.position?.cycles;
+    let matches = false;
+    try { matches = BigInt(actual) === BigInt(target); } catch {}
+    if (result?.played !== true || !matches) {
+      setStatus("recipe playback incomplete", "warn");
+      toast(`${label}: worker did not confirm the requested target (played=${String(result?.played)}, requested=${String(target)}, actual=${String(actual)}). Machine view refreshed.`, 9000);
+      return;
+    }
+    toast(`${label} played to target ${target}`);
+  } catch (e) {
+    setStatus("recipe playback failed", "error");
+    toast(`${label} failed: ${e.message}. The guest may have reset or moved; refresh is being attempted.`, 9000);
+    // A timed-out playback can leave the worker busy. Report the failure first;
+    // do not make UI feedback depend on a follow-up worker request completing.
+    void refresh().then(() => toast(`${label} failed: ${e.message}. Machine view refreshed; check actual position/output.`, 9000))
+      .catch((refreshError) => console.error("recipe playback refresh failed", refreshError));
+  }
 }
 
 async function callMaybeBranch(type, args, promptText) {
@@ -1795,162 +1878,503 @@ const actionHandlers = {
         await ui.client.call("breakpoint", { action: "set", addr });
       }
     }
+    const cursorRes = await ui.client.call("inspect", { kind: "events", limit: 1 });
+    const eventCursorBeforeInput = cursorRes.retainedRange?.lastSeq || "0x0";
     await ui.client.call("input", { text: "echo hello | wc\n" });
     const syscalls = [];
     const processObs = [];
     const blocking = [];
     const pipes = [];
-    let lastSeq = "0x0";
+    const contextVsTrapframeComparisons = [];
+    let lastSeq = eventCursorBeforeInput;
     let outputDone = false;
-    for (let i = 0; i < 90; i++) {
+    const capturePipes = async (tick, procRes) => {
+      if (!syscalls.some((s) => s.name === "pipe")) return;
+      try {
+        const fsr = await ui.client.call("inspect", { kind: "filesystem" });
+        for (const fd of fsr.fileDescriptors || []) {
+          if (fd.file?.type === "pipe") {
+            pipes.push({ tick, ownerPid: procRes.active.find((p) => p.ownedByHart0)?.pid ?? null, fd: fd.fd, pipe: fd.file.pipeInfo || null });
+          }
+        }
+      } catch {}
+    };
+    for (let i = 0; i < 120; i++) {
       const res = await ui.client.call("run", { budget: 5000000n }, { timeoutMs: 120000 });
       const procRes = await ui.client.call("inspect", { kind: "processes" });
       for (const p of procRes.active) {
-        const obs = { tick: res.position.cycles, pid: p.pid, name: p.name, state: p.state, chan: p.chan ? "set" : null, slot: p.index, trapframeEpc: p.trapframe?.epc || null, ctxSp: p.savedContext?.sp || null };
-        if (!processObs.some((x) => x.tick === obs.tick && x.pid === obs.pid)) processObs.push(obs);
+        const obs = {
+          tick: res.position.cycles, pid: p.pid, name: p.name, state: p.state,
+          chan: p.chan ? "set" : null, slot: p.index,
+          trapframeEpc: p.trapframe?.epc || null,
+          trapframeSp: p.trapframe?.regs?.sp ?? p.trapframe?.raw?.sp ?? null,
+          trapframeA0: p.trapframe?.regs?.a0 ?? p.trapframe?.raw?.a0 ?? null,
+          trapframeA7: p.trapframe?.regs?.a7 ?? p.trapframe?.raw?.a7 ?? null,
+          ctxSp: p.savedContext?.sp || null,
+          ctxRa: p.savedContext?.ra || null,
+        };
+        if (!processObs.some((x) => x.tick === obs.tick && x.pid === obs.pid && x.state === obs.state)) processObs.push(obs);
       }
       const evRes = await ui.client.call("inspect", { kind: "events", sinceSeq: lastSeq, limit: 200 });
       if (evRes.events.length) {
         lastSeq = evRes.events[evRes.events.length - 1].seq;
-        for (const e of evRes.events) if (e.kind === "ecall") syscalls.push({ tick: e.before, name: e.syscallName, args: e.args });
+        for (const e of evRes.events) {
+          if (e.kind === "ecall" && BigInt(e.seq) > BigInt(eventCursorBeforeInput)) {
+            syscalls.push({ seq: e.seq, tick: e.before, name: e.syscallName, args: e.args });
+          }
+        }
       }
       if (res.reason === "breakpoint") {
         const cpu = await ui.client.call("inspect", { kind: "cpu" });
         const hit = blockingBps.find((b) => b.addr === cpu.pc);
         if (hit) {
-          blocking.push({ name: hit.name, pc: cpu.pc });
-          await ui.client.call("breakpoint", { action: "remove", addr: cpu.pc });
-          processObs.push({ tick: res.position.cycles, blockingStop: hit.name, currentProc: cpu.currentProcess ? { pid: cpu.currentProcess.pid, name: cpu.currentProcess.name, trapframe: cpu.currentProcess.trapframe?.epc, ctx: cpu.currentProcess.savedContext?.sp } : null });
+          const cur = cpu.currentProcess || null;
+          const procDetail = cur ? procRes.active.find((p) => p.pid === cur.pid) || null : null;
+          const trapframe = procDetail?.trapframe || cur?.trapframe || null;
+          const savedContext = procDetail?.savedContext || cur?.savedContext || null;
+          const comparison = {
+            tick: res.position.cycles,
+            stop: hit.name,
+            pid: cur?.pid ?? null,
+            name: cur?.name ?? null,
+            trapframe: trapframe ? {
+              epc: trapframe.epc ?? trapframe.raw?.epc ?? null,
+              sp: trapframe.regs?.sp ?? trapframe.raw?.sp ?? null,
+              a0: trapframe.regs?.a0 ?? trapframe.raw?.a0 ?? null,
+              a7: trapframe.regs?.a7 ?? trapframe.raw?.a7 ?? null,
+              raw: trapframe.raw || null,
+            } : null,
+            savedContext: savedContext ? {
+              ra: savedContext.ra ?? null,
+              sp: savedContext.sp ?? null,
+              s0: savedContext.s0 ?? null,
+              s1: savedContext.s1 ?? null,
+              s2: savedContext.s2 ?? null,
+              s3: savedContext.s3 ?? null,
+              s4: savedContext.s4 ?? null,
+              s5: savedContext.s5 ?? null,
+              s6: savedContext.s6 ?? null,
+              s7: savedContext.s7 ?? null,
+              s8: savedContext.s8 ?? null,
+              s9: savedContext.s9 ?? null,
+              s10: savedContext.s10 ?? null,
+              s11: savedContext.s11 ?? null,
+            } : null,
+          };
+          comparison.distinction = {
+            kind: "real inspected process state",
+            userTrapframeEpc: comparison.trapframe?.epc ?? null,
+            userTrapframeSp: comparison.trapframe?.sp ?? null,
+            savedKernelContextRa: comparison.savedContext?.ra ?? null,
+            savedKernelContextSp: comparison.savedContext?.sp ?? null,
+            addressesDiffer: !!(comparison.trapframe?.epc && comparison.savedContext?.ra && comparison.trapframe.epc !== comparison.savedContext.ra),
+          };
+          contextVsTrapframeComparisons.push(comparison);
+          blocking.push({
+            order: blocking.length + 1,
+            name: hit.name,
+            pc: cpu.pc,
+            tick: res.position.cycles,
+            pid: cur?.pid ?? null,
+            processName: cur?.name ?? null,
+            trapframeEpc: comparison.trapframe?.epc ?? null,
+            contextRa: comparison.savedContext?.ra ?? null,
+            contextSp: comparison.savedContext?.sp ?? null,
+          });
         }
         continue;
       }
       if (res.reason === "trap_filter") {
-        // inspect open files when a pipe syscall is observed
-        if (syscalls.some((s) => s.name === "pipe")) {
-          try {
-            const fsr = await ui.client.call("inspect", { kind: "filesystem" });
-            for (const fd of fsr.fileDescriptors || []) if (fd.file?.type === "pipe") pipes.push({ tick: res.position.cycles, pid: procRes.active.find((p) => p.ownedByHart0)?.pid ?? null, fd: fd.fd, pipe: fd.file.pipeInfo });
-          } catch {}
-        }
+        await capturePipes(res.position.cycles, procRes);
         const text = await outputTextLive();
-        if (text.includes("1 1 5\n$ ") || (text.match(/\n\s*1\s+1\s+5\r?\n/) && text.trimEnd().endsWith("$"))) { outputDone = true; break; }
+        if (/\n\s*1\s+1\s+6\s*(\n|\r)/.test(text) && text.trimEnd().endsWith("$")) { outputDone = true; break; }
         continue;
       }
-      if (res.reason === "idle") { outputDone = true; break; }
+      await capturePipes(res.position.cycles, procRes);
+      const text = await outputTextLive();
+      if (/\n\s*1\s+1\s+6\s*(\n|\r)/.test(text) && text.trimEnd().endsWith("$")) { outputDone = true; break; }
+      if (res.reason === "idle") break;
+      if (res.reason === "budget") continue;
       break;
     }
     await ui.client.call("breakpoint", { action: "clear-all" });
     await ui.client.call("trapFilter", { clear: true });
     await refreshSnapshot();
-    store[id] = { syscalls, processObs: processObs.slice(-120), blocking, pipes, outputDone };
+    const output = await outputTextLive();
+    const wcLineMatch = output.match(/\n(\s*1\s+1\s+6\s*)\r?\n/);
+    const requiredBlockingNames = ["sleep_prepare", "sleep", "sched", "swtch"];
+    const pipeTick = syscalls.find((s) => s.name === "pipe")?.tick;
+    const blockingChains = [];
+    for (let i = 0; i + requiredBlockingNames.length <= blocking.length; i++) {
+      const chain = blocking.slice(i, i + requiredBlockingNames.length);
+      const exactOrder = chain.map((b) => b.name).join("->") === requiredBlockingNames.join("->");
+      const sameProcess = chain.every((b) => b.pid === chain[0]?.pid && b.processName === chain[0]?.processName);
+      const increasing = chain.every((b, idx) => idx === 0 || BigInt(b.tick) > BigInt(chain[idx - 1].tick));
+      const afterPipeAction = pipeTick && BigInt(chain[0].tick) > BigInt(pipeTick);
+      if (exactOrder && sameProcess && increasing && afterPipeAction) blockingChains.push(chain);
+    }
+    const firstPipeIndex = syscalls.findIndex((s) => s.name === "pipe");
+    const actionSyscalls = firstPipeIndex >= 0 ? syscalls.slice(firstPipeIndex) : [];
+    store[id] = {
+      eventCursorBeforeInput,
+      syscalls,
+      actionSyscalls,
+      actualObservedOrder: actionSyscalls.map((s) => s.name),
+      processObs: processObs.slice(-160),
+      blocking,
+      blockingOrder: blocking.map((b) => b.name),
+      blockingChains,
+      pipes,
+      contextVsTrapframeComparisons,
+      outputTail: output.slice(-400),
+      wcOutputLine: wcLineMatch ? wcLineMatch[1].trim() : null,
+      sawPrompt: output.trimEnd().endsWith("$"),
+      outputDone,
+    };
     return { toast: `Observed ${syscalls.length} syscalls, blocking hits: ${blocking.map((b) => b.name).join(",") || "none"}` };
   },
-  async prepareE1({ action, store, id, context }) {
+  async prepareE1({ store, id, context }) {
     await ensureAtShellPrompt(context);
-    const src = ui.meta.sources["kernel/log.c"] || "";
-    const lines = src.split("\n");
-    const whLineStart = lines.findIndex((l) => l.includes("write_head(void)")) + 1;
-    let bwriteLine = null;
-    let afterLine = null;
-    if (whLineStart) {
-      for (let i = whLineStart; i < Math.min(lines.length, whLineStart + 40); i++) {
-        if (!bwriteLine && lines[i].includes("bwrite(buf);")) { bwriteLine = i + 1; continue; }
-        if (bwriteLine && lines[i].includes("brelse(buf);")) { afterLine = i + 1; break; }
-      }
+    const kernelMeta = ui.meta.kernel;
+    const writeHead = kernelMeta.symbols?.write_head;
+    if (!writeHead || !writeHead.size) throw new Error("target metadata is missing the sized kernel write_head ELF symbol");
+    const writeHeadStart = BigInt(writeHead.addr);
+    const writeHeadEnd = writeHeadStart + BigInt(writeHead.size);
+    const sourceLines = String(ui.meta.sources?.["kernel/log.c"] || "").split(/\r?\n/);
+    const bwriteLine = 114;
+    const postBwriteLine = 115;
+    if (sourceLines[bwriteLine - 1]?.trim() !== "bwrite(buf);" || sourceLines[postBwriteLine - 1]?.trim() !== "brelse(buf);") {
+      throw new Error("kernel/log.c source contract changed: expected bwrite(buf) followed by brelse(buf) in write_head");
     }
-    const whSym = ui.meta.kernel.symbols.write_head;
-    const whAddr = whSym ? "0x" + BigInt(whSym.addr).toString(16) : null;
-    const afterRanges = afterLine ? ui.meta.kernel.line_ranges.filter((r) => r.file === "kernel/log.c" && r.line === afterLine) : [];
-    const afterAddr = afterRanges.length ? "0x" + BigInt(afterRanges[0].start).toString(16) : null;
-    if (!whAddr || !afterAddr) throw new Error("could not locate write_head / post-bwrite addresses");
+    const inWriteHeadLine = (line) => kernelMeta.line_ranges
+      .filter((r) => r.file === "kernel/log.c" && r.line === line)
+      .map((r) => ({ ...r, startBig: BigInt(r.start), endBig: BigInt(r.end) }))
+      .filter((r) => r.startBig >= writeHeadStart && r.startBig < writeHeadEnd && r.endBig <= writeHeadEnd)
+      .sort((a, b) => a.startBig < b.startBig ? -1 : a.startBig > b.startBig ? 1 : 0);
+    const bwriteRanges = inWriteHeadLine(bwriteLine);
+    const postBwriteRanges = inWriteHeadLine(postBwriteLine);
+    const postBwriteRange = postBwriteRanges.find((r) => bwriteRanges.some((b) => r.startBig >= b.endBig));
+    if (!bwriteRanges.length || !postBwriteRange) {
+      throw new Error("target DWARF line ranges do not bind bwrite(buf) and its following brelse(buf) inside write_head");
+    }
+    const writeHeadAddr = "0x" + writeHeadStart.toString(16);
+    const postBwriteAddr = "0x" + postBwriteRange.startBig.toString(16);
     await ui.client.call("trapFilter", { clear: true });
     await ui.client.call("breakpoint", { action: "clear-all" });
-    await ui.client.call("breakpoint", { action: "set", addr: whAddr });
-    await ui.client.call("breakpoint", { action: "set", addr: afterAddr });
-    const outBefore = await outputTextLive();
-    const outStart = outBefore.length;
+    await ui.client.call("breakpoint", { action: "set", addr: writeHeadAddr, image: "kernel" });
+    await ui.client.call("breakpoint", { action: "set", addr: postBwriteAddr, image: "kernel" });
+
+    const cursorRes = await ui.client.call("inspect", { kind: "events", limit: 1 });
+    const eventCursorBeforeInput = cursorRes.retainedRange?.lastSeq ?? cursorRes.events?.at(-1)?.seq ?? "0x0";
+    const cursorBig = BigInt(eventCursorBeforeInput);
+    let lastSeq = eventCursorBeforeInput;
+    const outputBefore = await outputTextLive();
+    const outputStart = outputBefore.length;
     await ui.client.call("input", { text: "echo hello > note\n" });
+
+    const maxCommits = 4;
     const commits = [];
-    let pendingBefore = null;
-    const events = [];
-    let lastSeq = "0x0";
-    const readHeaderOnDisk = async (logstart) => {
-      try {
-        const res = await ui.client.call("inspect", { kind: "memory", memKind: "disk", offset: Number(logstart) * 1024, length: 8 });
-        const b = hexToBytes(res.bytesHex || "");
-        if (b.length >= 4) return b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24);
-      } catch {}
-      return null;
+    const diskEvents = [];
+    const captureIssues = [];
+    let observedNonemptyCommits = 0;
+    let overCommitBound = false;
+    let pending = null;
+    let awaitingClear = null;
+    let previousBoundarySeq = eventCursorBeforeInput;
+    let commandOutput = "";
+    let promptReturned = false;
+    const blockNumber = (value) => {
+      try { return Number(BigInt(value)); } catch { return null; }
     };
-    for (let i = 0; i < 260; i++) {
-      const res = await ui.client.call("run", { budget: 10000000n }, { timeoutMs: 120000 });
-      const evRes = await ui.client.call("inspect", { kind: "events", sinceSeq: lastSeq, limit: 300 });
-      if (evRes.events.length) { lastSeq = evRes.events[evRes.events.length - 1].seq; events.push(...evRes.events); }
+    const inspectFs = async (blockNo = undefined) => ui.client.call("inspect", {
+      kind: "filesystem", includeBlockData: true, ...(blockNo === undefined ? {} : { blockNo }),
+    });
+    const collectEvents = async () => {
+      const evRes = await ui.client.call("inspect", { kind: "events", sinceSeq: lastSeq, limit: 1000 });
+      let newest = BigInt(lastSeq);
+      for (const e of evRes.events || []) {
+        const seq = BigInt(e.seq);
+        if (seq > cursorBig && (e.kind === "disk_req" || e.kind === "disk_done")) diskEvents.push(portableDiskEvidence(e));
+        if (seq > newest) newest = seq;
+      }
+      lastSeq = "0x" + newest.toString(16);
+    };
+    const memoryEntries = (fs) => (fs.logEntries || []).filter((e) => e.source === "memory").sort((a, b) => a.tail - b.tail);
+    const matchingWriteDone = (afterSeq, block) => diskEvents
+      .filter((e) => e.kind === "disk_done" && e.direction === "write" && blockNumber(e.block) === block && BigInt(e.seq) > BigInt(afterSeq))
+      .sort((a, b) => BigInt(a.seq) < BigInt(b.seq) ? -1 : 1).at(-1) || null;
+
+    for (let i = 0; i < 220; i++) {
+      const runRes = await ui.client.call("run", { budget: 20000000n }, { timeoutMs: 120000 });
+      await collectEvents();
       const cpu = await ui.client.call("inspect", { kind: "cpu" });
-      if (res.reason === "breakpoint") {
-        if (cpu.pc === whAddr) {
-          const fs = await ui.client.call("inspect", { kind: "filesystem" });
-          const n = fs.log?.headerN ?? 0;
-          const diskN = fs.superblock ? await readHeaderOnDisk(fs.superblock.raw.logstart) : null;
-          if (n > 0) {
-            const name = `before-commit-${commits.length + 1}`;
-            await ui.client.call("diskBranch", { action: "save", name, description: `before write_head n=${n} diskHeaderN=${diskN}` });
-            pendingBefore = { name, memoryHeaderN: n, diskHeaderN: diskN, blocks: fs.log.headerBlocksHex, position: res.position.cycles };
-          } else pendingBefore = null;
-          continue;
-        }
-        if (cpu.pc === afterAddr) {
-          const fs = await ui.client.call("inspect", { kind: "filesystem" });
-          const diskN = fs.superblock ? await readHeaderOnDisk(fs.superblock.raw.logstart) : null;
-          if (pendingBefore) {
-            const afterName = `after-commit-${commits.length + 1}`;
-            await ui.client.call("diskBranch", { action: "save", name: afterName, description: `after header bwrite memoryHeaderN=${fs.log?.headerN ?? 0} diskHeaderN=${diskN}` });
-            commits.push({ before: pendingBefore, after: { name: afterName, memoryHeaderN: fs.log?.headerN ?? 0, diskHeaderN: diskN, blocks: fs.log?.headerBlocksHex || [] }, position: res.position.cycles });
-            pendingBefore = null;
+      if (runRes.reason === "breakpoint" && cpu.pc === writeHeadAddr) {
+        const fs = await inspectFs();
+        const headers = filesystemHeaderEvidence(fs);
+        const memoryN = Number(headers.memory.n || 0);
+        if (memoryN > 0) {
+          observedNonemptyCommits++;
+          if (observedNonemptyCommits > maxCommits) {
+            overCommitBound = true;
+            captureIssues.push(`observed more than the bounded ${maxCommits} nonempty commits`);
+            await ui.client.call("breakpoint", { action: "clear-all" });
+            pending = null;
+            awaitingClear = null;
+            continue;
           }
-          continue;
+          if (pending || awaitingClear) captureIssues.push("write_head entered a new nonempty transaction before the prior header clear was observed");
+          if (headers.disk?.n !== 0) captureIssues.push(`pre-commit disk header was not empty (n=${headers.disk?.n ?? "unavailable"})`);
+          const entries = memoryEntries(fs).slice(0, memoryN).map(transactionBlockEvidence);
+          if (entries.length !== memoryN) captureIssues.push(`memory header has ${memoryN} blocks but only ${entries.length} block byte records were returned`);
+          const txId = `tx-${observedNonemptyCommits}`;
+          const beforeName = `e-before-${observedNonemptyCommits}`;
+          const beforeSave = await ui.client.call("diskBranch", {
+            action: "save", name: beforeName,
+            description: `before nonempty write_head ${txId}; memory header n=${memoryN}, disk header n=${headers.disk?.n}`,
+          });
+          const entrySeq = lastSeq;
+          pending = {
+            id: txId, startSeq: previousBoundarySeq, entrySeq, writeHeadStop: runRes.position?.cycles || cpu.position?.cycles || null,
+            logStart: headers.logStart, before: {
+              branch: { name: beforeSave.saved, digest: beforeSave.digest || null },
+              headers, blocks: entries,
+            },
+            memoryBlocks: headers.memory.blocks.slice(0, memoryN),
+          };
+        } else if (awaitingClear) {
+          awaitingClear.clearEntrySeq = lastSeq;
+          awaitingClear.clearEntryHeaders = headers;
         }
+        continue;
       }
-      const liveOut = await outputTextLive();
-      if (liveOut.slice(outStart).includes("$ ")) break;
-      if (res.reason === "idle") break;
+      if (runRes.reason === "breakpoint" && cpu.pc === postBwriteAddr) {
+        const fs = await inspectFs();
+        const headers = filesystemHeaderEvidence(fs);
+        if (pending) {
+          const headerEvent = matchingWriteDone(pending.entrySeq, pending.logStart);
+          if (!headerEvent) captureIssues.push(`${pending.id}: no completed disk_done write to log.start=${pending.logStart} after write_head entry`);
+          const memoryN = Number(headers.memory.n || 0);
+          const blocksMatch = JSON.stringify(headers.memory.blocks.slice(0, memoryN)) === JSON.stringify(headers.disk?.blocks || []);
+          if (headers.disk?.n !== memoryN || !blocksMatch) captureIssues.push(`${pending.id}: completed header does not match the live memory log header`);
+          const entries = memoryEntries(fs).slice(0, memoryN).map(transactionBlockEvidence);
+          const afterName = `e-after-${pending.id}`;
+          const afterSave = await ui.client.call("diskBranch", {
+            action: "save", name: afterName,
+            description: `after completed nonempty log header write ${pending.id}; disk header n=${headers.disk?.n}`,
+          });
+          const lower = BigInt(pending.startSeq);
+          const upper = headerEvent ? BigInt(headerEvent.seq) : BigInt(lastSeq);
+          const logBlockNos = pending.before.blocks.map((b) => b.logBlock).filter(Number.isSafeInteger);
+          const logDataWrites = diskEvents.filter((e) => e.kind === "disk_done" && e.direction === "write" && logBlockNos.includes(blockNumber(e.block)) && BigInt(e.seq) > lower && BigInt(e.seq) < upper);
+          const commit = {
+            id: pending.id, startSeq: pending.startSeq, entrySeq: pending.entrySeq,
+            writeHeadStop: pending.writeHeadStop, headerCommitSeq: headerEvent?.seq || null,
+            before: pending.before,
+            after: { branch: { name: afterSave.saved, digest: afterSave.digest || null }, headers, blocks: entries },
+            logDataWrites, headerCommitEvent: headerEvent,
+            installHomeWrites: [], clearHeaderWrite: null,
+          };
+          if (!logDataWrites.length) captureIssues.push(`${pending.id}: no completed log-data writes preceded the header commit`);
+          commits.push(commit);
+          awaitingClear = commit;
+          pending = null;
+        } else if (awaitingClear?.clearEntrySeq) {
+          const clearEvent = matchingWriteDone(awaitingClear.headerCommitSeq, awaitingClear.before.headers.logStart);
+          if (!clearEvent || BigInt(clearEvent.seq) <= BigInt(awaitingClear.clearEntrySeq)) {
+            captureIssues.push(`${awaitingClear.id}: no completed header-clear disk write after install_trans`);
+          }
+          if (headers.disk?.n !== 0 || Number(headers.memory.n) !== 0) captureIssues.push(`${awaitingClear.id}: header clear stop did not show memory and durable n=0`);
+          const homeBlocks = awaitingClear.before.blocks.map((b) => b.homeBlock).filter(Number.isSafeInteger);
+          const commitSeq = awaitingClear.headerCommitSeq ? BigInt(awaitingClear.headerCommitSeq) : BigInt(awaitingClear.entrySeq);
+          const clearSeq = clearEvent ? BigInt(clearEvent.seq) : BigInt(lastSeq);
+          awaitingClear.installHomeWrites = diskEvents.filter((e) => e.kind === "disk_done" && e.direction === "write" && homeBlocks.includes(blockNumber(e.block)) && BigInt(e.seq) > commitSeq && BigInt(e.seq) < clearSeq);
+          const seenHomes = new Set(awaitingClear.installHomeWrites.map((e) => blockNumber(e.block)));
+          for (const home of homeBlocks) if (!seenHomes.has(home)) captureIssues.push(`${awaitingClear.id}: no observed install_trans write completed for home block ${home}`);
+          awaitingClear.clearHeaderWrite = clearEvent;
+          awaitingClear.clearHeaders = headers;
+          awaitingClear.phasedEvents = [
+            ...awaitingClear.logDataWrites.map((e) => ({ ...e, phase: "log-data", transactionId: awaitingClear.id })),
+            ...(awaitingClear.headerCommitEvent ? [{ ...awaitingClear.headerCommitEvent, phase: "nonempty-header-commit", transactionId: awaitingClear.id }] : []),
+            ...awaitingClear.installHomeWrites.map((e) => ({ ...e, phase: "install-home", transactionId: awaitingClear.id })),
+            ...(clearEvent ? [{ ...clearEvent, phase: "header-clear", transactionId: awaitingClear.id }] : []),
+          ].sort((a, b) => BigInt(a.seq) < BigInt(b.seq) ? -1 : 1);
+          previousBoundarySeq = clearEvent?.seq || lastSeq;
+          awaitingClear = null;
+        }
+        continue;
+      }
+
+      const currentOutput = await outputTextLive();
+      commandOutput = currentOutput.slice(outputStart);
+      promptReturned = commandOutput.includes("echo hello > note") && commandOutput.trimEnd().endsWith("$");
+      if (promptReturned && !pending && !awaitingClear) break;
+      if (runRes.reason === "idle") break;
     }
+
     await ui.client.call("breakpoint", { action: "clear-all" });
-    const liveOut = await outputTextLive();
-    if (!liveOut.slice(outStart).includes("$ ")) {
-      await ui.client.call("run", { budget: 50000000n, untilOutput: "$ " }, { timeoutMs: 120000 });
+    let fullOutput = await outputTextLive();
+    commandOutput = fullOutput.slice(outputStart);
+    promptReturned = commandOutput.includes("echo hello > note") && commandOutput.trimEnd().endsWith("$");
+    if (!promptReturned) {
+      const runRes = await ui.client.call("run", { budget: 300000000n, untilOutput: "$ " }, { timeoutMs: 180000 });
+      await collectEvents();
+      fullOutput = await outputTextLive();
+      commandOutput = fullOutput.slice(outputStart);
+      promptReturned = commandOutput.includes("echo hello > note") && commandOutput.trimEnd().endsWith("$");
+      if (runRes.reason === "engine_error") captureIssues.push("guest run stopped with engine_error while waiting for the shell prompt");
     }
+    const finalFs = await inspectFs();
+    const finalHeaders = filesystemHeaderEvidence(finalFs);
+    if (!promptReturned) captureIssues.push("real shell prompt did not return after echo hello > note");
+    if (pending) captureIssues.push(`${pending.id}: action ended before its nonempty header write completed`);
+    if (awaitingClear) captureIssues.push(`${awaitingClear.id}: action ended before the durable header clear was observed`);
+    if (finalHeaders.disk?.n !== 0 || Number(finalHeaders.memory.n) !== 0) captureIssues.push("final shell-prompt filesystem state did not show memory and durable header n=0");
+
+    const phaseWrites = [];
+    for (const tx of commits) {
+      for (const e of tx.logDataWrites) phaseWrites.push({ ...e, phase: "log-data", transactionId: tx.id });
+      if (tx.headerCommitEvent) phaseWrites.push({ ...tx.headerCommitEvent, phase: "nonempty-header-commit", transactionId: tx.id });
+      for (const e of tx.installHomeWrites) phaseWrites.push({ ...e, phase: "install-home", transactionId: tx.id });
+      if (tx.clearHeaderWrite) phaseWrites.push({ ...tx.clearHeaderWrite, phase: "header-clear", transactionId: tx.id });
+    }
+    phaseWrites.sort((a, b) => BigInt(a.seq) < BigInt(b.seq) ? -1 : 1);
+    const helloLineTransactions = commits.filter((tx) => tx.before.blocks.some((b) => b.containsHelloLineBytes));
+    store[id] = {
+      eventCursorBeforeInput, observedNonemptyCommitCount: observedNonemptyCommits,
+      maxCommitBound: maxCommits, overCommitBound, commits, helloLineTransactionIds: helloLineTransactions.map((tx) => tx.id),
+      diskEvents, phasedDiskWrites: phaseWrites, captureIssues,
+      metadataBinding: {
+        symbol: { name: writeHead.name, addr: writeHeadAddr, size: writeHead.size, end: "0x" + writeHeadEnd.toString(16) },
+        bwriteLine, bwriteRanges: bwriteRanges.map((r) => ({ start: "0x" + r.startBig.toString(16), end: "0x" + r.endBig.toString(16) })),
+        postBwriteLine, postBwriteAddr, postBwriteRange: { start: "0x" + postBwriteRange.startBig.toString(16), end: "0x" + postBwriteRange.endBig.toString(16) },
+      },
+      output: { command: "echo hello > note", tail: commandOutput.slice(-1000), promptReturned },
+      finalHeaders,
+    };
     await refreshSnapshot();
-    store[id] = { commits, bwriteLine, afterLine, whAddr, afterAddr, events: events.filter((e) => e.kind.startsWith("disk_")).slice(-100) };
-    return { toast: `Captured ${commits.length} nonempty log-header commit boundaries` };
+    return { toast: `Captured ${commits.length}/${observedNonemptyCommits} nonempty redo-log transactions and their completed header/install/clear writes` };
   },
-  async verifyRecovery({ action, store, id }) {
-    const commits = store["E.e1"]?.commits || store.e1?.commits;
-    const list = commits || [];
+  async verifyRecovery({ store, id, context }) {
+    const e1 = store["E.E1"] || {};
+    const commits = Array.isArray(e1.commits) ? e1.commits : [];
     const results = [];
-    for (const c of list.slice(-2)) {
+    for (const tx of commits) {
       for (const phase of ["before", "after"]) {
-        const br = c[phase];
-        await ui.client.call("diskBranch", { action: "boot", name: br.name }, { timeoutMs: 180000 });
-        ui.outputText.reset(); await syncOutputFromWorker();
-        const bootOut = await outputTextLive();
-        // Try cat note
-        await ui.client.call("input", { text: "cat note\n" });
-        const runRes = await ui.client.call("run", { budget: 10000000n, untilOutput: "$ " }, { timeoutMs: 60000 });
+        const branch = tx[phase]?.branch;
+        if (!branch?.name) throw new Error(`${tx.id}: missing ${phase}-commit disk branch`);
+        const boot = await ui.client.call("diskBranch", { action: "boot", name: branch.name }, { timeoutMs: 240000 });
+        context.generation = ui.client.generation;
+        const bootOutput = typeof boot.outputText === "string" ? boot.outputText : "";
+        // Keep the worker-returned cold-boot transcript before syncing the UI terminal.
         await syncOutputFromWorker();
-        const out = await outputTextLive();
-        results.push({ name: br.name, phase, recoveryLog: /recovering/.test(bootOut), catOutput: out.slice(-200), hasHello: /\nhello\r?\n/.test(out) });
+        const filesystem = await ui.client.call("inspect", { kind: "filesystem", includeBlockData: true });
+        const recoveredBlocks = [];
+        for (const expected of tx.before.blocks || []) {
+          const blockFs = await ui.client.call("inspect", {
+            kind: "filesystem", includeBlockData: true, blockNo: expected.homeBlock,
+          });
+          const view = (blockFs.blockViews || []).find((v) => Number(v.blockNo) === Number(expected.homeBlock));
+          recoveredBlocks.push({
+            tail: expected.tail, homeBlock: expected.homeBlock, logBlock: expected.logBlock,
+            expectedLoggedHex: expected.logBlockHex, expectedLoggedSha256: expected.logBlockSha256,
+            expectedCachedHomeHex: expected.cachedHomeBlockHex, expectedCachedHomeSha256: expected.cachedHomeBlockSha256,
+            expectedBeforeHomeHex: expected.homeBlockHex, expectedBeforeHomeSha256: expected.homeBlockSha256,
+            durableHex: view?.durableHex || null, durableSha256: view?.durableSha256 || null,
+            cachedHex: view?.cachedHex || null, cachedSha256: view?.cachedSha256 || null,
+            durableMatchesBeforeHome: !!view?.durableHex && view.durableHex === expected.homeBlockHex,
+            durableMatchesExpectedLog: !!view?.durableHex && view.durableHex === expected.logBlockHex,
+            durableContainsHelloLineBytes: !!view?.durableHex && view.durableHex.includes("68656c6c6f0a"),
+          });
+        }
+        const outputBeforeCat = await outputTextLive();
+        await ui.client.call("input", { text: "cat note\n" });
+        const runRes = await ui.client.call("run", { budget: 300000000n, untilOutput: "$ " }, { timeoutMs: 240000 });
+        const fullOutputAfterCat = await outputTextLive();
+        const catOutput = fullOutputAfterCat.slice(outputBeforeCat.length);
+        const recoveryMatches = [...bootOutput.matchAll(/recovering tail (\d+) dst (\d+)\r?\n/g)].map((m) => ({ tail: Number(m[1]), homeBlock: Number(m[2]) }));
+        results.push({
+          transactionId: tx.id, phase, branchName: branch.name,
+          branchDigest: boot.branchDigest || branch.digest || null,
+          savedBranchDigest: branch.digest || null,
+          restoredDigest: boot.restoredDigest || null,
+          postRecoveryDigest: boot.diskDigest || null,
+          digestMatches: boot.digestMatches === true,
+          rebooted: boot.rebooted === true,
+          bootStop: boot.stop || null,
+          recoveryLogSeen: boot.recoveryLogSeen === true,
+          bootOutput,
+          recoveryLines: recoveryMatches,
+          filesystemAfterRecovery: filesystemHeaderEvidence(filesystem),
+          recoveredBlocks,
+          cat: {
+            command: "cat note", stopReason: runRes.reason || null,
+            output: catOutput.slice(-400), commandEchoed: catOutput.includes("cat note"),
+            promptReturned: catOutput.trimEnd().endsWith("$ ") || catOutput.trimEnd().endsWith("$"),
+            hasHelloLine: /(?:^|\n)hello\r?\n/.test(catOutput),
+            reportsMissingFile: /cat: cannot open note/.test(catOutput),
+          },
+        });
       }
     }
     await refreshSnapshot();
-    store[id] = { results, commitsCount: list.length };
-    return { toast: `Verified ${results.length} recovery branches` };
+    store[id] = { results, observedTransactionCount: commits.length, sourceEventCursor: e1.eventCursorBeforeInput || null };
+    return { toast: `Rebooted before/after branches for ${commits.length} observed transactions (${results.length} branch runs)` };
   },
 };
 
 async function outputTextLive() {
   const res = await ui.client.call("inspect", { kind: "output" });
   return new TextDecoder().decode(hexToBytes(res.bytesHex || ""));
+}
+
+function filesystemHeaderEvidence(fs) {
+  const log = fs?.log || {};
+  const disk = fs?.diskHeader || null;
+  return {
+    logStart: log.start ?? disk?.block ?? fs?.superblock?.raw?.logstart ?? null,
+    memory: {
+      n: log.headerN ?? null,
+      blocks: (log.headerBlocks || []).slice(0, 30),
+      blocksHex: (log.headerBlocksHex || []).slice(0, 30),
+      diskHeaderN: log.diskHeaderN ?? null,
+      diskHeaderBlocks: (log.diskHeaderBlocks || []).slice(0, 30),
+    },
+    disk: disk ? {
+      block: disk.block ?? null, n: disk.n ?? null, rawN: disk.rawN ?? null,
+      blocks: (disk.blocks || []).slice(0, 30), rawHex: disk.rawHex || null,
+    } : null,
+  };
+}
+
+function transactionBlockEvidence(entry) {
+  const logHex = entry?.logBlockHex || null;
+  const homeHex = entry?.homeBlockHex || null;
+  const cachedHex = entry?.cachedHomeBlockHex || null;
+  const helloLineHex = "68656c6c6f0a";
+  return {
+    tail: entry?.tail ?? null,
+    homeBlock: entry?.homeBlock ?? null,
+    logBlock: entry?.logBlock ?? null,
+    logBlockHex: logHex,
+    logBlockSha256: entry?.logBlockSha256 || null,
+    homeBlockHex: homeHex,
+    homeBlockSha256: entry?.homeBlockSha256 || null,
+    cachedHomeBlockHex: cachedHex,
+    cachedHomeBlockSha256: entry?.cachedHomeBlockSha256 || null,
+    loggedMatchesCached: !!logHex && logHex === cachedHex,
+    loggedDiffersFromDurableHome: !!logHex && !!homeHex && logHex !== homeHex,
+    cachedDiffersFromDurableHome: !!cachedHex && !!homeHex && cachedHex !== homeHex,
+    containsHelloLineBytes: !!logHex && logHex.includes(helloLineHex),
+    helloLineByteOffset: logHex ? logHex.indexOf(helloLineHex) / 2 : -1,
+  };
+}
+
+function portableDiskEvidence(e) {
+  return {
+    seq: e?.seq ?? null, kind: e?.kind ?? null, direction: e?.direction ?? null,
+    block: e?.block ?? null, sector: e?.sector ?? null, length: e?.length ?? null,
+    before: e?.before ?? null, after: e?.after ?? null, pc: e?.pc ?? null,
+  };
 }
 
 async function evaluateLessonPredicate(lesson, step) {
@@ -2109,36 +2533,277 @@ const lessonPredicates = {
       { guestRun: !!rec, fault: rec?.fault || null, exit: rec?.exit || null, exitStop: rec?.exitStop || null, transcript: rec?.transcript || out.slice(-300), sourceContract: rec?.sourceContract || "user/usertests.c:2242-2258" });
   },
   async "D1"({ store, met }) {
-    const ev = store["D.d1"] || {};
+    const ev = store["D.D1"] || {};
     const syscalls = ev.syscalls || [];
-    const names = new Set(syscalls.map((s) => s.name));
-    const namesList = ["pipe", "fork", "exec", "read", "write", "wait", "exit"].filter((n) => !names.has(n));
+    const actionSyscalls = ev.actionSyscalls || [];
+    const names = new Set(actionSyscalls.map((s) => s.name));
+    const missingSyscalls = ["pipe", "fork", "exec", "read", "write", "wait", "exit"].filter((n) => !names.has(n));
     const processes = ev.processObs || [];
-    const seenNames = new Set(processes.map((p) => p.name).filter(Boolean));
-    const blocking = (ev.blocking || []).map((b) => b.name);
-    const neededBlock = ["sleep_prepare", "sleep", "sched", "swtch"].filter((x) => !blocking.includes(x));
-    const sawSleeper = processes.some((p) => p.state === "SLEEPING" || p.blockingStop);
-    const sawTrapframe = processes.some((p) => p.trapframeEpc || p.currentProc?.trapframe || p.ctxSp);
-    const order = syscalls.map((s) => s.name);
-    return met(namesList.length === 0 && seenNames.has("echo") && seenNames.has("wc") && neededBlock.length === 0 && sawSleeper,
-      namesList.length ? `Missing syscall evidence: ${namesList.join(", ")}` : (neededBlock.length ? `Missing observed blocking path points: ${neededBlock.join(", ")}` : "Expected observed pipe/fork/exec/wait/exit and sleep/swtch path."),
-      { observedSyscalls: [...names].sort(), actualOrder: order, seenProcessNames: [...seenNames], blockingHits: blocking, sawSleeper, sawTrapframe, pipes: ev.pipes || [], processSamples: processes.slice(-30) });
+    const echoPids = [...new Set(processes.filter((p) => p.name === "echo" && p.pid != null).map((p) => p.pid))];
+    const wcPids = [...new Set(processes.filter((p) => p.name === "wc" && p.pid != null).map((p) => p.pid))];
+    const distinctEchoWc = echoPids.length > 0 && wcPids.length > 0 && !echoPids.some((pid) => wcPids.includes(pid));
+    const blocking = ev.blocking || [];
+    const blockingNames = blocking.map((b) => b.name);
+    const chains = ev.blockingChains || [];
+    const pipeTick = actionSyscalls.find((s) => s.name === "pipe")?.tick;
+    const blockingChain = chains.find((chain) =>
+      Array.isArray(chain) && chain.length === 4 &&
+      chain.map((b) => b.name).join("->") === "sleep_prepare->sleep->sched->swtch" &&
+      chain.every((b, i) => b && b.pid != null && b.processName && typeof b.tick === "string" && /^0x[0-9a-f]+$/i.test(b.tick) && /^0x800[0-9a-f]+$/i.test(b.pc || "") && (i === 0 || BigInt(b.tick) > BigInt(chain[i - 1].tick)) && (i === 0 || b.order === chain[i - 1].order + 1)) &&
+      chain.every((b) => b.pid === chain[0].pid && b.processName === chain[0].processName) && !!pipeTick && BigInt(chain[0].tick) > BigInt(pipeTick)
+    );
+    const orderedBlocking = !!blockingChain;
+    const pipes = ev.pipes || [];
+    const pipeEvidence = pipes.filter((p) => p && p.pipe && typeof p.pipe === "object" && Object.keys(p.pipe).length > 0);
+    const pipeStates = new Set(pipeEvidence.map((p) => [p.pipe.address, p.pipe.nread, p.pipe.nwrite, p.pipe.readopen, p.pipe.writeopen, p.pipe.bufferedBytes].join(":")));
+    const pipeStateChanges = pipeStates.size > 1 && pipeEvidence.some((p) => Number(p.pipe.nread) > 0 || Number(p.pipe.nwrite) > 0 || Number(p.pipe.bufferedBytes) > 0);
+    const comparisons = ev.contextVsTrapframeComparisons || [];
+    const compared = comparisons.filter((c) => c && c.trapframe && c.savedContext && c.trapframe.epc && c.trapframe.sp && c.trapframe.a0 != null && c.trapframe.a7 != null && c.savedContext.ra && c.savedContext.sp && c.distinction?.savedKernelContextRa && c.distinction?.savedKernelContextSp);
+    const userVa = (value) => typeof value === "string" && /^0x[0-9a-f]+$/i.test(value) && BigInt(value) > 1n && BigInt(value) < (1n << 38n);
+    const kernelPc = (value) => typeof value === "string" && /^0x800[0-9a-f]+$/i.test(value);
+    const kernelStack = (value) => typeof value === "string" && (/^0x800[0-9a-f]+$/i.test(value) || /^0x3fffff[0-9a-f]+$/i.test(value));
+    const validTrapframe = (c) => userVa(c.trapframe.epc) && userVa(c.trapframe.sp) && [c.trapframe.a0, c.trapframe.a7].every((value) => typeof value === "string" && /^0x[0-9a-f]+$/i.test(value));
+    const hasRealComparison = compared.length > 0 && compared.some((c) => validTrapframe(c) && kernelPc(c.savedContext.ra) && kernelStack(c.savedContext.sp) && c.distinction.savedKernelContextRa === c.savedContext.ra && c.distinction.savedKernelContextSp === c.savedContext.sp && c.distinction.addressesDiffer && c.trapframe.epc !== c.savedContext.ra);
+    const actualOrder = ev.actualObservedOrder || actionSyscalls.map((s) => s.name);
+    const hasActualOrder = Array.isArray(actualOrder) && actualOrder.length > 0 && actualOrder[0] === "pipe" && actualOrder.length === actionSyscalls.length && actualOrder.every((n, i) => typeof n === "string" && n === actionSyscalls[i]?.name);
+    const eventCursorBeforeInput = ev.eventCursorBeforeInput;
+    const syscallCursorValid = typeof eventCursorBeforeInput === "string" && syscalls.length > 0 && syscalls.every((s) => typeof s.seq === "string" && BigInt(s.seq) > BigInt(eventCursorBeforeInput)) && actionSyscalls.length > 0 && actionSyscalls.every((s) => typeof s.seq === "string" && BigInt(s.seq) > BigInt(eventCursorBeforeInput)) && actionSyscalls[0]?.name === "pipe" && actionSyscalls[0]?.seq === syscalls.find((s) => s.name === "pipe")?.seq;
+    const outputOk = ev.wcOutputLine === "1 1 6" && ev.sawPrompt === true && typeof ev.outputTail === "string" && /\n\s*1\s+1\s+6\s*\r?\n/.test(ev.outputTail) && ev.outputTail.trimEnd().endsWith("$");
+    const ok = missingSyscalls.length === 0 && distinctEchoWc && pipeEvidence.length > 0 && pipeStateChanges && orderedBlocking && hasRealComparison && hasActualOrder && syscallCursorValid && outputOk;
+    const problems = [];
+    if (!outputOk) problems.push("missing real output '1 1 6' and/or shell prompt");
+    if (missingSyscalls.length) problems.push(`missing syscalls: ${missingSyscalls.join(", ")}`);
+    if (!distinctEchoWc) problems.push(`missing distinct echo/wc PIDs (echo=${echoPids.join(",") || "none"} wc=${wcPids.join(",") || "none"})`);
+    if (!pipeEvidence.length) problems.push("missing real pipe endpoint evidence");
+    if (!pipeStateChanges) problems.push("missing observed pipe state changes");
+    if (!orderedBlocking) problems.push("missing ordered same-PID chain: sleep_prepare -> sleep -> sched -> swtch");
+    if (!hasRealComparison) problems.push("missing trapframe-vs-saved-context comparison from real process inspection");
+    if (!hasActualOrder) problems.push("missing actual observed order");
+    if (!syscallCursorValid) problems.push("recorded syscalls are missing the pre-input cursor or include pre-action events");
+    return met(ok,
+      ok ? "Observed real echo hello | wc output, pipe/fork/exec/read/write/wait/exit syscalls, distinct echo/wc processes, pipe endpoints, ordered blocking stops, and trapframe-vs-kernel-context comparison." : `Unmet D1 evidence: ${problems.join("; ")}.`,
+      {
+        output: { wcOutputLine: ev.wcOutputLine || null, sawPrompt: !!ev.sawPrompt, tail: ev.outputTail || "" },
+        observedSyscalls: [...names].sort(),
+        retainedSyscalls: actionSyscalls,
+        postCursorSyscalls: syscalls,
+        eventCursorBeforeInput: eventCursorBeforeInput || null,
+        syscallCursorValid,
+        actualObservedOrder: actualOrder,
+        echoPids,
+        wcPids,
+        distinctEchoWc,
+        pipes: pipeEvidence.slice(-20),
+        pipeStateChanges,
+        blocking: blocking,
+        blockingOrder: blockingNames,
+        blockingChains: chains,
+        blockingChain: blockingChain || null,
+        contextVsTrapframeComparisons: compared.slice(-20),
+        processSamples: processes.slice(-40),
+      });
   },
-  async "E1"({ out, store, met }) {
-    const ev = store["E.e1"] || {};
-    const commits = ev.commits || [];
-    const hasCommit = commits.length > 0 && commits.some((c) => c.before.name && c.after.name && c.before.memoryHeaderN > 0 && c.after.diskHeaderN > 0);
-    const prompt = out.includes("$ ");
-    return met(hasCommit && prompt, "Expected at least one nonempty redo-log header commit boundary captured with before/after disk branches (after disk header n>0) and shell prompt returned.", { commits: commits.map((c) => ({ before: c.before, after: c.after })), prompt, diskEvents: ev.events || [] });
+  async "E1"({ store, met }) {
+    const ev = store["E.E1"] || {};
+    const commits = Array.isArray(ev.commits) ? ev.commits : [];
+    const problems = [...(ev.captureIssues || [])];
+    const isSha = (value) => typeof value === "string" && /^[0-9a-f]{64}$/i.test(value);
+    const isHex = (value) => typeof value === "string" && value.length === 2048 && /^(?:[0-9a-f]{2}){1024}$/i.test(value);
+    const isEvent = (e) => e && typeof e.seq === "string" && /^0x[0-9a-f]+$/i.test(e.seq) &&
+      [e.block, e.sector, e.length].every((v) => typeof v === "string" && /^0x[0-9a-f]+$/i.test(v)) &&
+      (e.direction === "write" || e.direction === "read");
+    const cursorValid = typeof ev.eventCursorBeforeInput === "string" && /^0x[0-9a-f]+$/i.test(ev.eventCursorBeforeInput);
+    const cursor = cursorValid ? BigInt(ev.eventCursorBeforeInput) : null;
+    const diskEvents = Array.isArray(ev.diskEvents) ? ev.diskEvents : [];
+    const orderedDiskEvents = cursorValid && diskEvents.every((e, i) => isEvent(e) && BigInt(e.seq) > cursor && (i === 0 || BigInt(e.seq) > BigInt(diskEvents[i - 1].seq)));
+    const blockNumber = (value) => {
+      try { return typeof value === "string" && /^0x[0-9a-f]+$/i.test(value) ? Number(BigInt(value)) : null; } catch { return null; }
+    };
+    const observedDone = (e) => isEvent(e) && e.kind === "disk_done" && diskEvents.some((d) =>
+      d.seq === e.seq && d.kind === e.kind && d.direction === e.direction && d.block === e.block && d.sector === e.sector && d.length === e.length);
+    const outputOk = ev.output?.promptReturned === true && typeof ev.output.tail === "string" &&
+      ev.output.tail.includes("echo hello > note") && ev.output.tail.trimEnd().endsWith("$");
+    const finalHeaderOk = ev.finalHeaders?.memory?.n === 0 && ev.finalHeaders?.disk?.n === 0 &&
+      ev.finalHeaders?.disk?.rawN === 0 && typeof ev.finalHeaders?.disk?.rawHex === "string";
+    const binding = ev.metadataBinding || {};
+    const metadataOk = binding.symbol?.name === "write_head" && binding.symbol?.addr && binding.symbol?.size > 0 &&
+      binding.bwriteLine === 114 && binding.postBwriteLine === 115 && binding.bwriteRanges?.length > 0 &&
+      binding.postBwriteAddr && binding.postBwriteRange?.start === binding.postBwriteAddr;
+    if (!cursorValid) problems.push("missing valid pre-input event cursor");
+    if (!orderedDiskEvents) problems.push("post-cursor disk request/completion evidence is malformed, unordered, or includes pre-action events");
+    if (!metadataOk) problems.push("write_head/bwrite source breakpoints are not validated against target ELF/DWARF metadata");
+    if (!outputOk) problems.push("real echo hello > note command output/prompt was not retained");
+    if (!finalHeaderOk) problems.push("final shell-prompt state does not prove memory and durable log header n=0");
+    if (ev.overCommitBound || ev.observedNonemptyCommitCount > (ev.maxCommitBound || 4)) problems.push("nonempty transaction count exceeded the bounded capture limit");
+    if (commits.length === 0 || commits.length !== ev.observedNonemptyCommitCount) problems.push("no complete before/after evidence for every observed nonempty transaction");
+    const transactionSummaries = [];
+    let anyModified = false;
+    for (const tx of commits) {
+      const before = tx.before || {};
+      const after = tx.after || {};
+      const preH = before.headers || {};
+      const postH = after.headers || {};
+      const n = Number(preH.memory?.n);
+      const blocks = Array.isArray(before.blocks) ? before.blocks : [];
+      const beforeBranch = before.branch || {};
+      const afterBranch = after.branch || {};
+      const logstart = Number(preH.logStart);
+      const commitEvent = tx.headerCommitEvent;
+      const logData = Array.isArray(tx.logDataWrites) ? tx.logDataWrites : [];
+      const installs = Array.isArray(tx.installHomeWrites) ? tx.installHomeWrites : [];
+      const clear = tx.clearHeaderWrite;
+      const beforeHeaderOk = n > 0 && preH.disk?.n === 0 && preH.disk?.rawN === 0 && typeof preH.disk?.rawHex === "string";
+      const afterHeaderOk = postH.disk?.n === n && postH.disk?.rawN === n && postH.memory?.n === n &&
+        JSON.stringify(postH.disk?.blocks || []) === JSON.stringify(postH.memory?.blocks || []) && typeof postH.disk?.rawHex === "string";
+      const digestsOk = isSha(beforeBranch.digest) && isSha(afterBranch.digest) && beforeBranch.digest !== afterBranch.digest;
+      const completeBlocks = blocks.length === n && blocks.every((b) => Number.isSafeInteger(b.homeBlock) && Number.isSafeInteger(b.logBlock) &&
+        isHex(b.logBlockHex) && isHex(b.homeBlockHex) && isHex(b.cachedHomeBlockHex) && isSha(b.logBlockSha256) &&
+        isSha(b.homeBlockSha256) && isSha(b.cachedHomeBlockSha256) && b.loggedMatchesCached);
+      const afterBlocks = Array.isArray(after.blocks) ? after.blocks : [];
+      const afterBlockSnapshotOk = afterBlocks.length === blocks.length && blocks.every((b) => {
+        const a = afterBlocks.find((x) => x.tail === b.tail && x.homeBlock === b.homeBlock && x.logBlock === b.logBlock);
+        return a && a.logBlockHex === b.logBlockHex && a.logBlockSha256 === b.logBlockSha256 && a.cachedHomeBlockHex === b.cachedHomeBlockHex && a.homeBlockHex === b.homeBlockHex;
+      });
+      const changed = blocks.some((b) => b.loggedDiffersFromDurableHome || b.cachedDiffersFromDurableHome);
+      anyModified ||= changed;
+      const expectedLogBlocks = blocks.map((b) => b.logBlock);
+      const expectedHomes = blocks.map((b) => b.homeBlock);
+      const logDataOk = logData.length >= n && logData.every(observedDone) && expectedLogBlocks.every((block) => logData.some((e) => e.direction === "write" && blockNumber(e.block) === block));
+      const validCommitSeq = observedDone(commitEvent) && /^0x[0-9a-f]+$/i.test(tx.entrySeq || "");
+      const commitOk = validCommitSeq && commitEvent.direction === "write" && blockNumber(commitEvent.block) === logstart &&
+        BigInt(commitEvent.seq) > BigInt(tx.entrySeq) && logData.every((e) => isEvent(e) && BigInt(e.seq) < BigInt(commitEvent.seq));
+      const installOk = validCommitSeq && installs.length >= n && installs.every(observedDone) && expectedHomes.every((block) => installs.some((e) => e.direction === "write" && blockNumber(e.block) === block)) &&
+        installs.every((e) => BigInt(e.seq) > BigInt(commitEvent.seq));
+      const clearOk = observedDone(clear) && clear.direction === "write" && blockNumber(clear.block) === logstart &&
+        Number(tx.clearHeaders?.disk?.n) === 0 && Number(tx.clearHeaders?.memory?.n) === 0 && installs.every((e) => isEvent(e) && BigInt(e.seq) < BigInt(clear.seq));
+      if (!beforeHeaderOk) problems.push(`${tx.id}: before branch lacks a nonempty memory header over durable n=0`);
+      if (!afterHeaderOk) problems.push(`${tx.id}: after branch does not prove completed nonempty disk header matching memory header`);
+      if (!digestsOk) problems.push(`${tx.id}: before/after branch digests are missing or do not differ`);
+      if (!completeBlocks) problems.push(`${tx.id}: separate log/home/cached block bytes and SHA-256 evidence is incomplete`);
+      if (!afterBlockSnapshotOk) problems.push(`${tx.id}: after-header block bytes/hashes do not match the captured logged/home/cached transaction blocks`);
+      if (!changed) problems.push(`${tx.id}: no modified block differs between durable home and logged/cached bytes`);
+      if (!logDataOk) problems.push(`${tx.id}: completed log-data writes do not precede the nonempty header write`);
+      if (!commitOk) problems.push(`${tx.id}: missing completed disk_done write to log.start for the nonempty header commit`);
+      if (!installOk) problems.push(`${tx.id}: missing install_trans home-block writes after commit`);
+      if (!clearOk) problems.push(`${tx.id}: missing later completed header-clearing write with durable n=0`);
+      transactionSummaries.push({
+        id: tx.id, startSeq: tx.startSeq, entrySeq: tx.entrySeq, logStart: preH.logStart,
+        beforeBranch, afterBranch, memoryHeaderBefore: preH.memory, diskHeaderBefore: preH.disk,
+        memoryHeaderAfter: postH.memory, diskHeaderAfter: postH.disk,
+        blocks, afterHeaderBlocks: afterBlocks, afterHeaderBlocksMatch: afterBlockSnapshotOk,
+        logDataWrites: logData, headerCommitEvent: commitEvent,
+        installHomeWrites: installs, clearHeaderWrite: clear, clearHeaders: tx.clearHeaders || null,
+        orderedPhases: tx.phasedEvents || [], containsHelloLineBytes: blocks.some((b) => b.containsHelloLineBytes),
+      });
+    }
+    const helloLineTransactions = commits.filter((tx) => (tx.before?.blocks || []).some((b) => b.containsHelloLineBytes));
+    if (!helloLineTransactions.length) problems.push("no transaction block evidence contains the real hello\\n bytes");
+    const phaseWrites = Array.isArray(ev.phasedDiskWrites) ? ev.phasedDiskWrites : [];
+    const requiredPhases = ["log-data", "nonempty-header-commit", "install-home", "header-clear"];
+    const phasePresence = Object.fromEntries(requiredPhases.map((phase) => [phase, phaseWrites.some((e) => e.phase === phase && e.kind === "disk_done" && e.direction === "write")]));
+    if (requiredPhases.some((phase) => !phasePresence[phase])) problems.push(`missing ordered completed disk-write phase(s): ${requiredPhases.filter((p) => !phasePresence[p]).join(", ")}`);
+    const phasesOrdered = commits.every((tx) => {
+      const firstData = tx.logDataWrites?.[0];
+      const commit = tx.headerCommitEvent;
+      const firstInstall = tx.installHomeWrites?.[0];
+      const clear = tx.clearHeaderWrite;
+      return observedDone(firstData) && observedDone(commit) && observedDone(firstInstall) && observedDone(clear) &&
+        BigInt(firstData.seq) < BigInt(commit.seq) && BigInt(commit.seq) < BigInt(firstInstall.seq) && BigInt(firstInstall.seq) < BigInt(clear.seq);
+    });
+    if (!phasesOrdered) problems.push("observed write phases are not ordered log-data -> nonempty header commit -> home install -> header clear");
+    const ok = problems.length === 0 && anyModified && outputOk && finalHeaderOk && commits.length > 0 && commits.length <= 4;
+    return met(ok,
+      ok ? `Captured ${commits.length} real nonempty redo-log transactions, their completed log/header/install/clear writes, and before/after disk branches; the shell prompt returned.` : `Unmet E1 evidence: ${[...new Set(problems)].join("; ")}`,
+      {
+        transactionCount: commits.length, observedNonemptyCommitCount: ev.observedNonemptyCommitCount,
+        eventCursorBeforeInput: ev.eventCursorBeforeInput || null, metadataBinding: binding,
+        output: ev.output || null, finalHeaders: ev.finalHeaders || null, captureIssues: ev.captureIssues || [],
+        orderedDiskEvents: diskEvents, phasedDiskWrites: phaseWrites, phasePresence, phasesOrdered,
+        modifiedBlockDifferenceObserved: anyModified, helloLineTransactionIds: helloLineTransactions.map((tx) => tx.id),
+        transactions: transactionSummaries,
+      });
   },
-  async "E2"({ store, out, met }) {
-    const ev = store["E.e2"] || {};
-    const results = ev.results || [];
-    const after = results.filter((r) => r.phase === "after");
-    const before = results.filter((r) => r.phase === "before");
-    const afterGood = after.some((r) => r.hasHello);
-    const beforeNoHello = before.every((r) => !r.hasHello);
-    return met(afterGood && beforeNoHello, "Expected after-commit disk branch to recover note (cat prints hello) and before-commit branch not to contain the committed file data.", { results });
+  async "E2"({ store, met }) {
+    const e1 = store["E.E1"] || {};
+    const ev = store["E.E2"] || {};
+    const commits = Array.isArray(e1.commits) ? e1.commits : [];
+    const results = Array.isArray(ev.results) ? ev.results : [];
+    const problems = [];
+    const isSha = (value) => typeof value === "string" && /^[0-9a-f]{64}$/i.test(value);
+    const targetTx = commits.find((tx) => (tx.before?.blocks || []).some((b) => b.containsHelloLineBytes));
+    if (!commits.length || ev.observedTransactionCount !== commits.length || results.length !== commits.length * 2) {
+      problems.push("before/after recovery evidence is not paired for every observed transaction");
+    }
+    const pairs = commits.map((tx) => ({
+      transactionId: tx.id,
+      before: results.find((r) => r.transactionId === tx.id && r.phase === "before") || null,
+      after: results.find((r) => r.transactionId === tx.id && r.phase === "after") || null,
+    }));
+    let allBranchDigests = pairs.length > 0;
+    let allHeadersCleared = pairs.length > 0;
+    let beforeBlocksMatch = pairs.length > 0;
+    let afterBlocksMatch = pairs.length > 0;
+    let beforeCatValid = pairs.length > 0;
+    let afterRecoveryValid = pairs.length > 0;
+    for (const pair of pairs) {
+      const tx = commits.find((t) => t.id === pair.transactionId);
+      for (const [phase, r] of [["before", pair.before], ["after", pair.after]]) {
+        const saved = tx?.[phase]?.branch;
+        const branchValid = !!r && r.rebooted === true && r.digestMatches === true && isSha(saved?.digest) &&
+          r.branchDigest === saved.digest && r.savedBranchDigest === saved.digest && r.restoredDigest === saved.digest && isSha(r.postRecoveryDigest);
+        if (!branchValid) allBranchDigests = false;
+        const h = r?.filesystemAfterRecovery;
+        const headerValid = h?.memory?.n === 0 && h?.disk?.n === 0 && h?.disk?.rawN === 0 && typeof h.disk.rawHex === "string";
+        if (!headerValid) allHeadersCleared = false;
+        const catValid = r?.cat?.command === "cat note" && r.cat.commandEchoed === true && r.cat.promptReturned === true;
+        if (!catValid) beforeCatValid = false;
+        if (phase === "before") {
+          if (r?.recoveryLogSeen || (r?.recoveryLines || []).length !== 0 || r?.postRecoveryDigest !== saved?.digest) allBranchDigests = false;
+          const blocks = r?.recoveredBlocks || [];
+          const blockOk = blocks.length === (tx?.before?.blocks || []).length && blocks.every((b) =>
+            typeof b.durableHex === "string" && b.durableHex === b.expectedBeforeHomeHex && isSha(b.durableSha256) && b.durableSha256 === b.expectedBeforeHomeSha256 && b.durableMatchesBeforeHome);
+          if (!blockOk) beforeBlocksMatch = false;
+        } else {
+          const expectedBlocks = tx?.before?.blocks || [];
+          const blocks = r?.recoveredBlocks || [];
+          const blockOk = blocks.length === expectedBlocks.length && blocks.every((b) =>
+            typeof b.durableHex === "string" && b.durableHex === b.expectedLoggedHex && b.durableHex === b.expectedCachedHomeHex &&
+            isSha(b.durableSha256) && b.durableSha256 === b.expectedLoggedSha256 && b.durableSha256 === b.expectedCachedHomeSha256 && b.durableMatchesExpectedLog);
+          if (!blockOk) afterBlocksMatch = false;
+          const linesMatch = expectedBlocks.every((b) => (r?.recoveryLines || []).some((line) => line.tail === b.tail && line.homeBlock === b.homeBlock));
+          if (!r?.recoveryLogSeen || !linesMatch || r?.postRecoveryDigest === saved?.digest) afterRecoveryValid = false;
+        }
+      }
+    }
+    const targetBefore = targetTx ? pairs.find((p) => p.transactionId === targetTx.id)?.before : null;
+    const targetAfter = targetTx ? pairs.find((p) => p.transactionId === targetTx.id)?.after : null;
+    const targetBeforeNoHello = !!targetBefore?.cat && !targetBefore.cat.hasHelloLine;
+    const helloBlocks = targetTx?.before?.blocks?.filter((b) => b.containsHelloLineBytes) || [];
+    const targetBeforeHomeNoHello = !!targetTx && helloBlocks.length > 0 && helloBlocks.every((expected) => {
+      const recovered = targetBefore?.recoveredBlocks?.find((b) => b.homeBlock === expected.homeBlock);
+      return !!recovered && typeof recovered.durableHex === "string" && !recovered.durableHex.includes("68656c6c6f0a") &&
+        recovered.durableHex === expected.homeBlockHex;
+    });
+    const targetAfterHello = !!targetAfter?.cat && targetAfter.cat.hasHelloLine;
+    if (!allBranchDigests) problems.push("branch save/restore/post-recovery digests do not prove a matching before snapshot and a distinct recovered after disk");
+    if (!allHeadersCleared) problems.push("a rebooted branch does not show memory and durable header n=0 with raw header bytes");
+    if (!beforeBlocksMatch) problems.push("before-commit reboot installed or changed a captured transaction home block");
+    if (!afterBlocksMatch) problems.push("after-commit recovered home bytes/SHA-256 do not equal expected durable logged bytes");
+    if (!beforeCatValid) problems.push("cat note did not produce a real echoed command and shell prompt on every before/after branch");
+    if (!afterRecoveryValid) problems.push("after-commit boot lacks transaction-specific recovering tail/dst lines or a post-recovery digest change");
+    if (!targetTx) problems.push("no transaction with committed hello\\n bytes was paired for recovery");
+    if (!targetBeforeNoHello || !targetBeforeHomeNoHello) problems.push("before-commit branch for the hello\\n transaction shows a committed hello line or changed its pre-commit home block");
+    if (!targetAfterHello) problems.push("after-commit branch for the hello\\n transaction did not print real hello plus newline");
+    const ok = problems.length === 0;
+    return met(ok,
+      ok ? `Verified ${pairs.length} paired before/after transaction branches: uncommitted home bytes remain unchanged, committed log bytes recover to home, and cat note prints hello after the transaction containing hello\\n.` : `Unmet E2 evidence: ${[...new Set(problems)].join("; ")}`,
+      {
+        observedTransactionCount: ev.observedTransactionCount ?? commits.length,
+        transactionPairCount: pairs.length, targetHelloTransactionId: targetTx?.id || null,
+        beforeBranchNoHelloLine: targetBeforeNoHello, beforeHelloHomeBytesUnchanged: targetBeforeHomeNoHello, afterBranchHelloLine: targetAfterHello,
+        allBranchDigests, allHeadersCleared, beforeBlocksMatch, afterBlocksMatch,
+        beforeCatValid, afterRecoveryValid, pairs,
+      });
   },
 };
 

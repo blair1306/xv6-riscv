@@ -29,7 +29,7 @@ sys.path.insert(0, str(LAB / "tools"))
 import metadata  # noqa: E402
 
 SCHEMA_VERSION = 1
-ENGINE_API_VERSION = 1
+ENGINE_API_VERSION = 2
 SOURCE_BASELINE = "fa2ddcb7ca87a77af579380a6eafd5aff163b44f"
 
 

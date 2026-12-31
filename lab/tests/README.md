@@ -64,3 +64,44 @@ manifest build ID, and observed outcomes are retained in
 [`lazy-alloc-guided-evidence.json`](lazy-alloc-guided-evidence.json). This is
 focused smoke evidence for the current build, not a general replay or
 cross-browser guarantee.
+
+## Guided process investigation D
+
+Run the end-to-end guided UI check with `npm run test:processes-guided`.
+It serves `lab/public/`, selects investigation D in the real browser workbench,
+verifies that opening/selecting the lesson does not mark D1 done, then runs the
+bounded `echo hello | wc` action and asserts the retained predicate evidence:
+real guest output (`1 1 6` and shell prompt), required pipe/fork/exec/read/write/
+wait/exit syscalls, distinct echo/wc PIDs, observed pipe state changes,
+at least one adjacent same-PID ordered `sleep_prepare`/`sleep`/`sched`/`swtch`
+blocking chain after the pipe syscall, with increasing real ticks and real PCs,
+real saved kernel-context and user-trapframe fields (including trapframe
+epc/sp/a0/a7 and context ra/sp), and an
+action-scoped syscall order that starts with the command's `pipe` syscall, so
+boot/init and shell-input setup events before the pipeline are excluded (no
+single hardcoded legal order is required after that point). Every recorded
+syscall seq must exceed the event cursor captured immediately before input. The
+browser, manifest build ID, and observed outcomes are retained in
+[`processes-guided-evidence.json`](processes-guided-evidence.json). This is a
+single-build, single-browser smoke run; it does not prove every legal scheduler
+interleaving, cross-browser behavior, or full replay determinism beyond the
+recorded evidence.
+
+## Guided durability investigation E
+
+Run `npm run test:filesystem-guided` from `lab/tests`. The real Chrome test serves
+`lab/public/`, selects E without marking either step done, then runs the guest
+`echo hello > note` and verifies before/after disk branches for each observed
+nonempty redo-log transaction (capture is bounded to four; the shell command is
+not assumed to be one transaction). E1 evidence retains the pre-input event
+cursor, target-ELF/DWARF-validated `write_head`/post-`bwrite` stops, completed
+`disk_done` write order for log data, nonempty header commits, installed home
+blocks, and header clears, plus memory/disk headers and distinct cached/logged/
+durable bytes and SHA-256 values. E2 boots each branch with digest verification,
+checks real recovery output and recovered block bytes, then captures real
+`cat note` output and prompt. The browser, manifest build ID, observed
+transaction count, and evidence are retained in
+[`filesystem-guided-evidence.json`](filesystem-guided-evidence.json); the full
+console transcript is in [`filesystem-guided-browser.log`](filesystem-guided-browser.log).
+This is a single-build, single-browser smoke run with bounded transaction
+capture, not proof of every scheduler interleaving, storage fault, or browser.

@@ -1,12 +1,12 @@
 ---
-description: Coordinate Luna, Beam, and Iceman workers with supervisor code review
+description: Coordinate Luna's xv6 lab work with supervisor review
 agent: supervisor
 subagent: false
 ---
 
-Use worker, worker-2 and worker-3 in their assigned Git worktrees for
-independent tasks. Personally review the changes before and after integration.
-Complete this objective automatically.
+Assign one task at a time to GPT-6 Luna (`worker-2`), the only worker and sole
+integration and shared rebuild owner. Personally review all changes and
+evidence before advancing. Complete the objective automatically after PASS.
 If the objective is empty, request one before delegating.
 
 $ARGUMENTS

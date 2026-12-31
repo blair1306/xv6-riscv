@@ -1,7 +1,7 @@
 {
-  "buildId": "4c438a43fd44f47353c8e2d0f6f23925b4a0d8a910c9513131ac2ae1a4bc0389",
+  "buildId": "ad94e146677efe37fd2b1a1953b28d9ae7b9834d2fd02d23c778179247b8f9a7",
   "browser": "159.0.8154.112",
-  "port": 40183,
+  "port": 34311,
   "negativeGate": {
     "message": "Action failed: Native lazy_alloc fixture is absent, failed, or stale for these artifacts. Rebuild and verify native QEMU evidence, then restart the lesson.",
     "outcome": "failed fixture rejected before guest execution"
@@ -151,7 +151,7 @@
           "pa": null,
           "note": "invalid PTE at level 0"
         },
-        "fixtureBuild": "4c438a43fd44f47353c8e2d0f6f23925b4a0d8a910c9513131ac2ae1a4bc0389"
+        "fixtureBuild": "ad94e146677efe37fd2b1a1953b28d9ae7b9834d2fd02d23c778179247b8f9a7"
       }
     },
     {

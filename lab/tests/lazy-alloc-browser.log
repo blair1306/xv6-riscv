@@ -3,5 +3,5 @@
 > node lazy-alloc.mjs
 
 browser=159.0.8154.112
-PASS lazy_alloc buildId=be38820fc8257f02817775c049117e515658be0463a023438a07816ac6d3ca9f nativeReference={"cause":15,"sepc":"0x4b06","stval":"0x15000"} invalidPte=0x0 retryPid=4 mapping={"V":true,"R":true,"W":true,"X":false,"U":true,"G":false,"A":false,"D":false,"reserved":false} stored=0x15000
+PASS lazy_alloc buildId=ad94e146677efe37fd2b1a1953b28d9ae7b9834d2fd02d23c778179247b8f9a7 nativeReference={"cause":15,"sepc":"0x4b06","stval":"0x15000"} invalidPte=0x0 retryPid=4 mapping={"V":true,"R":true,"W":true,"X":false,"U":true,"G":false,"A":false,"D":false,"reserved":false} stored=0x15000
 transcript="usertests lazy_alloc\nusertests starting\ntest lazy_alloc: OK\nALL TESTS PASSED\n$ "

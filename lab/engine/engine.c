@@ -296,10 +296,44 @@ static uint64_t pub_regs[32 + 96];
 static uint64_t pub_stop[16];
 static uint64_t pub_dev[96];
 
-// state serialization buffer
+// Versioned machine state serialization buffer.
+//
+// Format (little-endian):
+//   header:  magic (u32), version (u32), total_len (u32), reserved (u32)
+//   payload: CPU/CSRs/reservation, UART, PLIC, virtio, absolute input ring
+//            head/tail/count plus pending (time u64, byte u8) entries, then
+//            event sequence and panic marker.
+// The total_len field must equal the exact byte length passed to
+// eng_state_load(); the variable-length input payload must consume the
+// remaining bytes with no truncation or trailing data.
+//
+// Intentional exclusions from this snapshot:
+//   - TLB entries are a derived translation cache; eng_state_load() flushes
+//     the TLB and architectural/CSR state is restored in full.
+//   - Debugger configuration (breakpoints, watches, trap filters) is session
+//     state, not guest state; the worker reapplies it after restore.  The
+//     loader clears transient debug hit/skip flags.
+//   - RAM and disk bytes are tracked by the worker's checkpoint deltas/disk
+//     copies and are not embedded in this fixed device/CPU snapshot.
 #define STATE_BUF_CAP 65536
+#define STATE_HEADER_BYTES 16u
+#define STATE_MAGIC 0x54535658u /* "XVST" */
+#define STATE_VERSION 2u
 static uint8_t state_buf[STATE_BUF_CAP];
 static uint32_t state_len = 0;
+
+// Explicit loader status values (returned by eng_state_load()).
+enum {
+  STATE_OK = 0,
+  STATE_ERR_LENGTH = -1,     // zero length or shorter than header
+  STATE_ERR_OVERSIZED = -2,  // length exceeds STATE_BUF_CAP
+  STATE_ERR_HEADER = -3,     // bad magic or nonzero reserved field
+  STATE_ERR_VERSION = -4,    // unsupported format version
+  STATE_ERR_TRUNCATED = -5,  // payload ended before all fixed fields/entries
+  STATE_ERR_LENGTH_MISMATCH = -6, // header length/trailing-byte mismatch
+  STATE_ERR_INPUT = -7,      // invalid input ring cursor/count
+  STATE_ERR_FIELD = -8       // invalid scalar field value
+};
 
 // ---------------------------------------------------------------- helpers
 
@@ -2345,31 +2379,63 @@ static void machine_reset(int clear_ram) {
   push_event(EVT_RESET, 0, 0, 0, cpu.pc, 0, 0, 0);
 }
 
-// Serialization helpers.
+// Serialization helpers. The writer refuses overflow instead of emitting a
+// silently truncated snapshot, and the reader bounds every access and tracks
+// the exact consumed length.
 typedef struct {
   uint8_t *p;
   uint32_t n;
   uint32_t cap;
+  int err;
 } Ser;
 static void ser_put(Ser *s, const void *src, uint32_t n) {
-  if (s->n + n > s->cap)
+  if (s->err || s->n > s->cap || n > s->cap - s->n) {
+    s->err = 1;
     return;
+  }
   memcpy(s->p + s->n, src, n);
   s->n += n;
 }
 static void ser_u64(Ser *s, uint64_t v) { ser_put(s, &v, 8); }
 static void ser_u32(Ser *s, uint32_t v) { ser_put(s, &v, 4); }
-static void ser_get(Ser *s, void *dst, uint32_t n) {
-  if (s->n + n > s->cap)
+static void ser_put_u8(Ser *s, uint8_t v) { ser_put(s, &v, 1); }
+
+typedef struct {
+  const uint8_t *p;
+  uint32_t n;
+  uint32_t len;
+  int err;
+} Deser;
+static void des_get(Deser *s, void *dst, uint32_t n) {
+  if (s->err || s->n > s->len || n > s->len - s->n) {
+    s->err = 1;
     return;
+  }
   memcpy(dst, s->p + s->n, n);
   s->n += n;
 }
-static uint64_t des_u64(Ser *s) { uint64_t v = 0; ser_get(s, &v, 8); return v; }
-static uint32_t des_u32(Ser *s) { uint32_t v = 0; ser_get(s, &v, 4); return v; }
+static uint64_t des_u64(Deser *s) {
+  uint64_t v = 0;
+  des_get(s, &v, 8);
+  return v;
+}
+static uint32_t des_u32(Deser *s) {
+  uint32_t v = 0;
+  des_get(s, &v, 4);
+  return v;
+}
+static uint8_t des_u8(Deser *s) {
+  uint8_t v = 0;
+  des_get(s, &v, 1);
+  return v;
+}
 
 static void save_machine_state(void) {
-  Ser s = {state_buf, 0, STATE_BUF_CAP};
+  Ser s = {state_buf, 0, STATE_BUF_CAP, 0};
+  ser_u32(&s, STATE_MAGIC);
+  ser_u32(&s, STATE_VERSION);
+  ser_u32(&s, 0); // total_len, patched after the payload is written
+  ser_u32(&s, 0); // reserved, must be zero
   ser_put(&s, cpu.x, sizeof(cpu.x));
   ser_u64(&s, cpu.pc); ser_u32(&s, cpu.priv);
   ser_u64(&s, cpu.cycles); ser_u64(&s, cpu.retired); ser_u64(&s, cpu.attempts);
@@ -2396,84 +2462,164 @@ static void save_machine_state(void) {
   ser_u32(&s, plic.pending); ser_u32(&s, plic.senable);
   ser_u32(&s, plic.threshold); ser_u32(&s, plic.claim_count);
   ser_u32(&s, plic.complete_count);
-  ser_put(&s, &vio.status, 4); ser_u32(&s, vio.driver_features);
+  ser_u32(&s, vio.magic); ser_u32(&s, vio.version);
+  ser_u32(&s, vio.device_id); ser_u32(&s, vio.vendor_id);
+  ser_u32(&s, vio.status); ser_u32(&s, vio.driver_features);
   ser_u32(&s, vio.queue_sel); ser_u32(&s, vio.queue_num);
   ser_u32(&s, vio.queue_ready); ser_u64(&s, vio.desc_addr);
   ser_u64(&s, vio.avail_addr); ser_u64(&s, vio.used_addr);
   ser_u32(&s, vio.last_avail_idx); ser_u32(&s, vio.interrupt_status);
   ser_u32(&s, vio.notify_count); ser_u32(&s, vio.last_used_idx);
   ser_u64(&s, vio.tx_requests); ser_u64(&s, vio.completed_requests);
-  ser_u32(&s, (uint32_t)input_head); ser_u32(&s, (uint32_t)input_tail);
+  ser_put_u8(&s, vio.last_error);
   uint32_t qcount = input_tail - input_head;
+  if (qcount > INPUT_CAP) {
+    s.err = 1;
+    qcount = 0;
+  }
+  ser_u32(&s, (uint32_t)input_head); ser_u32(&s, (uint32_t)input_tail);
   ser_u32(&s, qcount);
-  for (uint32_t i = 0; i < qcount && i < INPUT_CAP; i++) {
+  for (uint32_t i = 0; i < qcount; i++) {
     InputEntry *e = &input_q[(input_head + i) % INPUT_CAP];
     ser_u64(&s, e->time);
-    ser_put(&s, &e->byte, 1);
+    ser_put_u8(&s, e->byte);
   }
   ser_u64(&s, evt_seq);
   ser_u32(&s, panic_seen ? 1u : 0u);
   ser_u64(&s, last_panic_time);
-  state_len = s.n;
+  if (s.err || s.n < STATE_HEADER_BYTES) {
+    state_len = 0;
+    return;
+  }
+  uint32_t total = s.n;
+  memcpy(state_buf + 8, &total, 4);
+  state_len = total;
 }
 
-static int load_machine_state(void) {
-  if (state_len == 0)
-    return -1;
-  Ser s = {state_buf, 0, state_len};
-  ser_get(&s, cpu.x, sizeof(cpu.x));
-  cpu.pc = des_u64(&s); cpu.priv = des_u32(&s);
-  cpu.cycles = des_u64(&s); cpu.retired = des_u64(&s); cpu.attempts = des_u64(&s);
-  cpu.sstatus = des_u64(&s); cpu.sie = des_u64(&s); cpu.stvec = des_u64(&s);
-  cpu.sscratch = des_u64(&s); cpu.sepc = des_u64(&s); cpu.scause = des_u64(&s);
-  cpu.stval = des_u64(&s); cpu.satp = des_u64(&s); cpu.stimecmp = des_u64(&s);
-  cpu.mstatus = des_u64(&s); cpu.misa = des_u64(&s); cpu.medeleg = des_u64(&s);
-  cpu.mideleg = des_u64(&s); cpu.mie = des_u64(&s); cpu.mtvec = des_u64(&s);
-  cpu.mscratch = des_u64(&s); cpu.mepc = des_u64(&s); cpu.mcause = des_u64(&s);
-  cpu.mtval = des_u64(&s); cpu.mip = des_u64(&s); cpu.mcounteren = des_u64(&s);
-  cpu.menvcfg = des_u64(&s); cpu.pmpaddr0 = des_u64(&s); cpu.pmpcfg0 = des_u64(&s);
-  cpu.mhartid = des_u64(&s); cpu.reserve_addr = des_u64(&s);
-  cpu.reserve_valid = des_u32(&s); cpu.instret_counter = des_u64(&s);
-  ser_get(&s, &uart.ier, 1); ser_get(&s, &uart.lcr, 1);
-  ser_get(&s, &uart.fcr, 1); ser_get(&s, &uart.mcr, 1);
-  ser_get(&s, &uart.scr, 1); ser_get(&s, &uart.dll, 1);
-  ser_get(&s, &uart.dlm, 1); ser_get(&s, &uart.tx_irq, 1);
-  ser_get(&s, &uart.initialized, 1);
-  uart.rx_r = des_u32(&s); uart.rx_w = des_u32(&s); uart.rx_count = des_u32(&s);
-  ser_get(&s, uart.rx, sizeof(uart.rx));
-  uart.tx_bytes = des_u64(&s); uart.rx_bytes = des_u64(&s);
-  uart.backspaces = des_u64(&s);
-  ser_get(&s, plic.priority, sizeof(plic.priority));
-  plic.pending = des_u32(&s); plic.senable = des_u32(&s);
-  plic.threshold = des_u32(&s); plic.claim_count = des_u32(&s);
-  plic.complete_count = des_u32(&s);
-  ser_get(&s, &vio.status, 4); vio.driver_features = des_u32(&s);
-  vio.queue_sel = des_u32(&s); vio.queue_num = des_u32(&s);
-  vio.queue_ready = des_u32(&s); vio.desc_addr = des_u64(&s);
-  vio.avail_addr = des_u64(&s); vio.used_addr = des_u64(&s);
-  vio.last_avail_idx = des_u32(&s); vio.interrupt_status = des_u32(&s);
-  vio.notify_count = des_u32(&s); vio.last_used_idx = des_u32(&s);
-  vio.tx_requests = des_u64(&s); vio.completed_requests = des_u64(&s);
-  input_head = des_u32(&s); input_tail = des_u32(&s);
-  uint32_t qcount = des_u32(&s);
-  input_head = input_tail = 0;
-  for (uint32_t i = 0; i < qcount && i < INPUT_CAP; i++) {
-    InputEntry e;
-    e.time = des_u64(&s);
-    ser_get(&s, &e.byte, 1);
-    e.pad[0] = e.pad[1] = e.pad[2] = e.pad[3] = e.pad[4] = e.pad[5] = e.pad[6] = 0;
-    input_q[input_tail % INPUT_CAP] = e;
-    input_tail++;
+static int load_machine_state(uint32_t len) {
+  if (len == 0 || len < STATE_HEADER_BYTES)
+    return STATE_ERR_LENGTH;
+  if (len > STATE_BUF_CAP)
+    return STATE_ERR_OVERSIZED;
+  Deser s = {state_buf, 0, len, 0};
+  uint32_t magic = des_u32(&s);
+  uint32_t version = des_u32(&s);
+  uint32_t total_len = des_u32(&s);
+  uint32_t reserved = des_u32(&s);
+  if (magic != STATE_MAGIC || reserved != 0)
+    return STATE_ERR_HEADER;
+  if (version != STATE_VERSION)
+    return STATE_ERR_VERSION;
+  if (total_len != len)
+    return STATE_ERR_LENGTH_MISMATCH;
+
+  // Parse and validate the complete payload into temporary state before
+  // touching any live machine globals.  Malformed snapshots therefore fail
+  // without mutating CPU, device, input, or event state.
+  CPU ncpu;
+  Uart nuart;
+  Plic nplic;
+  Virtio nvio;
+  memset(&ncpu, 0, sizeof(ncpu));
+  memset(&nuart, 0, sizeof(nuart));
+  memset(&nplic, 0, sizeof(nplic));
+  memset(&nvio, 0, sizeof(nvio));
+
+  des_get(&s, ncpu.x, sizeof(ncpu.x));
+  ncpu.pc = des_u64(&s); ncpu.priv = des_u32(&s);
+  ncpu.cycles = des_u64(&s); ncpu.retired = des_u64(&s); ncpu.attempts = des_u64(&s);
+  ncpu.sstatus = des_u64(&s); ncpu.sie = des_u64(&s); ncpu.stvec = des_u64(&s);
+  ncpu.sscratch = des_u64(&s); ncpu.sepc = des_u64(&s); ncpu.scause = des_u64(&s);
+  ncpu.stval = des_u64(&s); ncpu.satp = des_u64(&s); ncpu.stimecmp = des_u64(&s);
+  ncpu.mstatus = des_u64(&s); ncpu.misa = des_u64(&s); ncpu.medeleg = des_u64(&s);
+  ncpu.mideleg = des_u64(&s); ncpu.mie = des_u64(&s); ncpu.mtvec = des_u64(&s);
+  ncpu.mscratch = des_u64(&s); ncpu.mepc = des_u64(&s); ncpu.mcause = des_u64(&s);
+  ncpu.mtval = des_u64(&s); ncpu.mip = des_u64(&s); ncpu.mcounteren = des_u64(&s);
+  ncpu.menvcfg = des_u64(&s); ncpu.pmpaddr0 = des_u64(&s); ncpu.pmpcfg0 = des_u64(&s);
+  ncpu.mhartid = des_u64(&s); ncpu.reserve_addr = des_u64(&s);
+  ncpu.reserve_valid = des_u32(&s); ncpu.instret_counter = des_u64(&s);
+  des_get(&s, &nuart.ier, 1); des_get(&s, &nuart.lcr, 1);
+  des_get(&s, &nuart.fcr, 1); des_get(&s, &nuart.mcr, 1);
+  des_get(&s, &nuart.scr, 1); des_get(&s, &nuart.dll, 1);
+  des_get(&s, &nuart.dlm, 1); des_get(&s, &nuart.tx_irq, 1);
+  des_get(&s, &nuart.initialized, 1);
+  nuart.rx_r = des_u32(&s); nuart.rx_w = des_u32(&s); nuart.rx_count = des_u32(&s);
+  des_get(&s, nuart.rx, sizeof(nuart.rx));
+  nuart.tx_bytes = des_u64(&s); nuart.rx_bytes = des_u64(&s);
+  nuart.backspaces = des_u64(&s);
+  des_get(&s, nplic.priority, sizeof(nplic.priority));
+  nplic.pending = des_u32(&s); nplic.senable = des_u32(&s);
+  nplic.threshold = des_u32(&s); nplic.claim_count = des_u32(&s);
+  nplic.complete_count = des_u32(&s);
+  nvio.magic = des_u32(&s); nvio.version = des_u32(&s);
+  nvio.device_id = des_u32(&s); nvio.vendor_id = des_u32(&s);
+  nvio.status = des_u32(&s); nvio.driver_features = des_u32(&s);
+  nvio.queue_sel = des_u32(&s); nvio.queue_num = des_u32(&s);
+  nvio.queue_ready = des_u32(&s); nvio.desc_addr = des_u64(&s);
+  nvio.avail_addr = des_u64(&s); nvio.used_addr = des_u64(&s);
+  nvio.last_avail_idx = des_u32(&s); nvio.interrupt_status = des_u32(&s);
+  nvio.notify_count = des_u32(&s); nvio.last_used_idx = des_u32(&s);
+  nvio.tx_requests = des_u64(&s); nvio.completed_requests = des_u64(&s);
+  nvio.last_error = des_u8(&s);
+  if (s.err)
+    return STATE_ERR_TRUNCATED;
+
+  uint32_t in_head = des_u32(&s);
+  uint32_t in_tail = des_u32(&s);
+  uint32_t in_count = des_u32(&s);
+  if (s.err)
+    return STATE_ERR_TRUNCATED;
+  if (in_count > INPUT_CAP || (uint32_t)(in_tail - in_head) != in_count)
+    return STATE_ERR_INPUT;
+  uint32_t input_data_off = s.n;
+  for (uint32_t i = 0; i < in_count; i++) {
+    (void)des_u64(&s);
+    (void)des_u8(&s);
   }
-  evt_seq = des_u64(&s);
-  panic_seen = des_u32(&s) ? 1 : 0;
-  last_panic_time = des_u64(&s);
+  uint64_t new_evt_seq = des_u64(&s);
+  uint32_t new_panic = des_u32(&s);
+  uint64_t new_last_panic = des_u64(&s);
+  if (s.err)
+    return STATE_ERR_TRUNCATED;
+  if (s.n != len)
+    return STATE_ERR_LENGTH_MISMATCH;
+
+  if (!(ncpu.priv == PRIV_U || ncpu.priv == PRIV_S || ncpu.priv == PRIV_M) ||
+      ncpu.reserve_valid > 1 || new_panic > 1 ||
+      nuart.rx_r >= sizeof(nuart.rx) || nuart.rx_w >= sizeof(nuart.rx) ||
+      nuart.rx_count > sizeof(nuart.rx))
+    return STATE_ERR_FIELD;
+
+  // Payload is fully validated; apply it now.  Input entries are copied into
+  // the ring at their absolute head/tail positions so pending bytes and the
+  // absolute cursors survive restore unchanged.
+  cpu = ncpu;
+  uart = nuart;
+  plic = nplic;
+  vio = nvio;
+  input_head = in_head;
+  input_tail = in_tail;
+  Deser q = {state_buf, input_data_off, len, 0};
+  for (uint32_t i = 0; i < in_count; i++) {
+    InputEntry e;
+    memset(&e, 0, sizeof(e));
+    e.time = des_u64(&q);
+    e.byte = des_u8(&q);
+    input_q[(in_head + i) % INPUT_CAP] = e;
+  }
+  evt_seq = new_evt_seq;
+  panic_seen = new_panic ? 1 : 0;
+  last_panic_time = new_last_panic;
+  // Event ring contents and transient run/debug hit flags are not part of the
+  // guest snapshot.  TLB flush and debug exclusions are documented above.
   evt_r = evt_w = 0;
   watch_fired = 0;
   trap_filter_hit = 0;
+  idle_stopped = 0;
+  bp_skip_once = 0;
   tlb_flush();
   sync_public();
-  return 0;
+  return STATE_OK;
 }
 
 // ---------------------------------------------------------------- exports
@@ -2690,13 +2836,13 @@ EXPORT void eng_snapshot_devices(void) {
 
 EXPORT uint32_t eng_state_size(void) { save_machine_state(); return state_len; }
 EXPORT uint32_t eng_state_ptr(void) { return (uint32_t)(uintptr_t)state_buf; }
-EXPORT int eng_state_load(void) { return load_machine_state(); }
+EXPORT int eng_state_load(uint32_t len) { return load_machine_state(len); }
 EXPORT void eng_state_save(void) { save_machine_state(); }
 
 // Optional deterministic idle advance hook used by the run loop: exposed so
 // tests can inspect behavior; normally WFI handling is done in run_common.
 // (Defined as a no-op placeholder to keep ABI stable.)
-EXPORT uint32_t eng_api_version(void) { return 1; }
+EXPORT uint32_t eng_api_version(void) { return 2; }
 EXPORT uint64_t eng_cycles(void) { return cpu.cycles; }
 EXPORT uint64_t eng_retired(void) { return cpu.retired; }
 EXPORT uint64_t eng_time(void) { return cpu.cycles; }
