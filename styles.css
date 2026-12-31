@@ -185,3 +185,40 @@ th button.link, button.link { border: 0; background: transparent; color: var(--a
   * { scroll-behavior: auto !important; animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }
 html.no-motion * { scroll-behavior: auto !important; }
+
+/* Read-only Sv39 walk visualization; inspector owns the scroll region. */
+.sv39-walk-visual, .sv39-levels { min-width: 0; }
+.sv39-bitfield { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; margin: 6px 0; }
+.sv39-bit { display: grid; gap: 2px; padding: 6px; border: 1px solid var(--line); border-radius: 7px; min-width: 0; }
+.sv39-bit strong, .sv39-bit code { font-family: var(--mono); overflow-wrap: anywhere; }
+.sv39-bit span { color: var(--muted); font-size: .72rem; }
+.sv39-bit.vpn2 { background: color-mix(in srgb, var(--accent) 14%, var(--panel)); }
+.sv39-bit.vpn1 { background: color-mix(in srgb, var(--ok) 12%, var(--panel)); }
+.sv39-bit.vpn0 { background: color-mix(in srgb, var(--warn) 14%, var(--panel)); }
+.sv39-bit.offset { background: var(--code); }
+.sv39-path { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin: 8px 0; }
+.sv39-step { border: 1px solid var(--line); border-radius: 999px; padding: 4px 8px; color: var(--muted); font: 600 .75rem var(--mono); }
+.sv39-step + .sv39-step::before { content: "→ "; color: var(--accent); }
+.sv39-step.lit { color: var(--ink); background: var(--ok-bg); border-color: var(--ok); }
+.sv39-step.dead { color: var(--error); background: var(--error-bg); border-color: var(--error); }
+.sv39-level { margin: 6px 0; padding: 6px; border: 1px solid var(--line); border-radius: 8px; }
+.sv39-level summary { cursor: pointer; font: 600 .78rem var(--mono); }
+.sv39-level table { margin-top: 6px; }
+.sv39-level tr.sv39-walked td { background: var(--ok-bg); box-shadow: inset 0 0 0 1px var(--ok); }
+.sv39-level tr.sv39-invalid td { background: var(--error-bg); box-shadow: inset 0 0 0 1px var(--error); }
+.sv39-final { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 7px; border: 1px solid var(--line); border-radius: 8px; font: .78rem var(--mono); overflow-wrap: anywhere; }
+@media (max-width: 700px) { .sv39-bitfield { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (prefers-reduced-motion: reduce) { .sv39-step, .sv39-level { scroll-behavior: auto; transition: none !important; } }
+/* Keep the workbench grid bounded; long inspectors scroll inside their own pane. */
+@media (min-width: 901px) {
+  body { height: 100dvh; min-height: 0; overflow: hidden; }
+  main { height: 0; min-height: 0; flex: 1 1 0; overflow: hidden; }
+}
+.sv39-pte-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 6px; margin: 6px 0; }
+.sv39-pte-card { display: grid; gap: 5px; min-width: 0; padding: 7px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-size: .76rem; }
+.sv39-pte-card.invalid { border-color: var(--error); background: var(--error-bg); }
+.sv39-raw { font: 700 .95rem var(--mono); overflow-wrap: anywhere; }
+.sv39-flags { display: flex; flex-wrap: wrap; gap: 3px; }
+.sv39-flag { border: 1px solid var(--line); border-radius: 999px; padding: 1px 5px; font: .68rem var(--mono); }
+.sv39-flag.set { color: var(--ok); border-color: var(--ok); }
+.sv39-flag.clear { color: var(--muted); }
