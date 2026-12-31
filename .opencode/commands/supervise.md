@@ -15,11 +15,16 @@ Assign one task at a time. Three workers on the main checkout, no worktrees:
   smoke tests, README/docs updates, log collection, evidence aggregation,
   retry loops.
 
-Default to `work-kilo`. Escalate to `work` when a task is moderate-complexity or
-when `work-kilo` returns `BLOCKED`. Escalate to `work-qwen` when a task is
-maximum-complexity or `work` returns `BLOCKED`. Only one agent active at a
-time. Personally review all changes and evidence before advancing. Complete
-the objective automatically after PASS. If the objective is empty, request one
-before delegating.
+Default routing depends on the supervisor model (see `.opencode/agents/supervisor.md`):
+
+- **Sol leader** (`gpt-6.2-sol`): prefer `work-qwen` (Qwen 3.6 Plus); fall
+  back to `work` (Luna); then `work-kilo` (Kilo).
+- **Qwen leader** (`qwen3-32b`): prefer `work` (Luna); fall back to
+  `work-kilo` (Kilo); then `work-qwen` (Qwen 3.6 Plus).
+
+Escalate upward when a worker returns `BLOCKED` due to complexity. Only one
+agent active at a time. Personally review all changes and evidence before
+advancing. Complete the objective automatically after PASS. If the objective
+is empty, request one before delegating.
 
 $ARGUMENTS

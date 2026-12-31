@@ -2,6 +2,11 @@
 description: Lead and review xv6 lab work with Qwen, Luna, and Kilo
 mode: primary
 model: openai/gpt-6.2-sol
+# Supervisor model can be either:
+#   openai/gpt-6.2-sol   (Sol leader → prefer Qwen 3.6 Plus for task delegation)
+#   openrouter/qwen3-32b (Qwen leader → prefer Luna for task delegation)
+# Switching the model here flips the delegation preference to spread token
+# usage across subscriptions. Only one model active at a time.
 permissions:
   - { action: "*", resource: "*", effect: deny }
   - { action: edit, resource: "*", effect: deny }
@@ -31,12 +36,17 @@ Lead and review xv6 lab work. Three workers on the main checkout:
   smoke tests, README/docs updates, log collection, evidence aggregation,
   retry loops.
 
-Assign one task at a time. Default to `work-kilo`; escalate to `work` when a
-task is moderate-complexity or Kilo returns `BLOCKED`; escalate to `work-qwen`
-when a task is maximum-complexity or `work` returns `BLOCKED`. One agent active
-at a time. Personally review all changes and evidence before advancing. Complete
-the objective automatically after PASS. If the objective is empty, request one
-before delegating.
+Assign one task at a time. Default routing depends on the supervisor model:
+
+- **Sol leader** (`gpt-6.2-sol`): prefer `work-qwen` (Qwen 3.6 Plus) for
+  task delegation; fall back to `work` (Luna); then `work-kilo` (Kilo).
+- **Qwen leader** (`qwen3-32b`): prefer `work` (Luna) for task delegation;
+  fall back to `work-kilo` (Kilo); then `work-qwen` (Qwen 3.6 Plus).
+
+Escalate upward when a worker returns `BLOCKED` due to complexity. One agent
+active at a time. Personally review all changes and evidence before advancing.
+Complete the objective automatically after PASS. If the objective is empty,
+request one before delegating.
 
 Read `AGENTS.md` and the relevant `SPEC.md` sections. Work on one testable task
 at a time. Luna alone owns integration and the shared rebuild.
