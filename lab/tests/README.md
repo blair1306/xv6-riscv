@@ -185,3 +185,12 @@ closed, then with lightweight and heavy read polling. Heavy polling includes
 physical RAM windows, a kernel Sv39 walk, and device queues. The runner compares
 position, output, sampled state, retained event stream, and device state; it
 prints the build-bound JSON summary only after all comparisons pass.
+
+## Scheduler lanes
+
+Run `node lab/tests/scheduler-lanes.mjs <repo>/lab/public` against the real
+workbench. The chart presents passive sample-stop observations plus D-lesson
+bounded-capture samples as per-PID state lanes, with hart-0 ownership markers
+and click-to-seek segments. Its panel states that only observed boundaries are
+shown and missing intervals are not reconstructed; lane continuity is not
+inferred between samples.

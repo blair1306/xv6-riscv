@@ -203,6 +203,8 @@ const ui = {
   queuedBytesLocal: null,
   lastError: null,
   workerGeneration: 0,
+  schedulerSamples: [],
+  schedulerCaptureStartedAt: null,
 };
 
 function toast(text, ms = 3000) {
@@ -270,6 +272,7 @@ async function syncOutputFromWorker() {
 async function refreshSnapshot({ preserveSourceSelection = true, refreshInspector = true } = {}) {
   const snap = await ui.client.call("inspect", { kind: "snapshot", eventLimit: 100 });
   ui.snapshot = snap;
+  if (ui.inspectorTab === "processes" && !ui.running) await captureSchedulerSample(snap);
   ui.queuedBytesLocal = null;
   ui.workerGeneration = ui.client.generation;
   updateHeaderFromSnapshot(snap);
@@ -281,6 +284,27 @@ async function refreshSnapshot({ preserveSourceSelection = true, refreshInspecto
   }
   if (refreshInspector) await renderInspector();
   return snap;
+}
+
+function retainSchedulerObservation(tick, result, source = "passive stop") {
+  if (tick == null || !result) return;
+  if (ui.schedulerCaptureStartedAt == null) ui.schedulerCaptureStartedAt = tick;
+  const sample = { tick, source, processes: (result.active || []).map(p => ({
+    pid: p.pid, name: p.name || "", state: p.state, chan: p.chan ?? null,
+    ownedByHart0: !!p.ownedByHart0, trapframeEpc: p.trapframe?.epc ?? null,
+  })) };
+  if (ui.schedulerSamples.at(-1)?.tick !== tick) {
+    ui.schedulerSamples.push(sample);
+    if (ui.schedulerSamples.length > 2000) ui.schedulerSamples.splice(0, ui.schedulerSamples.length - 2000);
+  }
+}
+
+async function captureSchedulerSample(snap = ui.snapshot) {
+  if (!snap || !ui.client || ui.running) return;
+  const tick = snap.cpu?.position?.cycles;
+  if (tick == null) return;
+  try { retainSchedulerObservation(tick, await ui.client.call("inspect", { kind: "processes" })); }
+  catch (e) { ui.schedulerSampleError = e.message; }
 }
 
 function updateHeaderFromSnapshot(snap) {
@@ -767,9 +791,65 @@ async function renderMemory(body) {
   body.replaceChildren(wrap);
 }
 
+function schedulerLaneChart() {
+  const box = h("section", { class: "scheduler-lanes", "aria-label": "Scheduler process lanes" });
+  const controls = h("div", { class: "scheduler-lanes-controls" });
+  const clear = h("button", { class: "btn small", text: "Clear samples", onclick: () => {
+    ui.schedulerSamples = []; ui.schedulerCaptureStartedAt = ui.snapshot?.cpu?.position?.cycles ?? null;
+    captureSchedulerSample(ui.snapshot).then(() => renderInspector());
+  } });
+  controls.append(clear);
+  box.append(controls);
+  const samples = ui.schedulerSamples;
+  if (!samples.length) {
+    box.append(h("p", { class: "note label-observed", text: "No lane samples yet. Samples begin when this tab is opened and the guest reaches a stop." }));
+    return box;
+  }
+  const first = samples[0].tick, last = samples.at(-1).tick;
+  const firstN = toBN(first), span = toBN(last) - firstN || 1n;
+  box.append(h("p", { class: "note label-observed scheduler-boundary", text: `Recording since ${first} ticks (Processes tab capture); ${samples.length} retained stop samples${samples.length === 2000 ? " · oldest samples dropped at the 2000-sample cap" : ""}.` }));
+  box.append(h("p", { class: "note", text: "State is observed at sample stops; each segment spans between observations. Missing intervals and processes are not reconstructed." }));
+  const legend = h("div", { class: "scheduler-legend", "aria-label": "Process state legend" });
+  for (const state of ["RUNNING", "RUNNABLE", "SLEEPING", "ZOMBIE"]) legend.append(h("span", { class: `scheduler-key state-${state.toLowerCase()}`, text: state }));
+  box.append(legend);
+  const pids = [...new Set(samples.flatMap(s => s.processes.map(p => p.pid)))].sort((a,b) => a-b);
+  const plot = h("div", { class: "scheduler-plot", role: "group", "aria-label": "Process state lanes over observed ticks" });
+  for (const pid of pids) {
+    const laneSamples = samples.map(s => ({ tick: s.tick, process: s.processes.find(p => p.pid === pid) })).filter(x => x.process);
+    if (!laneSamples.length) continue;
+    const row = h("div", { class: "scheduler-lane", "data-lane-pid": String(pid), role: "group", "aria-label": `PID ${pid} ${laneSamples[0].process.name} lane` });
+    row.append(h("span", { class: "scheduler-lane-name", text: `${laneSamples[0].process.name || "proc"} · pid ${pid}` }));
+    const track = h("div", { class: "scheduler-track" });
+    laneSamples.forEach((entry, i) => {
+      const next = laneSamples[i + 1];
+      const x = Number((toBN(entry.tick) - firstN) * 10000n / span) / 100;
+      const w = next ? Math.max(0.7, Number((toBN(next.tick) - toBN(entry.tick)) * 10000n / span) / 100) : 1.2;
+      const p = entry.process;
+      const segment = h("button", { type: "button", class: `scheduler-segment state-${String(p.state).toLowerCase()}`, style: `left:${Math.min(99.2,x)}%;width:${Math.min(100-Math.min(99.2,x),w)}%`,
+        "data-pid": String(pid), "data-tick": entry.tick, "data-state": p.state,
+        "data-from": p.state, "data-to": next?.process?.state || p.state,
+        "data-source": samples.find(s => s.tick === entry.tick)?.source || "observed",
+        "data-owned": String(p.ownedByHart0), "data-chan": p.chan == null ? "" : String(p.chan),
+        title: `${p.name} pid ${pid} · ${p.state} at ${entry.tick}${p.chan == null ? "" : ` · chan ${p.chan}`}${p.ownedByHart0 ? " · hart 0 owner" : ""}`,
+        "aria-label": `Seek PID ${pid} ${p.state} sample at ${entry.tick}${p.chan == null ? "" : ` channel ${p.chan}`}`,
+        onclick: async () => { const res = await callMaybeBranch("seek", { position: entry.tick }, `Restore position ${entry.tick}?`); if (res) await refreshSnapshot(); else if (ui.lastError) toast(ui.lastError, 6000); }
+      });
+      track.append(segment);
+      if (p.ownedByHart0) track.append(h("span", { class: "scheduler-owner", style: `left:${Math.min(99.2,x)}%`, "data-pid": String(pid), "data-tick": entry.tick, "data-owned": "true", title: `Hart 0 owns PID ${pid} at ${entry.tick}`, "aria-label": `Hart 0 owns PID ${pid} at ${entry.tick}` }));
+    });
+    row.append(track); plot.append(row);
+  }
+  box.append(plot);
+  box.append(h("div", { class: "scheduler-axis", text: `first ${first}  →  last ${last} ticks` }));
+  return box;
+}
+
 function renderProcesses(body) {
   const procs = ui.snapshot.processes;
   const wrap = h("div", {});
+  wrap.append(h("h3", { text: "Scheduler lanes · observed sample stops" }));
+  wrap.append(schedulerLaneChart());
+  wrap.append(h("p", { class: "note label-interpretation", text: "Debugger chain tracing is not enabled here. The D lesson can install function breakpoints; these lanes remain passive sample-stop observations only." }));
   wrap.append(h("h3", { text: "Process table, contexts, and trapframes" }));
   wrap.append(h("p", { class: "note label-observed", text: `Decoded proc[] slots from the live guest kernel structures (${procs.totalSlots} slots). Slot allocation generation is tracked by the worker across snapshots.` }));
   wrap.append(kvBlock({
@@ -1986,6 +2066,7 @@ const actionHandlers = {
     for (let i = 0; i < 120; i++) {
       const res = await ui.client.call("run", { budget: 5000000n }, { timeoutMs: 120000 });
       const procRes = await ui.client.call("inspect", { kind: "processes" });
+      retainSchedulerObservation(res.position.cycles, procRes, "D lesson bounded capture");
       for (const p of procRes.active) {
         const obs = {
           tick: res.position.cycles, pid: p.pid, name: p.name, state: p.state,
