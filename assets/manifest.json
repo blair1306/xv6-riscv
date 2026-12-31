@@ -17,7 +17,7 @@
     }
   },
   "buildId": "b5da19c837ec1540afba877444b3aac14cac58321896d83050fca7a5145d5d86",
-  "buildSeconds": 2.588,
+  "buildSeconds": 2.555,
   "engine": {
     "apiVersion": 2,
     "javascript": "assets/engine.js",
@@ -33,14 +33,14 @@
     "qemu": "-machine virt -bios none -m 128M -smp 1 -nographic -global virtio-mmio.force-legacy=false -drive file=<fresh fs.img>,if=none,format=raw,id=x0 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0"
   },
   "nativeBoot": {
-    "command": "qemu-system-riscv64 -machine virt -bios none -kernel /tmp/opencode/xv6-lab-build-1d5unt4z/kernel/kernel -m 128M -smp 1 -nographic -global virtio-mmio.force-legacy=false -drive file=/tmp/opencode/xv6-native-82pp2xn2/fs.img,if=none,format=raw,id=x0 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0",
+    "command": "qemu-system-riscv64 -machine virt -bios none -kernel /tmp/opencode/xv6-lab-build-d5s47ge2/kernel/kernel -m 128M -smp 1 -nographic -global virtio-mmio.force-legacy=false -drive file=/tmp/opencode/xv6-native-i3pyv3va/fs.img,if=none,format=raw,id=x0 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0",
     "log": "assets/logs/native-boot.log",
     "passed": true,
     "runs": 2
   },
   "nativeFixture": {
     "buildId": "b5da19c837ec1540afba877444b3aac14cac58321896d83050fca7a5145d5d86",
-    "command": "qemu-system-riscv64 -machine virt -bios none -kernel /tmp/opencode/xv6-lab-build-1d5unt4z/kernel/kernel -m 128M -smp 1 -nographic -global virtio-mmio.force-legacy=false -d int -D /tmp/opencode/xv6-lazy-native-zbob2x8j/qemu-int.log -drive file=/tmp/opencode/xv6-lazy-native-zbob2x8j/fs.img,if=none,format=raw,id=x0 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0",
+    "command": "qemu-system-riscv64 -machine virt -bios none -kernel /tmp/opencode/xv6-lab-build-d5s47ge2/kernel/kernel -m 128M -smp 1 -nographic -global virtio-mmio.force-legacy=false -d int -D /tmp/opencode/xv6-lazy-native-ju4zdj3u/qemu-int.log -drive file=/tmp/opencode/xv6-lazy-native-ju4zdj3u/fs.img,if=none,format=raw,id=x0 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0",
     "diskSha256": "43613e6b32296dc2bc6a962ed347fc85b9b34e3cc44db34d388ca74e65e60e5b",
     "faultInstruction": "4b06:\te39c                \tsd\ta5,0(a5)",
     "kernelSha256": "6ca1c72e9f967b3e00973415270f373e15c3b3f233662e7f0757a3b2a3d4246b",

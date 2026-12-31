@@ -2838,7 +2838,7 @@ function setupResizer() {
   const move = (ev) => {
     if (!ev.clientY) return;
     const next = Math.max(160, Math.min(window.innerHeight * 0.8, startH + (startY - ev.clientY)));
-    inspector.style.height = next + "px";
+    document.querySelector("main").style.setProperty("--inspector-h", next + "px");
   };
   const up = () => {
     window.removeEventListener("pointermove", move);
@@ -2849,7 +2849,7 @@ function setupResizer() {
     if (ev.key === "ArrowUp" || ev.key === "ArrowDown") {
       const rect = inspector.getBoundingClientRect();
       const delta = ev.key === "ArrowUp" ? 24 : -24;
-      inspector.style.height = Math.max(160, Math.min(window.innerHeight * 0.8, rect.height + delta)) + "px";
+      document.querySelector("main").style.setProperty("--inspector-h", Math.max(160, Math.min(window.innerHeight * 0.8, rect.height + delta)) + "px");
       ev.preventDefault();
     }
   });
