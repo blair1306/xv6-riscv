@@ -158,6 +158,8 @@ const session = {
   inputMax: 8192,
   checkpoints: [],
   resetBaseline: null,
+  replayReference: null,
+  replayReferenceId: 1,
   checkpointId: 1,
   maxCheckpoints: 32,
   checkpointInterval: 5_000_000n,
@@ -325,6 +327,7 @@ function installPristineMachine() {
   session.inputEvents = [];
   session.checkpoints = [];
   session.checkpointId = 1;
+  session.replayReference = null;
   session.diskBaseline = machine.disk.slice();
   session.lastCheckpointCycle = -1n;
   session.furthestCycle = 0n;
@@ -783,6 +786,142 @@ function engineStateRestore(bytes) {
     err.engineCode = rc;
     throw err;
   }
+}
+
+const REPLAY_DEVICE_SNAPSHOT_BYTES = 96 * 8;
+const REPLAY_REFERENCE_COMPONENTS = [
+  "cpu-csrs-reservation", "ram", "disk", "devices/pending-queues", "output", "events",
+];
+
+function cpuReference(cpu) {
+  const out = {};
+  for (const [key, value] of Object.entries(cpu)) out[key] = typeof value === "bigint" ? hx(value) : value;
+  return out;
+}
+
+function captureReplayReference() {
+  if (control.running || control.seeking || session.browsing || !session.paused) {
+    throw new Error("forward replay reference requires a paused, non-browsing consistent stop");
+  }
+  if ((machine.M._eng_out_len() >>> 0) !== 0 || (machine.M._eng_evt_count() >>> 0) !== 0) {
+    throw new Error("forward replay reference requires drained engine output and event queues");
+  }
+  const cpu = readCpu();
+  machine.M._eng_snapshot_devices();
+  const reference = {
+    id: session.replayReferenceId++,
+    generation: session.generation,
+    buildId: session.buildId,
+    cycles: cpu.cycles,
+    attempts: cpu.attempts,
+    eventSeq: cpu.evtSeq,
+    cpu: cpuReference(cpu),
+    ram: machine.ram.slice(),
+    disk: machine.disk.slice(),
+    engineState: engineStateSnapshot(),
+    devices: new Uint8Array(machine.M.HEAPU8.buffer, machine.devPtr, REPLAY_DEVICE_SNAPSHOT_BYTES).slice(),
+    output: outputBytes().slice(),
+    events: session.events.map(eventToPortable),
+    eventDroppedBefore: hx(session.eventsDroppedBefore),
+  };
+  session.replayReference = reference;
+  return {
+    captured: true,
+    referenceId: reference.id,
+    buildId: reference.buildId,
+    generation: reference.generation,
+    position: hx(reference.cycles),
+    attempts: hx(reference.attempts),
+    components: REPLAY_REFERENCE_COMPONENTS,
+    retainedBytes: reference.ram.byteLength + reference.disk.byteLength + reference.engineState.byteLength +
+      reference.devices.byteLength + reference.output.byteLength,
+    eventRecords: reference.events.length,
+    eventDroppedBefore: reference.eventDroppedBefore,
+    policy: "one immutable forward reference; full RAM and disk copies are retained until replaced/reset; TLB/cache/debugger state is excluded",
+  };
+}
+
+function firstByteDifference(expected, actual, component, base = 0) {
+  if (!(expected instanceof Uint8Array) || !(actual instanceof Uint8Array)) {
+    return { component, location: "type", expected: expected?.constructor?.name, actual: actual?.constructor?.name };
+  }
+  const n = Math.min(expected.length, actual.length);
+  for (let i = 0; i < n; i++) {
+    if (expected[i] !== actual[i]) return { component, location: `byte+0x${(base + i).toString(16)}`, expected: expected[i], actual: actual[i] };
+  }
+  if (expected.length !== actual.length) {
+    return { component, location: "length", expected: expected.length, actual: actual.length };
+  }
+  return null;
+}
+
+function firstValueDifference(expected, actual, component, path = "$") {
+  if (Object.is(expected, actual)) return null;
+  if (expected === null || actual === null || typeof expected !== "object" || typeof actual !== "object") {
+    return { component, location: path, expected, actual };
+  }
+  if (Array.isArray(expected) !== Array.isArray(actual)) return { component, location: path, expected: "array/object", actual: "object/array" };
+  const keys = [...new Set([...Object.keys(expected), ...Object.keys(actual)])].sort();
+  for (const key of keys) {
+    if (!Object.hasOwn(expected, key) || !Object.hasOwn(actual, key)) {
+      return { component, location: `${path}.${key}`, expected: Object.hasOwn(expected, key) ? expected[key] : "<missing>", actual: Object.hasOwn(actual, key) ? actual[key] : "<missing>" };
+    }
+    const mismatch = firstValueDifference(expected[key], actual[key], component, `${path}.${key}`);
+    if (mismatch) return mismatch;
+  }
+  return null;
+}
+
+function compareReplayReference(reference, replayOutput, plan) {
+  if (!reference || reference.buildId !== session.buildId || reference.generation !== session.generation) {
+    return { status: "unavailable", reason: "no matching forward reference for this build and generation" };
+  }
+  if (reference.cycles !== readCpu().cycles) {
+    return { status: "unavailable", reason: "forward reference is not at this exact cycle boundary" };
+  }
+  const M = machine.M;
+  M._eng_snapshot_devices();
+  const actual = {
+    cpu: cpuReference(readCpu()),
+    ram: machine.ram,
+    disk: machine.disk,
+    engineState: engineStateSnapshot(),
+    devices: new Uint8Array(M.HEAPU8.buffer, machine.devPtr, REPLAY_DEVICE_SNAPSHOT_BYTES),
+    output: replayOutput,
+  };
+  const cpuMismatch = firstValueDifference(reference.cpu, actual.cpu, "cpu-csrs-reservation");
+  if (cpuMismatch) return { status: "mismatch", firstMismatch: cpuMismatch };
+  const ramMismatch = firstByteDifference(reference.ram, actual.ram, "ram");
+  if (ramMismatch) {
+    const offset = ramMismatch.location.startsWith("byte+0x") ? Number.parseInt(ramMismatch.location.slice("byte+0x".length), 16) : null;
+    const location = offset === null ? ramMismatch.location : `pa 0x${(Number(RAM_BASE) + offset).toString(16)}`;
+    return { status: "mismatch", firstMismatch: { ...ramMismatch, location } };
+  }
+  const diskMismatch = firstByteDifference(reference.disk, actual.disk, "disk");
+  if (diskMismatch) return { status: "mismatch", firstMismatch: diskMismatch };
+  const engineMismatch = firstByteDifference(reference.engineState, actual.engineState, "devices/pending-queues");
+  if (engineMismatch) return { status: "mismatch", firstMismatch: engineMismatch };
+  const deviceMismatch = firstByteDifference(reference.devices, actual.devices, "devices/published-registers");
+  if (deviceMismatch) return { status: "mismatch", firstMismatch: deviceMismatch };
+  const outputMismatch = firstByteDifference(reference.output, actual.output, "output");
+  if (outputMismatch) return { status: "mismatch", firstMismatch: outputMismatch };
+  const referenceEvents = new Map(reference.events.map((event) => [BigInt(event.seq).toString(), event]));
+  for (const [seq, replayExpected] of plan.expectedEvents) {
+    const forwardExpected = referenceEvents.get(seq);
+    if (!forwardExpected) {
+      return { status: "mismatch", firstMismatch: { component: "events", location: `seq ${hx(BigInt(seq))}`, expected: "forward reference event", actual: "missing" } };
+    }
+    const eventMismatch = firstValueDifference(forwardExpected, eventToPortable(replayExpected), "events", `seq[${hx(BigInt(seq))}]`);
+    if (eventMismatch) return { status: "mismatch", firstMismatch: eventMismatch };
+  }
+  return {
+    status: "matched",
+    referenceId: reference.id,
+    position: hx(reference.cycles),
+    compared: REPLAY_REFERENCE_COMPONENTS,
+    eventScope: "all events in this replay range were matched against the independently captured forward event records and replay-generated events; historical records before the replay checkpoint are not regenerated",
+    policy: "full RAM/disk, raw CPU/CSRs/reservation, engine pending state, published device registers, exact output, and replay-range events; TLB/cache/debugger state excluded",
+  };
 }
 
 function dirtyPageIndices() {
@@ -2092,12 +2231,15 @@ async function drainBatch({ streaming = true } = {}) {
 async function runEngine(opts = {}) {
   const budget = toBig(opts.budget ?? 50_000_000n);
   const untilOutput = opts.untilOutput !== undefined ? String(opts.untilOutput) : null;
+  const untilCycle = opts.untilCycle !== undefined ? toBig(opts.untilCycle) : null;
+  const deadlineMs = Number.isFinite(Number(opts.deadlineMs)) ? Number(opts.deadlineMs) : null;
   const outputSearchFrom = untilOutput !== null ? session.outputLen : 0;
   const maxBatches = opts.maxBatches ? Number(opts.maxBatches) : null;
   let consumedAttempts = 0n;
   let batches = 0;
   let reason = "budget";
   let detail = null;
+  const startedMs = Date.now();
   const beforeCpu = readCpu();
   session.paused = false;
   control.running = true;
@@ -2110,6 +2252,12 @@ async function runEngine(opts = {}) {
   }
   try {
     while (consumedAttempts < budget) {
+      if (untilCycle !== null && readCpu().cycles >= untilCycle) {
+        const c = readCpu();
+        reason = c.cycles === untilCycle ? "target" : "overshot";
+        detail = { target: hx(untilCycle), actual: hx(c.cycles) };
+        break;
+      }
       if (control.abort) { reason = "aborted"; break; }
       if (control.pauseRequested) {
         control.pauseRequested = false;
@@ -2117,9 +2265,26 @@ async function runEngine(opts = {}) {
         detail = "Pause requested";
         break;
       }
+      if (deadlineMs !== null && (Date.now() - startedMs) >= deadlineMs) {
+        reason = "timeout";
+        detail = { deadlineMs, elapsedMs: Date.now() - startedMs };
+        break;
+      }
       const remaining = budget - consumedAttempts;
-      const batch = remaining < 250000n ? remaining : 250000n;
+      let batch = remaining < 250000n ? remaining : 250000n;
       const cpuBefore = readCpu();
+      if (untilCycle !== null) {
+        const remainingCycles = untilCycle - cpuBefore.cycles;
+        if (remainingCycles <= 0n) {
+          reason = remainingCycles === 0n ? "target" : "overshot";
+          detail = { target: hx(untilCycle), actual: hx(cpuBefore.cycles) };
+          break;
+        }
+        // Cap by remaining cycle distance and step tightly near target so an
+        // idle fast-forward cannot run past a reachable boundary.
+        if (batch > remainingCycles) batch = remainingCycles;
+        if (remainingCycles <= 1000000n) batch = 1n;
+      }
       const r = machine.M._eng_run(batch);
       const cpuAfter = readCpu();
       const deltaAttempts = cpuAfter.attempts - cpuBefore.attempts;
@@ -2155,6 +2320,10 @@ async function runEngine(opts = {}) {
         else if (r === STOP.OUTPUT_FULL) { reason = "budget"; continue; }
         else reason = "engine_failure";
         detail = { engineReason: r, stopInfo: stopInfoToPortable(st) };
+        if (untilCycle !== null && cpuAfter.cycles >= untilCycle) {
+          reason = cpuAfter.cycles === untilCycle ? "target" : "overshot";
+          detail = { target: hx(untilCycle), actual: hx(cpuAfter.cycles) };
+        }
         break;
       }
       if (untilOutput !== null) {
@@ -2166,11 +2335,23 @@ async function runEngine(opts = {}) {
           break;
         }
       }
+      if (untilCycle !== null && cpuAfter.cycles >= untilCycle) {
+        reason = cpuAfter.cycles === untilCycle ? "target" : "overshot";
+        detail = { target: hx(untilCycle), actual: hx(cpuAfter.cycles) };
+        break;
+      }
       if (readCpu().cycles - session.lastCheckpointCycle >= session.checkpointInterval) {
         takeCheckpoint({ force: true });
       }
       if (maxBatches !== null && batches >= maxBatches) break;
-      await yieldToEventLoop();
+      if ((batches % 256) === 0) await yieldToEventLoop();
+    }
+    if (untilCycle !== null && reason === "budget") {
+      const c = readCpu();
+      if (c.cycles >= untilCycle) {
+        reason = c.cycles === untilCycle ? "target" : "overshot";
+        detail = { target: hx(untilCycle), actual: hx(c.cycles) };
+      }
     }
   } finally {
     control.running = false;
@@ -3066,6 +3247,7 @@ async function seekTo(targetCycle, opts = {}) {
   let divergence = null;
   let replayOutputLen = 0;
   const seenEvents = new Set();
+  let fullStateComparison = { status: "unavailable", reason: "no matching forward reference for this build and generation" };
   let inputIndex = 0;
   let targetInputCursor = 0;
   let targetBoundaryDone = false;
@@ -3339,6 +3521,19 @@ async function seekTo(targetCycle, opts = {}) {
         };
       }
     }
+    if (!divergence) {
+      const replayedOutput = new Uint8Array(plan.outStart + plan.expectedOutput.length);
+      replayedOutput.set(session.output.subarray(0, plan.outStart), 0);
+      replayedOutput.set(plan.expectedOutput, plan.outStart);
+      fullStateComparison = compareReplayReference(session.replayReference, replayedOutput, plan);
+      if (fullStateComparison.status === "mismatch") {
+        const first = fullStateComparison.firstMismatch;
+        divergence = {
+          component: first.component,
+          detail: `full-state replay mismatch at ${first.location}: expected ${String(first.expected)}, got ${String(first.actual)}`,
+        };
+      }
+    }
 
     if (divergence) {
       const rollback = restoreSeekSnapshot(snapshot);
@@ -3348,6 +3543,7 @@ async function seekTo(targetCycle, opts = {}) {
         detail: divergence.detail || JSON.stringify(divergence),
         preservedPreviousState: rollback.ok,
       };
+      if (fullStateComparison.status !== "unavailable") error.fullStateComparison = fullStateComparison;
       if (divergence.cancelled) {
         error.cancelled = true;
         if (divergence.cancelReason) error.cancelReason = divergence.cancelReason;
@@ -3398,6 +3594,7 @@ async function seekTo(targetCycle, opts = {}) {
     session.paused = true;
     const verified = ["position"];
     if (plan.replayRangeNeedsVerification) verified.push("output", "events");
+    if (fullStateComparison.status === "matched") verified.push(...REPLAY_REFERENCE_COMPONENTS);
     return {
       ok: true,
       stop,
@@ -3407,7 +3604,10 @@ async function seekTo(targetCycle, opts = {}) {
         futureCheckpoints,
         browsing: session.browsing,
         verified,
-        note: "restoration replays from the nearest retained preceding checkpoint or pinned reset baseline; breakpoints are suppressed during replay and only reported position/output/events checks were actually compared",
+        fullStateComparison,
+        note: fullStateComparison.status === "matched"
+          ? "replay matched the independent forward reference for full RAM, disk, CPU/CSRs/reservation, engine pending state, published devices, output, and retained events; transient TLB/cache/debugger state is excluded"
+          : "restoration replays from the nearest retained preceding checkpoint or pinned reset baseline; no matching independent forward reference was available, so full-state equivalence is unverified",
       },
     };
   } catch (e) {
@@ -3463,11 +3663,22 @@ function makeRecipe(opts = {}) {
   const target = opts.target !== undefined ? toBig(opts.target) : cpu.cycles;
   if (target < 0n || target > session.furthestCycle)
     throw new Error("invalid recipe target position");
+  if (session.inputEvents.length > 0 && session.inputEvents[0].index !== 0) {
+    throw new Error("recipe export cannot prove input history completeness after input ring eviction");
+  }
   const inputs = [];
   let inputBytes = 0;
   for (const ev of session.inputEvents) {
-    if (ev.time > target) continue;
-    inputs.push({ time: hx(ev.time), byte: ev.byte });
+    const queuedAt = parseBigIntStrict(ev?.queuedAt);
+    const time = parseBigIntStrict(ev?.time);
+    if (queuedAt === null || time === null) {
+      throw new Error("recipe export found invalid recorded input history");
+    }
+    if (queuedAt > target) continue; // queued after target: not part of target state
+    if (time !== queuedAt) {
+      throw new Error("recipe export cannot represent input whose recorded queue time differs from delivery time; avoid future-scheduled input boundaries");
+    }
+    inputs.push({ time: hx(time), byte: ev.byte });
     inputBytes++;
     if (inputBytes > 65536) throw new Error("recipe input too large (limit 65536 bytes)");
   }
@@ -3488,27 +3699,82 @@ function makeRecipe(opts = {}) {
   return recipe;
 }
 
+const MAX_RECIPE_PLAYBACK_CYCLES = 80_000_000_000n; // overall virtual position/work bound (80B cycles); preserves observed real recipe target 0xaab3fd682 (~45.8B)
+const MAX_RECIPE_PLAYBACK_ATTEMPTS = 80_000_000_000n; // cumulative engine-attempt ceiling across segments (matches virtual bound)
+const MAX_RECIPE_PLAYBACK_WALL_MS = 120_000; // realistic wall-clock budget (120s margin under 180s UI caller timeout); stops promptly with actual position
+
+const MAX_RECIPE_POSITION_TEXT = 32; // recipe-local: enough for signed 64-bit hex/decimal; rejects huge numeric strings
+
+function parseRecipePosition(value, label, errors) {
+  if (typeof value === "string" && value.trim().length > MAX_RECIPE_POSITION_TEXT) {
+    errors.push(`invalid ${label}`);
+    return null;
+  }
+  const parsed = parseSeekPosition(value);
+  if (parsed === null) {
+    errors.push(`invalid ${label}`);
+    return null;
+  }
+  if (parsed < 0n) {
+    errors.push(`${label} must not be negative`);
+    return null;
+  }
+  return parsed;
+}
+
 function validateRecipe(recipe) {
   const errors = [];
-  if (!recipe || typeof recipe !== "object") return { valid: false, errors: ["recipe must be an object"] };
+  if (!recipe || typeof recipe !== "object" || Array.isArray(recipe)) {
+    return { valid: false, errors: ["recipe must be an object"] };
+  }
   if (recipe.format !== "xv6-lab-recipe") errors.push("unsupported recipe format");
   if (recipe.version !== 1) errors.push(`unsupported recipe version ${recipe.version}`);
   if (recipe.schemaVersion !== SCHEMA_VERSION) errors.push("recipe schema version mismatch");
   if (recipe.buildId !== session.buildId) errors.push("recipe build identity does not match this build");
-  if (!Array.isArray(recipe.inputs)) errors.push("recipe inputs must be an array");
-  else {
-    if (recipe.inputs.length > 65536) errors.push("recipe input exceeds 65536 bytes");
-    for (const ev of recipe.inputs) {
-      if (typeof ev.byte !== "number" || ev.byte < 0 || ev.byte > 255) { errors.push("invalid input byte"); break; }
-      if (toBig(ev.time) < 0n) { errors.push("invalid input boundary"); break; }
+
+  const machine = recipe.machine;
+  const expectedMachine = { ramBytes: 128 * 1024 * 1024, hart: 0, devices: ["uart0", "plic", "virtio-mmio0", "sstc"] };
+  if (!machine || typeof machine !== "object" || Array.isArray(machine)) {
+    errors.push("recipe machine configuration is missing or invalid");
+  } else {
+    if (machine.ramBytes !== expectedMachine.ramBytes) errors.push("recipe machine RAM does not match this build");
+    if (machine.hart !== expectedMachine.hart) errors.push("recipe machine hart does not match this build");
+    if (!Array.isArray(machine.devices) || machine.devices.length !== expectedMachine.devices.length ||
+        machine.devices.some((d, i) => d !== expectedMachine.devices[i])) {
+      errors.push("recipe machine device set does not match this build");
     }
   }
-  if (!recipe.target || recipe.target.position === undefined) errors.push("missing target position");
-  else {
-    try {
-      const t = toBig(recipe.target.position);
-      if (t < 0n) errors.push("target position must not be negative");
-    } catch { errors.push("invalid target position"); }
+
+  let target = null;
+  if (!recipe.target || typeof recipe.target !== "object" || Array.isArray(recipe.target) || recipe.target.position === undefined) {
+    errors.push("missing target position");
+  } else {
+    target = parseRecipePosition(recipe.target.position, "target position", errors);
+    if (target !== null && target > MAX_RECIPE_PLAYBACK_CYCLES) {
+      errors.push(`target position exceeds playback work bound (${hx(MAX_RECIPE_PLAYBACK_CYCLES)} cycles)`);
+      target = null;
+    }
+  }
+
+  let totalInputBytes = 0;
+  if (!Array.isArray(recipe.inputs)) {
+    errors.push("recipe inputs must be an array");
+  } else if (recipe.inputs.length > 65536) {
+    errors.push("recipe input exceeds 65536 bytes");
+  } else {
+    let prevTime = null;
+    for (let i = 0; i < recipe.inputs.length; i++) {
+      const ev = recipe.inputs[i];
+      if (!ev || typeof ev !== "object" || Array.isArray(ev)) { errors.push(`invalid input event at ${i}`); break; }
+      if (!Number.isInteger(ev.byte) || ev.byte < 0 || ev.byte > 255) { errors.push(`invalid input byte at ${i}`); break; }
+      const t = parseRecipePosition(ev.time, `input boundary at ${i}`, errors);
+      if (t === null) break;
+      if (prevTime !== null && t < prevTime) { errors.push(`input boundaries are not ordered at ${i}`); break; }
+      if (target !== null && t > target) { errors.push(`input boundary at ${i} is after target position`); break; }
+      prevTime = t;
+      totalInputBytes++;
+      if (totalInputBytes > 65536) { errors.push("recipe input exceeds 65536 bytes"); break; }
+    }
   }
   return { valid: errors.length === 0, errors, buildId: session.buildId };
 }
@@ -3516,9 +3782,22 @@ function validateRecipe(recipe) {
 function recipePreview(recipe) {
   const ok = validateRecipe(recipe);
   const inputs = Array.isArray(recipe?.inputs) ? recipe.inputs : [];
+  if (inputs.length > 65536) {
+    return {
+      valid: false,
+      errors: ok.errors.includes("recipe input exceeds 65536 bytes") ? ok.errors : [...ok.errors, "recipe input exceeds 65536 bytes"],
+      previewText: "",
+      inputCount: inputs.length,
+      target: recipe?.target?.position ?? null,
+      buildId: recipe?.buildId ?? null,
+      executesAutomatically: false,
+    };
+  }
   const previewBytes = [];
-  for (const ev of inputs.slice(0, 65536)) {
-    if (Number.isInteger(ev.byte) && ev.byte >= 0 && ev.byte <= 255) previewBytes.push(ev.byte);
+  for (const ev of inputs) {
+    if (ev && typeof ev === "object" && !Array.isArray(ev) && Number.isInteger(ev.byte) && ev.byte >= 0 && ev.byte <= 255) {
+      previewBytes.push(ev.byte);
+    }
   }
   return {
     valid: ok.valid, errors: ok.errors,
@@ -3757,6 +4036,10 @@ const handlers = {
     if (kind === "filesystem" || kind === "files") return await inspectFilesystem(opts);
     if (kind === "events") return publicEvents({ sinceSeq: opts.sinceSeq ?? null, beforeSeq: opts.beforeSeq ?? null, limit: opts.limit ?? 500, eventKind: opts.eventKind ?? null });
     if (kind === "checkpoints") return checkpointInfo();
+    if (kind === "replay_reference") {
+      if (opts.action !== "capture") throw new Error("replay_reference supports only action=capture");
+      return captureReplayReference();
+    }
     if (kind === "output") {
       return { readOnly: true, bytesHex: hexBytes(outputBytes()), length: session.outputLen, position: positionObject(readCpu()), note: "raw UART output bytes, separate from terminal formatting" };
     }
@@ -3922,35 +4205,188 @@ async function runEngineBase(opts) {
   return await runEngine(opts);
 }
 
+function parseRecipePositionValue(value) {
+  if (typeof value === "string" && value.trim().length > MAX_RECIPE_POSITION_TEXT) return null;
+  return parseSeekPosition(value);
+}
+
 async function playRecipe(recipe) {
-  // Reset to a clean machine with a new generation, then replay inputs by
-  // boundary and run to target.  Explicit confirmation was checked above.
-  const resetRes = await handlers.reset({ confirmed: true });
-  const inputs = recipe.inputs || [];
-  const target = toBig(recipe.target.position);
-  // Group inputs by boundary and feed them before running that segment.
-  // Because the recipe records boundary ticks, we run until the next input
-  // boundary, queue bytes, then continue to the target.
-  let idx = 0;
-  let guard = 0;
-  while (idx < inputs.length) {
-    const t = toBig(inputs[idx].time);
-    const cpu = readCpu();
-    if (t > cpu.cycles) {
-      if (t > target) break;
-      await runEngineBase({ budget: t - cpu.cycles });
-      if (readCpu().cycles < t) break;
-    }
-    while (idx < inputs.length && toBig(inputs[idx].time) <= readCpu().cycles) {
-      const bytes = [];
-      while (idx < inputs.length && toBig(inputs[idx].time) <= readCpu().cycles) { bytes.push(inputs[idx].byte); idx++; }
-      queueInput({ bytesHex: hexBytes(Uint8Array.from(bytes)) });
-    }
-    if (++guard > 10000) break;
+  const validation = validateRecipe(recipe);
+  if (!validation.valid) {
+    throw new Error("invalid recipe: " + validation.errors.join("; "));
   }
+  const inputs = Array.isArray(recipe.inputs) ? recipe.inputs : [];
+  const target = parseRecipePositionValue(recipe.target.position);
+  if (target === null || target < 0n) throw new Error("invalid recipe: invalid target position");
+  if (target > MAX_RECIPE_PLAYBACK_CYCLES) {
+    throw new Error(`invalid recipe: target position exceeds playback work bound (${hx(MAX_RECIPE_PLAYBACK_CYCLES)} cycles)`);
+  }
+
+  // Reset only after validation so malformed/foreign/invalid recipes do not mutate state.
+  await handlers.reset({ confirmed: true });
+
+  let playbackWork = 0n;
+  let playbackAttempts = 0n;
+  const playbackDeadline = Date.now() + MAX_RECIPE_PLAYBACK_WALL_MS;
+  const runTo = async (goal, label) => {
+    while (true) {
+      const cpu = readCpu();
+      if (cpu.cycles === goal) return { ok: true, cpu };
+      if (cpu.cycles > goal) {
+        return {
+          ok: false,
+          error: {
+            code: "recipe_playback_failed",
+            component: "position",
+            detail: `${label} overshot target boundary ${hx(goal)}; actual position is ${hx(cpu.cycles)} (idle skip or execution jumped past boundary)`,
+            position: positionObject(cpu),
+            target: hx(target),
+          },
+        };
+      }
+      const remainingCycles = goal - cpu.cycles;
+      if (playbackWork + remainingCycles > MAX_RECIPE_PLAYBACK_CYCLES) {
+        return {
+          ok: false,
+          error: {
+            code: "recipe_playback_failed",
+            component: "position",
+            detail: `${label} exceeds playback work bound (${hx(MAX_RECIPE_PLAYBACK_CYCLES)} cycles total); actual position is ${hx(cpu.cycles)}`,
+            position: positionObject(cpu),
+            target: hx(target),
+          },
+        };
+      }
+      const remainingMs = playbackDeadline - Date.now();
+      if (remainingMs <= 0) {
+        return {
+          ok: false,
+          error: {
+            code: "recipe_playback_failed",
+            component: "engine",
+            detail: `${label} exceeded wall-clock budget (${MAX_RECIPE_PLAYBACK_WALL_MS}ms); actual position is ${hx(cpu.cycles)}`,
+            position: positionObject(cpu),
+            target: hx(target),
+          },
+        };
+      }
+      const remainingAttemptsBudget = MAX_RECIPE_PLAYBACK_ATTEMPTS - playbackAttempts;
+      if (remainingAttemptsBudget <= 0n) {
+        return {
+          ok: false,
+          error: {
+            code: "recipe_playback_failed",
+            component: "engine",
+            detail: `${label} exceeded cumulative engine-attempt budget (${hx(MAX_RECIPE_PLAYBACK_ATTEMPTS)} attempts); actual position is ${hx(cpu.cycles)}`,
+            position: positionObject(cpu),
+            target: hx(target),
+          },
+        };
+      }
+      const attemptBudget = remainingCycles < remainingAttemptsBudget ? remainingCycles : remainingAttemptsBudget;
+      // Attempt budget uses cycle delta; actual stop condition is untilCycle.
+      const stop = await runEngineBase({ budget: attemptBudget, untilCycle: goal, deadlineMs: remainingMs });
+      const afterCpu = readCpu();
+      const progressed = afterCpu.cycles > cpu.cycles ? afterCpu.cycles - cpu.cycles : 0n;
+      playbackWork += progressed;
+      const attemptsDelta = afterCpu.attempts > cpu.attempts ? afterCpu.attempts - cpu.attempts : 0n;
+      playbackAttempts += attemptsDelta;
+      const after = readCpu();
+      if (after.cycles === goal) return { ok: true, cpu: after, stop };
+      if (after.cycles > goal) {
+        return {
+          ok: false,
+          error: {
+            code: "recipe_playback_failed",
+            component: "position",
+            detail: `${label} overshot target boundary ${hx(goal)}; actual position is ${hx(after.cycles)}`,
+            position: positionObject(after),
+            target: hx(target),
+            stop,
+          },
+        };
+      }
+      const reason = stop?.reason;
+      if (reason !== "budget" && reason !== "idle") {
+        return {
+          ok: false,
+          error: {
+            code: "recipe_playback_failed",
+            component: "engine",
+            detail: `${label} stopped before ${hx(goal)} (${reason}) at ${hx(after.cycles)}`,
+            position: positionObject(after),
+            target: hx(target),
+            stop,
+          },
+        };
+      }
+      // Budget exhausted or idle stop without reaching the cycle target: fail boundedly.
+      return {
+        ok: false,
+        error: {
+          code: "recipe_playback_failed",
+          component: "engine",
+          detail: `${label} did not reach ${hx(goal)}; stopped at ${hx(after.cycles)} (${reason})`,
+          position: positionObject(after),
+          target: hx(target),
+          stop,
+        },
+      };
+    }
+  };
+
+  let idx = 0;
+  while (idx < inputs.length) {
+    const t = parseRecipePositionValue(inputs[idx].time);
+    if (t === null) {
+      return { ok: false, error: { code: "recipe_playback_failed", component: "input", detail: `invalid input boundary at ${idx}`, position: positionObject(readCpu()), target: hx(target) } };
+    }
+    if (t > target) break;
+    const reached = await runTo(t, "recipe playback");
+    if (!reached.ok) return reached;
+    while (idx < inputs.length) {
+      const nextT = parseRecipePositionValue(inputs[idx].time);
+      if (nextT === null || nextT !== t) break;
+      const bytes = [];
+      while (idx < inputs.length) {
+        const sameT = parseRecipePositionValue(inputs[idx].time);
+        if (sameT !== t) break;
+        bytes.push(inputs[idx].byte);
+        idx++;
+      }
+      try {
+        queueInput({ bytesHex: hexBytes(Uint8Array.from(bytes)), boundary: t });
+      } catch (e) {
+        return {
+          ok: false,
+          error: {
+            code: "recipe_playback_failed",
+            component: "input",
+            detail: `could not queue recorded input at ${hx(t)}: ${String(e instanceof Error ? e.message : e)}`,
+            position: positionObject(readCpu()),
+            target: hx(target),
+          },
+        };
+      }
+    }
+  }
+
+  const finalRun = await runTo(target, "recipe playback");
+  if (!finalRun.ok) return finalRun;
   const cpu = readCpu();
-  if (cpu.cycles < target) await runEngineBase({ budget: target - cpu.cycles });
-  return { played: true, position: positionObject(readCpu()), target: hx(target), generation: session.generation };
+  if (cpu.cycles !== target) {
+    return {
+      ok: false,
+      error: {
+        code: "recipe_playback_failed",
+        component: "position",
+        detail: `recipe playback ended at ${hx(cpu.cycles)} instead of target ${hx(target)}`,
+        position: positionObject(cpu),
+        target: hx(target),
+      },
+    };
+  }
+  return { ok: true, played: true, position: positionObject(cpu), target: hx(target), generation: session.generation };
 }
 
 // ------------------------------------------------------------------ message pump
