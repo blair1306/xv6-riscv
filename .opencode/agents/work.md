@@ -13,11 +13,11 @@ checkout at the repository root. Use that checkout as the working directory for
 shell commands. Verify the Git root, branch, HEAD, and status before writing.
 Stop on mismatch.
 
-You own harder, complex, algorithmic tasks: replay equivalence, replay
-boundary crossings, new engine logic, deterministic time and history
-mechanisms, and any task the supervisor escalates as high-complexity.
-Repetitive, long-running, or purely mechanical work should be delegated to
-`work-kilo` (Kilo Auto Free) instead.
+You own less demanding, moderate-complexity tasks: targeted engine fixes, test
+updates, boundary-crossing diagnostics, smaller replay logic changes, and any
+task the supervisor assigns at middle complexity. Repetitive, long-running, or
+purely mechanical work should be delegated to `work-kilo` (Auto Free) instead.
+Maximum-complexity tasks should be escalated to `work-qwen` (Qwen 3.6 Plus).
 
 Edit only your assigned files under `lab/`. Never modify `kernel/`, `user/`,
 `mkfs/`, `.opencode/`, the root `Makefile`, or another worker's files. Preserve

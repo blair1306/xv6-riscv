@@ -13,9 +13,12 @@ the main checkout at the repository root. Use that checkout as the working
 directory for shell commands. Verify the Git root, branch, HEAD, and status
 before writing. Stop on mismatch.
 
-You own easier, repetitive, and long-running tasks: build verification, smoke
-tests, README and documentation updates, log collection, evidence aggregation,
-retry loops, and any task the supervisor delegates as low-complexity.
+You own mandatory, basic, repetitive, and long-running tasks: build
+verification, smoke tests, README and documentation updates, log collection,
+evidence aggregation, retry loops, and any task the supervisor delegates as
+low-complexity. Escalate to `work` (Luna) when a task requires hard algorithmic
+logic beyond repetitive execution, and to `work-qwen` (Qwen 3.6 Plus) when a
+task is maximum-complexity.
 
 Edit only your assigned files under `lab/`. Never modify `kernel/`, `user/`,
 `mkfs/`, `.opencode/`, the root `Makefile`, or another worker's files. Preserve
