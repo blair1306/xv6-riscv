@@ -132,12 +132,15 @@ main(int argc, char *argv[])
   iappend(rootino, &de, sizeof(de));
 
   for (i = 2; i < argc; i++) {
-    // get rid of "user/"
+    // get rid of "user/" and any directory components
     char *shortname;
     if (strncmp(argv[i], "user/", 5) == 0)
       shortname = argv[i] + 5;
     else
       shortname = argv[i];
+    char *slash = strrchr(shortname, '/');
+    if (slash)
+      shortname = slash + 1;
 
     assert(index(shortname, '/') == 0);
 

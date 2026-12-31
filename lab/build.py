@@ -48,19 +48,12 @@ def sha256_file(p: Path) -> str:
     return metadata.sha256_file(p)
 
 
-def copy_git_tree(dst: Path):
-    """Copy tracked upstream files only into a disposable tree."""
+def collect_source_files() -> list[Path]:
+    """List tracked upstream source files (excluding lab/ and SPEC.md)."""
     out = run(["git", "ls-files", "-z"], cwd=REPO).stdout
     files = [f for f in out.split("\0") if f]
-    for rel in files:
-        if rel.startswith("lab/") or rel == "SPEC.md":
-            continue
-        src = REPO / rel
-        if not src.exists():
-            continue
-        target = dst / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, target)
+    return [REPO / rel for rel in files
+            if not rel.startswith("lab/") and rel != "SPEC.md" and (REPO / rel).exists()]
 
 
 def tool_version(cmd):
@@ -235,22 +228,21 @@ def main():
     args = ap.parse_args()
 
     tmp = Path(tempfile.mkdtemp(prefix="xv6-lab-build-", dir="/tmp/opencode"))
-    print(f"[build] disposable tree: {tmp}")
+    print(f"[build] build dir: {tmp}  (source tree: {REPO})")
     try:
-        copy_git_tree(tmp)
-        # Record clean upstream digest before building.
+        # Record clean upstream digest before building (from source tree, not build dir).
         upstream_files = []
-        for p in tmp.rglob("*"):
-            if p.is_file():
-                upstream_files.append((str(p.relative_to(tmp)), sha256_file(p)))
+        for p in collect_source_files():
+            upstream_files.append((str(p.relative_to(REPO)), sha256_file(p)))
         upstream_files.sort()
         upstream_digest = hashlib.sha256(
             "\n".join(f"{h}  {f}" for f, h in upstream_files).encode()
         ).hexdigest()
 
-        make_cmd = ["make", "-j4", "CPUS=1", "kernel/kernel", "fs.img"]
+        # Out-of-tree build: all artifacts go into tmp, source tree stays clean.
+        make_cmd = ["make", "-j4", "CPUS=1", f"O={tmp}"]
         t0 = time.time()
-        make_out = run(make_cmd, cwd=tmp).stdout
+        make_out = run(make_cmd, cwd=REPO).stdout
         build_seconds = time.time() - t0
         print(f"[build] guest build completed in {build_seconds:.1f}s")
 
@@ -271,7 +263,7 @@ def main():
         user_elfs = {k: v for k, v in user_elfs.items() if v.read_bytes()[:4] == b"\x7fELF"}
         print(f"[build] user executables: {', '.join(sorted(user_elfs))}")
 
-        sources = metadata.collect_sources(tmp)
+        sources = metadata.collect_sources(REPO)
         # Ensure generated usys.S is captured as source text.
         if (tmp / "user" / "usys.S").exists():
             sources["user/usys.S"] = (tmp / "user" / "usys.S").read_text(errors="replace")
@@ -298,12 +290,12 @@ def main():
 
         # Add any source files referenced by line tables but not collected.
         for f in kernel_meta.get("line_files", []):
-            if f not in sources and (tmp / f).exists():
-                sources[f] = (tmp / f).read_text(errors="replace")
+            if f not in sources and (REPO / f).exists():
+                sources[f] = (REPO / f).read_text(errors="replace")
         for m in user_meta.values():
             for f in m.get("line_files", []):
-                if f not in sources and (tmp / f).exists():
-                    sources[f] = (tmp / f).read_text(errors="replace")
+                if f not in sources and (REPO / f).exists():
+                    sources[f] = (REPO / f).read_text(errors="replace")
 
         assets = LAB / "public" / "assets"
         artifacts = LAB / "build" / "artifacts"

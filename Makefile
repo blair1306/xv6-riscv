@@ -1,38 +1,52 @@
 K=kernel
 U=user
 
+# Out-of-tree build directory. Set O=/tmp/... to build outside the source tree.
+# Defaults to . (in-tree) for backwards compatibility.
+ifeq ($(O),)
+O = .
+endif
+srctree := $(CURDIR)
+objtree := $(O)
+
+# Default target: build everything out of tree.
+all: $(O)/kernel/kernel $(O)/fs.img
+
+# Ensure output directories exist.
+$(shell mkdir -p $(objtree)/kernel $(objtree)/user $(objtree)/mkfs)
+
 OBJS = \
-  $K/entry.o \
-  $K/start.o \
-  $K/console.o \
-  $K/printk.o \
-  $K/uart.o \
-  $K/kalloc.o \
-  $K/spinlock.o \
-  $K/string.o \
-  $K/main.o \
-  $K/vm.o \
-  $K/proc.o \
-  $K/swtch.o \
-  $K/trampoline.o \
-  $K/trap.o \
-  $K/syscall.o \
-  $K/sysproc.o \
-  $K/bio.o \
-  $K/fs.o \
-  $K/log.o \
-  $K/sleeplock.o \
-  $K/file.o \
-  $K/pipe.o \
-  $K/exec.o \
-  $K/sysfile.o \
-  $K/kernelvec.o \
-  $K/plic.o \
-  $K/virtio_disk.o
+  $(O)/kernel/entry.o \
+  $(O)/kernel/start.o \
+  $(O)/kernel/console.o \
+  $(O)/kernel/printk.o \
+  $(O)/kernel/uart.o \
+  $(O)/kernel/kalloc.o \
+  $(O)/kernel/spinlock.o \
+  $(O)/kernel/string.o \
+  $(O)/kernel/main.o \
+  $(O)/kernel/vm.o \
+  $(O)/kernel/proc.o \
+  $(O)/kernel/swtch.o \
+  $(O)/kernel/trampoline.o \
+  $(O)/kernel/trap.o \
+  $(O)/kernel/syscall.o \
+  $(O)/kernel/sysproc.o \
+  $(O)/kernel/bio.o \
+  $(O)/kernel/fs.o \
+  $(O)/kernel/log.o \
+  $(O)/kernel/sleeplock.o \
+  $(O)/kernel/file.o \
+  $(O)/kernel/pipe.o \
+  $(O)/kernel/exec.o \
+  $(O)/kernel/sysfile.o \
+  $(O)/kernel/kernelvec.o \
+  $(O)/kernel/plic.o \
+  $(O)/kernel/virtio_disk.o
 
 # riscv64-unknown-elf- or riscv64-linux-gnu-
 # perhaps in /opt/riscv/bin
-#TOOLPREFIX = 
+#TOOLPREFIX =
 
 # Try to infer the correct TOOLPREFIX if not set
 ifndef TOOLPREFIX
@@ -61,7 +75,7 @@ OBJCOPY = $(TOOLPREFIX)objcopy
 OBJDUMP = $(TOOLPREFIX)objdump
 
 # Deterministic builds.
-DETFLAGS = -ffile-prefix-map=$(CURDIR)=.
+DETFLAGS = -ffile-prefix-map=$(srctree)=.
 
 CFLAGS = -Wall -Werror -Wno-unknown-attributes -O -fno-omit-frame-pointer -ggdb -gdwarf-2
 CFLAGS += $(DETFLAGS)
@@ -78,7 +92,7 @@ CFLAGS += -fno-builtin-strchr -fno-builtin-exit -fno-builtin-malloc -fno-builtin
 CFLAGS += -fno-builtin-free
 CFLAGS += -fno-builtin-memcpy -Wno-main
 CFLAGS += -fno-builtin-printf -fno-builtin-fprintf -fno-builtin-vprintf
-CFLAGS += -I.
+CFLAGS += -I$(srctree)
 CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
 
 # Disable PIE when possible (for Ubuntu 16.10 toolchain)
@@ -91,78 +105,91 @@ endif
 
 LDFLAGS = -z max-page-size=4096
 
-$K/kernel: $(OBJS) $K/kernel.ld
-	$(LD) $(LDFLAGS) -T $K/kernel.ld -o $K/kernel $(OBJS) 
-	$(OBJDUMP) -S $K/kernel > $K/kernel.asm
-	$(OBJDUMP) -t $K/kernel | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $K/kernel.sym
+$(O)/kernel/kernel: $(OBJS) $(srctree)/kernel/kernel.ld
+	$(LD) $(LDFLAGS) -L$(O) -T $(srctree)/kernel/kernel.ld -o $@ $(OBJS)
+	$(OBJDUMP) -S $@ > $(O)/kernel/kernel.asm
+	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(O)/kernel/kernel.sym
 
-$K/%.o: $K/%.S
+$(O)/kernel/%.o: $(srctree)/kernel/%.S
+	$(CC) -march=rv64gc -g $(DETFLAGS) -c -o $@ $<
+
+$(O)/kernel/%.o: $(srctree)/kernel/%.c
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(O)/user/%.o: $(srctree)/user/%.c
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(O)/user/%.o: $(srctree)/user/%.S
 	$(CC) -march=rv64gc -g $(DETFLAGS) -c -o $@ $<
 
 tags: $(OBJS)
-	etags kernel/*.S kernel/*.c
+	etags $(srctree)/kernel/*.S $(srctree)/kernel/*.c
 
-ULIB = $U/ulib.o $U/usys.o $U/printf.o $U/umalloc.o
+ULIB = $(O)/user/ulib.o $(O)/user/usys.o $(O)/user/printf.o $(O)/user/umalloc.o
 
-_%: %.o $(ULIB) $U/user.ld
-	$(LD) $(LDFLAGS) -T $U/user.ld -o $@ $< $(ULIB)
-	$(OBJDUMP) -S $@ > $*.asm
-	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $*.sym
+$(O)/user/_%: $(O)/user/%.o $(ULIB) $(srctree)/user/user.ld
+	$(LD) $(LDFLAGS) -T $(srctree)/user/user.ld -o $@ $< $(ULIB)
+	$(OBJDUMP) -S $@ > $(O)/user/$*.asm
+	$(OBJDUMP) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $(O)/user/$*.sym
 
-$U/usys.S : $U/usys.pl
-	perl $U/usys.pl > $U/usys.S
+$(O)/user/usys.S : $(srctree)/user/usys.pl
+	perl $(srctree)/user/usys.pl > $@
 
-$U/usys.o : $U/usys.S
-	$(CC) $(CFLAGS) -c -o $U/usys.o $U/usys.S
+$(O)/user/usys.o : $(O)/user/usys.S
+	$(CC) $(CFLAGS) -c -o $@ $<
 
-$U/_forktest: $U/forktest.o $(ULIB)
+$(O)/user/_forktest: $(O)/user/forktest.o $(ULIB)
 	# forktest has less library code linked in - needs to be small
 	# in order to be able to max out the proc table.
-	$(LD) $(LDFLAGS) -N -e main -Ttext 0 -o $U/_forktest $U/forktest.o $U/ulib.o $U/usys.o
-	$(OBJDUMP) -S $U/_forktest > $U/forktest.asm
+	$(LD) $(LDFLAGS) -N -e main -Ttext 0 -o $@ $(O)/user/forktest.o $(ULIB)
+	$(OBJDUMP) -S $@ > $(O)/user/forktest.asm
 
-mkfs/mkfs: mkfs/mkfs.c $K/fs.h $K/param.h
-	gcc -Wno-unknown-attributes -I. -o mkfs/mkfs mkfs/mkfs.c
+mkfs: $(O)/mkfs/mkfs
+
+$(O)/mkfs/mkfs: $(srctree)/mkfs/mkfs.c $(srctree)/kernel/fs.h $(srctree)/kernel/param.h
+	gcc -Wno-unknown-attributes -I$(srctree) -o $@ $(srctree)/mkfs/mkfs.c
 
 # Prevent deletion of intermediate files, e.g. cat.o, after first build, so
 # that disk image changes after first build are persistent until clean.  More
 # details:
 # http://www.gnu.org/software/make/manual/html_node/Chained-Rules.html
-.PRECIOUS: %.o
+.PRECIOUS: $(O)/%.o
 
 UPROGS=\
-	$U/_cat\
-	$U/_echo\
-	$U/_forktest\
-	$U/_grep\
-	$U/_init\
-	$U/_kill\
-	$U/_ln\
-	$U/_ls\
-	$U/_mkdir\
-	$U/_rm\
-	$U/_sh\
-	$U/_stressfs\
-	$U/_usertests\
-	$U/_grind\
-	$U/_wc\
-	$U/_zombie\
-	$U/_logstress\
-	$U/_forphan\
-	$U/_dorphan\
-	$U/_sync\
+	$(O)/user/_cat\
+	$(O)/user/_echo\
+	$(O)/user/_forktest\
+	$(O)/user/_grep\
+	$(O)/user/_init\
+	$(O)/user/_kill\
+	$(O)/user/_ln\
+	$(O)/user/_ls\
+	$(O)/user/_mkdir\
+	$(O)/user/_rm\
+	$(O)/user/_sh\
+	$(O)/user/_stressfs\
+	$(O)/user/_usertests\
+	$(O)/user/_grind\
+	$(O)/user/_wc\
+	$(O)/user/_zombie\
+	$(O)/user/_logstress\
+	$(O)/user/_forphan\
+	$(O)/user/_dorphan\
+	$(O)/user/_sync\
 
-fs.img: mkfs/mkfs README $(UPROGS)
-	mkfs/mkfs fs.img README $(UPROGS)
+$(O)/fs.img: $(O)/mkfs/mkfs $(srctree)/README $(UPROGS)
+	$(O)/mkfs/mkfs $@ $(srctree)/README $(UPROGS)
 
--include kernel/*.d user/*.d
+-include $(O)/kernel/*.d $(O)/user/*.d
 
 clean: 
 	rm -f *.tex *.dvi *.idx *.aux *.log *.ind *.ilg \
-	*/*.o */*.d */*.asm */*.sym \
-	$K/kernel fs.img \
-	mkfs/mkfs .gdbinit \
-        $U/usys.S \
+	$(O)/kernel/*.o $(O)/kernel/*.d $(O)/kernel/*.asm $(O)/kernel/*.sym \
+	$(O)/user/*.o $(O)/user/*.d $(O)/user/*.asm $(O)/user/*.sym \
+	$(O)/mkfs/*.o $(O)/mkfs/*.d \
+	$(O)/kernel/kernel $(O)/fs.img \
+	$(O)/mkfs/mkfs $(O)/.gdbinit \
+        $(O)/user/usys.S \
 	$(UPROGS)
 
 # try to generate a unique GDB port
@@ -175,18 +202,18 @@ ifndef CPUS
 CPUS := 3
 endif
 
-QEMUOPTS = -machine virt -bios none -kernel $K/kernel -m 128M -smp $(CPUS) -nographic
+QEMUOPTS = -machine virt -bios none -kernel $(O)/kernel/kernel -m 128M -smp $(CPUS) -nographic
 QEMUOPTS += -global virtio-mmio.force-legacy=false
-QEMUOPTS += -drive file=fs.img,if=none,format=raw,id=x0
+QEMUOPTS += -drive file=$(O)/fs.img,if=none,format=raw,id=x0
 QEMUOPTS += -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
 
-qemu: check-qemu-version $K/kernel fs.img
+qemu: check-qemu-version $(O)/kernel/kernel $(O)/fs.img
 	$(QEMU) $(QEMUOPTS)
 
-.gdbinit: .gdbinit.tmpl-riscv
+$(O)/.gdbinit: $(srctree)/.gdbinit.tmpl-riscv
 	sed "s/:1234/:$(GDBPORT)/" < $^ > $@
 
-qemu-gdb: $K/kernel .gdbinit fs.img
+qemu-gdb: $(O)/kernel/kernel $(O)/.gdbinit $(O)/fs.img
 	@echo "*** Now run 'gdb' in another window." 1>&2
 	$(QEMU) $(QEMUOPTS) -S $(QEMUGDB)
 
@@ -202,4 +229,4 @@ check-qemu-version:
 
 .PHONY: fmt
 fmt:
-	clang-format -i $(wildcard kernel/*.[ch] user/*.[ch] mkfs/*.c)
+	clang-format -i $(wildcard $(srctree)/kernel/*.[ch] $(srctree)/user/*.[ch] $(srctree)/mkfs/*.c)
