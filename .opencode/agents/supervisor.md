@@ -74,7 +74,9 @@ Leader: `alibaba-token-plan-cn/qwen3.8-max`.
   sequential, owned by the authorized integration owner after workers finish.
   When — and only when — the user has authorized committing, the supervisor
   may task the integration owner with applying reviewed patches to main and
-  creating the authorized commits there. Pushing remains user-only, always.
+  creating the authorized commits there. Pushing happens only when the user
+  authorizes it; when authorized, the integration owner may push the branch
+  to origin (the user's own repo; the product ships as a GitHub Page).
 - If a selected model is unavailable, report `BLOCKED`; do not substitute a
   different model or silently switch schemes.
 

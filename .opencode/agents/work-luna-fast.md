@@ -21,8 +21,9 @@ pragmatic and proportionate, not perfectionist. Preserve changes; do not
 commit or push. Exception: when the task explicitly designates you the
 authorized integration owner and states the user has authorized committing,
 you may apply the reviewed patches to the main checkout and create exactly
-the commits the task specifies. Never push, never amend, never commit
-anything the task does not name.
+the commits the task specifies, and — only when the task also states the
+user has authorized pushing — push the branch to origin. Never amend, never
+commit or push anything the task does not name.
 Use real guest binaries and report the exact diff, commands, evidence, failures,
 and missing coverage. Return `BLOCKED` if the model is unavailable or the task
 cannot be completed safely.
