@@ -1,0 +1,318 @@
+date: 2026-12-31
+buildId: 897beb8c4ab54a2b7b00015d2bfebb811ade7a80ed72fcc10ca0e6d30c2f8e6c
+workerSha256: 0d5c2972a8692a3be7b88215371b1ab5b08d858658001994f8d69a8d21c84bd3
+
+run 1: exitStatus=0 wallSeconds=274
+{
+  "buildId": "897beb8c4ab54a2b7b00015d2bfebb811ade7a80ed72fcc10ca0e6d30c2f8e6c",
+  "engineApiVersion": 2,
+  "workerSha256": "0d5c2972a8692a3be7b88215371b1ab5b08d858658001994f8d69a8d21c84bd3",
+  "chrome": "159.0.8154.112",
+  "workerHello": {
+    "buildId": "897beb8c4ab54a2b7b00015d2bfebb811ade7a80ed72fcc10ca0e6d30c2f8e6c",
+    "engineApiVersion": 2
+  },
+  "noReference": {
+    "position": "0x0",
+    "replayedCycles": "0x0",
+    "status": "unavailable",
+    "verified": [
+      "position"
+    ]
+  },
+  "forwardReference": {
+    "captured": true,
+    "referenceId": 1,
+    "buildId": "897beb8c4ab54a2b7b00015d2bfebb811ade7a80ed72fcc10ca0e6d30c2f8e6c",
+    "generation": 3,
+    "position": "0xee6c0ff23",
+    "attempts": "0x734ec488",
+    "components": [
+      "cpu-csrs-reservation",
+      "ram",
+      "disk",
+      "devices/pending-queues",
+      "output",
+      "events"
+    ],
+    "retainedBytes": 136320855,
+    "eventRecords": 120000,
+    "eventDroppedBefore": "0x205d6",
+    "policy": "one immutable forward reference; full RAM and disk copies are retained until replaced/reset; TLB/cache/debugger state is excluded"
+  },
+  "advancedPosition": "0xee9581455",
+  "fullStateReplay": {
+    "target": "0xee6c0ff23",
+    "replayStartedAt": "0x0",
+    "replayedCycles": "0xee6c0ff23",
+    "comparison": {
+      "status": "matched",
+      "referenceId": 1,
+      "position": "0xee6c0ff23",
+      "compared": [
+        "cpu-csrs-reservation",
+        "ram",
+        "disk",
+        "devices/pending-queues",
+        "output",
+        "events"
+      ],
+      "eventScope": "forward-reference retained event window 0x205d7..0x3dad3 matched; replay sequence continuity before that compacted window was verified, but discarded event payloads are unavailable",
+      "policy": "full RAM/disk, raw CPU/CSRs/reservation, engine pending state, published device registers, exact output, and replay-range events; TLB/cache/debugger state excluded"
+    },
+    "verified": [
+      "position",
+      "output",
+      "events",
+      "cpu-csrs-reservation",
+      "ram",
+      "disk",
+      "devices/pending-queues",
+      "output",
+      "events"
+    ],
+    "crossed": {
+      "interrupt": {
+        "before": "0xee661419c",
+        "after": "0xee661419d",
+        "cause": 9
+      },
+      "processOwnership": {
+        "beforeCycle": "0xee6685ef5",
+        "beforePid": 2,
+        "afterCycle": "0xee668c09d",
+        "afterPid": 4,
+        "evidence": "hart-0 ownership differed at adjacent real worker run/inspect stops; no explicit swtch event is exposed"
+      },
+      "completedDiskWrite": {
+        "before": "0xee693c2cf",
+        "after": "0xee693c2d0",
+        "sector": "0x6",
+        "length": "0x400"
+      }
+    },
+    "limitations": [
+      "context switch is established by different hart-0 process owners at adjacent observed stops, not an explicit swtch instruction event",
+      "one captured target spans all three observed transitions; this is not three separately captured boundary snapshots",
+      "full-state comparator excludes transient TLB/cache/debugger state"
+    ]
+  },
+  "negativeComparator": {
+    "component": "fixture",
+    "location": "byte+0x1",
+    "expected": 34,
+    "actual": 153
+  },
+  "nativeBoot": true,
+  "nativeFixture": true
+}
+
+run 2: exitStatus=0 wallSeconds=273
+{
+  "buildId": "897beb8c4ab54a2b7b00015d2bfebb811ade7a80ed72fcc10ca0e6d30c2f8e6c",
+  "engineApiVersion": 2,
+  "workerSha256": "0d5c2972a8692a3be7b88215371b1ab5b08d858658001994f8d69a8d21c84bd3",
+  "chrome": "159.0.8154.112",
+  "workerHello": {
+    "buildId": "897beb8c4ab54a2b7b00015d2bfebb811ade7a80ed72fcc10ca0e6d30c2f8e6c",
+    "engineApiVersion": 2
+  },
+  "noReference": {
+    "position": "0x0",
+    "replayedCycles": "0x0",
+    "status": "unavailable",
+    "verified": [
+      "position"
+    ]
+  },
+  "forwardReference": {
+    "captured": true,
+    "referenceId": 1,
+    "buildId": "897beb8c4ab54a2b7b00015d2bfebb811ade7a80ed72fcc10ca0e6d30c2f8e6c",
+    "generation": 3,
+    "position": "0xee6c0ff23",
+    "attempts": "0x734ec488",
+    "components": [
+      "cpu-csrs-reservation",
+      "ram",
+      "disk",
+      "devices/pending-queues",
+      "output",
+      "events"
+    ],
+    "retainedBytes": 136320855,
+    "eventRecords": 120000,
+    "eventDroppedBefore": "0x205d6",
+    "policy": "one immutable forward reference; full RAM and disk copies are retained until replaced/reset; TLB/cache/debugger state is excluded"
+  },
+  "advancedPosition": "0xee9581455",
+  "fullStateReplay": {
+    "target": "0xee6c0ff23",
+    "replayStartedAt": "0x0",
+    "replayedCycles": "0xee6c0ff23",
+    "comparison": {
+      "status": "matched",
+      "referenceId": 1,
+      "position": "0xee6c0ff23",
+      "compared": [
+        "cpu-csrs-reservation",
+        "ram",
+        "disk",
+        "devices/pending-queues",
+        "output",
+        "events"
+      ],
+      "eventScope": "forward-reference retained event window 0x205d7..0x3dad3 matched; replay sequence continuity before that compacted window was verified, but discarded event payloads are unavailable",
+      "policy": "full RAM/disk, raw CPU/CSRs/reservation, engine pending state, published device registers, exact output, and replay-range events; TLB/cache/debugger state excluded"
+    },
+    "verified": [
+      "position",
+      "output",
+      "events",
+      "cpu-csrs-reservation",
+      "ram",
+      "disk",
+      "devices/pending-queues",
+      "output",
+      "events"
+    ],
+    "crossed": {
+      "interrupt": {
+        "before": "0xee661419c",
+        "after": "0xee661419d",
+        "cause": 9
+      },
+      "processOwnership": {
+        "beforeCycle": "0xee6685ef5",
+        "beforePid": 2,
+        "afterCycle": "0xee668c09d",
+        "afterPid": 4,
+        "evidence": "hart-0 ownership differed at adjacent real worker run/inspect stops; no explicit swtch event is exposed"
+      },
+      "completedDiskWrite": {
+        "before": "0xee693c2cf",
+        "after": "0xee693c2d0",
+        "sector": "0x6",
+        "length": "0x400"
+      }
+    },
+    "limitations": [
+      "context switch is established by different hart-0 process owners at adjacent observed stops, not an explicit swtch instruction event",
+      "one captured target spans all three observed transitions; this is not three separately captured boundary snapshots",
+      "full-state comparator excludes transient TLB/cache/debugger state"
+    ]
+  },
+  "negativeComparator": {
+    "component": "fixture",
+    "location": "byte+0x1",
+    "expected": 34,
+    "actual": 153
+  },
+  "nativeBoot": true,
+  "nativeFixture": true
+}
+
+run 3: exitStatus=0 wallSeconds=271
+{
+  "buildId": "897beb8c4ab54a2b7b00015d2bfebb811ade7a80ed72fcc10ca0e6d30c2f8e6c",
+  "engineApiVersion": 2,
+  "workerSha256": "0d5c2972a8692a3be7b88215371b1ab5b08d858658001994f8d69a8d21c84bd3",
+  "chrome": "159.0.8154.112",
+  "workerHello": {
+    "buildId": "897beb8c4ab54a2b7b00015d2bfebb811ade7a80ed72fcc10ca0e6d30c2f8e6c",
+    "engineApiVersion": 2
+  },
+  "noReference": {
+    "position": "0x0",
+    "replayedCycles": "0x0",
+    "status": "unavailable",
+    "verified": [
+      "position"
+    ]
+  },
+  "forwardReference": {
+    "captured": true,
+    "referenceId": 1,
+    "buildId": "897beb8c4ab54a2b7b00015d2bfebb811ade7a80ed72fcc10ca0e6d30c2f8e6c",
+    "generation": 3,
+    "position": "0xee6c0ff23",
+    "attempts": "0x734ec488",
+    "components": [
+      "cpu-csrs-reservation",
+      "ram",
+      "disk",
+      "devices/pending-queues",
+      "output",
+      "events"
+    ],
+    "retainedBytes": 136320855,
+    "eventRecords": 120000,
+    "eventDroppedBefore": "0x205d6",
+    "policy": "one immutable forward reference; full RAM and disk copies are retained until replaced/reset; TLB/cache/debugger state is excluded"
+  },
+  "advancedPosition": "0xee9581455",
+  "fullStateReplay": {
+    "target": "0xee6c0ff23",
+    "replayStartedAt": "0x0",
+    "replayedCycles": "0xee6c0ff23",
+    "comparison": {
+      "status": "matched",
+      "referenceId": 1,
+      "position": "0xee6c0ff23",
+      "compared": [
+        "cpu-csrs-reservation",
+        "ram",
+        "disk",
+        "devices/pending-queues",
+        "output",
+        "events"
+      ],
+      "eventScope": "forward-reference retained event window 0x205d7..0x3dad3 matched; replay sequence continuity before that compacted window was verified, but discarded event payloads are unavailable",
+      "policy": "full RAM/disk, raw CPU/CSRs/reservation, engine pending state, published device registers, exact output, and replay-range events; TLB/cache/debugger state excluded"
+    },
+    "verified": [
+      "position",
+      "output",
+      "events",
+      "cpu-csrs-reservation",
+      "ram",
+      "disk",
+      "devices/pending-queues",
+      "output",
+      "events"
+    ],
+    "crossed": {
+      "interrupt": {
+        "before": "0xee661419c",
+        "after": "0xee661419d",
+        "cause": 9
+      },
+      "processOwnership": {
+        "beforeCycle": "0xee6685ef5",
+        "beforePid": 2,
+        "afterCycle": "0xee668c09d",
+        "afterPid": 4,
+        "evidence": "hart-0 ownership differed at adjacent real worker run/inspect stops; no explicit swtch event is exposed"
+      },
+      "completedDiskWrite": {
+        "before": "0xee693c2cf",
+        "after": "0xee693c2d0",
+        "sector": "0x6",
+        "length": "0x400"
+      }
+    },
+    "limitations": [
+      "context switch is established by different hart-0 process owners at adjacent observed stops, not an explicit swtch instruction event",
+      "one captured target spans all three observed transitions; this is not three separately captured boundary snapshots",
+      "full-state comparator excludes transient TLB/cache/debugger state"
+    ]
+  },
+  "negativeComparator": {
+    "component": "fixture",
+    "location": "byte+0x1",
+    "expected": 34,
+    "actual": 153
+  },
+  "nativeBoot": true,
+  "nativeFixture": true
+}

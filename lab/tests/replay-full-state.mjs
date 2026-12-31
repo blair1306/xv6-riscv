@@ -72,13 +72,22 @@ try {
         window.__fullStateWorker = this;
         this.addEventListener("message", ({ data }) => {
           if (data?.type === "reply" && data.requestId) {
-            window.__fullStateTrace.replies.push(data);
+            const request = window.__fullStateTrace.requests.find((r) => r.requestId === data.requestId);
+            if (request?.type === "hello" && window.__fullStateHello === undefined) {
+              window.__fullStateHello = data;
+            } else {
+              window.__fullStateTrace.replies.push({
+                requestId: data.requestId, ok: data.ok, error: data.error || null,
+              });
+            }
           }
         });
         this.addEventListener("error", (event) => window.__fullStateTrace.errors.push(event.message));
       }
       postMessage(message, ...rest) {
-        if (message?.type) window.__fullStateTrace.requests.push(message);
+        if (message?.type) window.__fullStateTrace.requests.push({
+          type: message.type, requestId: message.requestId,
+        });
         return super.postMessage(message, ...rest);
       }
     };
@@ -86,8 +95,7 @@ try {
   await page.goto(`http://127.0.0.1:${server.address().port}/`, { waitUntil: "load", timeout: timeoutMs });
   await page.waitForFunction(() => document.querySelector("#buildLabel")?.textContent.includes("build "), null, { timeout: timeoutMs });
   const hello = await page.evaluate(() => {
-    const request = window.__fullStateTrace.requests.find((r) => r.type === "hello");
-    return window.__fullStateTrace.replies.find((r) => r.requestId === request?.requestId);
+    return window.__fullStateHello;
   });
   assert.equal(hello?.ok, true, "real UI worker hello failed");
   assert.equal(hello.buildId, manifest.buildId, "worker hello build ID differs from generated manifest");
@@ -132,9 +140,9 @@ try {
   const shellCheckpoint = await request("checkpoint", { create: true });
   assert.equal(shellCheckpoint.ok, true, JSON.stringify(shellCheckpoint.error));
   const replayStart = BigInt(shellCheckpoint.result.cycles);
-  const eventCursorReply = await request("inspect", { kind: "events", limit: 100_000 });
+  const eventCursorReply = await request("inspect", { kind: "events", limit: 1 });
   assert.equal(eventCursorReply.ok, true, JSON.stringify(eventCursorReply.error));
-  const eventCursor = BigInt(eventCursorReply.result.retainedRange.lastSeq || "0x0");
+  let eventCursor = BigInt(eventCursorReply.result.retainedRange.lastSeq || "0x0");
   const processReply = await request("inspect", { kind: "processes" });
   assert.equal(processReply.ok, true, JSON.stringify(processReply.error));
   const initialOwner = processReply.result.active.find((p) => p.ownedByHart0) || null;
@@ -150,6 +158,7 @@ try {
 
   const cycleValue = (value) => BigInt(value);
   const sampled = { interrupt: null, ownership: null, diskWrite: null };
+  const journeyEvents = [];
   let previous = { cycle: replayStart, owner: initialOwner };
   let targetOutput;
   const maxBatches = 6000;
@@ -158,7 +167,9 @@ try {
     assert.equal(ran.ok, true, JSON.stringify(ran.error));
     const [cpuReply, eventsReply, processesNow, outputReply] = await Promise.all([
       request("inspect", { kind: "cpu" }),
-      request("inspect", { kind: "events", limit: 100_000 }),
+      request("inspect", {
+        kind: "events", sinceSeq: `0x${eventCursor.toString(16)}`, limit: 100_000,
+      }),
       request("inspect", { kind: "processes" }),
       request("inspect", { kind: "output" }),
     ]);
@@ -166,7 +177,12 @@ try {
       assert.equal(reply.ok, true, JSON.stringify(reply.error));
     const now = cycleValue(cpuReply.result.position.cycles);
     const owner = processesNow.result.active.find((p) => p.ownedByHart0);
-    const events = eventsReply.result.events.filter((event) => BigInt(event.seq) > eventCursor);
+    assert(BigInt(eventsReply.result.retainedRange.droppedBefore) <= eventCursor,
+      "event history dropped unseen events (compaction outran incremental fetch)");
+    journeyEvents.push(...eventsReply.result.events);
+    if (eventsReply.result.events.length)
+      eventCursor = BigInt(eventsReply.result.events.at(-1).seq);
+    const events = journeyEvents;
     const inChunk = (event) => BigInt(event.after) > previous.cycle && BigInt(event.after) <= now;
 
     if (!sampled.interrupt) {
@@ -296,7 +312,11 @@ try {
       verified: restored.result.restored.verified,
       crossed: {
         interrupt: { before: sampled.interrupt.before, after: sampled.interrupt.after, cause: sampled.interrupt.code },
-        processOwnership: sampled.ownership,
+        processOwnership: {
+          ...sampled.ownership,
+          beforeCycle: `0x${sampled.ownership.beforeCycle.toString(16)}`,
+          afterCycle: `0x${sampled.ownership.afterCycle.toString(16)}`,
+        },
         completedDiskWrite: {
           before: sampled.diskWrite.completed.before,
           after: sampled.diskWrite.completed.after,
@@ -314,8 +334,9 @@ try {
     nativeBoot: manifest.nativeBoot.passed,
     nativeFixture: manifest.nativeFixture.passed,
   };
+  const summaryJson = JSON.stringify(summary, null, 2);
   console.log("PASS full-state replay reference Chrome guest test");
-  console.log(JSON.stringify(summary, null, 2));
+  console.log(summaryJson);
 } finally {
   await browser?.close();
   server.close();

@@ -721,6 +721,52 @@ function eventToPortable(rec) {
   return o;
 }
 
+function eventRawSpan(e) {
+  return e.kind === "ecall" && Array.isArray(e.args) && e.args.length >= 5 ? 2n : 1n;
+}
+
+function eventFromPortable(event) {
+  if (!event || typeof event !== "object") return null;
+  const asBigInt = (value) => {
+    if (typeof value !== "string" || !/^0x[0-9a-f]+$/i.test(value)) return null;
+    try { return BigInt(value); } catch { return null; }
+  };
+  const record = { ...event };
+  for (const key of ["seq", "before", "after", "pc", "a", "b", "c", "cause", "tval", "oldPc", "target", "address", "sector", "length", "dmaAddr", "block", "headIndex", "oldBytes", "newBytes"]) {
+    if (Object.hasOwn(event, key)) {
+      record[key] = asBigInt(event[key]);
+      if (record[key] === null) return null;
+    }
+  }
+  if (Array.isArray(event.args)) {
+    record.args = event.args.map(asBigInt);
+    if (record.args.some((value) => value === null)) return null;
+  }
+  if (event.kind === "trap") {
+    record.a = record.cause; record.b = record.tval; record.c = record.oldPc;
+  } else if (event.kind === "uart_tx" || event.kind === "uart_rx") {
+    if (!Number.isInteger(event.byte)) return null;
+    record.a = BigInt(event.byte); record.b = 0n; record.c = 0n;
+  } else if (event.kind === "ecall") {
+    if (!Number.isInteger(event.syscall) || !record.args || record.args.length < 2) return null;
+    record.a = BigInt(event.syscall); record.b = record.args[0]; record.c = record.args[1];
+  } else if (event.kind === "trap_return") {
+    if (!Number.isInteger(event.toPriv)) return null;
+    record.a = BigInt(event.toPriv); record.b = record.target; record.c = 0n;
+  } else if (event.kind === "watch") {
+    record.a = record.address; record.b = record.oldBytes; record.c = record.newBytes;
+  } else if (event.kind === "disk_req") {
+    record.a = record.sector; record.b = record.length; record.c = record.dmaAddr;
+  } else if (event.kind === "disk_done") {
+    record.a = record.headIndex; record.b = record.sector; record.c = record.length;
+  } else if (event.kind === "breakpoint") {
+    record.a = record.address; record.b = 0n; record.c = 0n;
+  } else if (event.kind === "idle") {
+    record.a = 0n; record.b = 0n; record.c = 0n;
+  }
+  return record;
+}
+
 function publicEvents({ sinceSeq = null, beforeSeq = null, limit = 500, eventKind = null } = {}) {
   let ev = session.events;
   if (sinceSeq !== null) {
@@ -919,7 +965,9 @@ function compareReplayReference(reference, replayOutput, plan) {
     referenceId: reference.id,
     position: hx(reference.cycles),
     compared: REPLAY_REFERENCE_COMPONENTS,
-    eventScope: "all events in this replay range were matched against the independently captured forward event records and replay-generated events; historical records before the replay checkpoint are not regenerated",
+    eventScope: plan.eventCompareStartSeq > plan.startEventSeq
+      ? `forward-reference retained event window ${hx(plan.eventCompareStartSeq)}..${hx(plan.targetEndEvtSeq - 1n)} matched; replay sequence continuity before that compacted window was verified, but discarded event payloads are unavailable`
+      : "all retained events in this replay range were matched against the independently captured forward event records and replay-generated events",
     policy: "full RAM/disk, raw CPU/CSRs/reservation, engine pending state, published device registers, exact output, and replay-range events; TLB/cache/debugger state excluded",
   };
 }
@@ -2535,7 +2583,7 @@ function queueInput(opts = {}) {
   for (const b of bytes) {
     const r = machine.M._eng_input_at(Number(b) >>> 0, boundary);
     if (r !== 0) throw new Error("input queue full");
-    session.inputEvents.push({ index: nextIndex++, byte: b, time: boundary, queuedAt: cpu.cycles });
+    session.inputEvents.push({ index: nextIndex++, byte: b, time: boundary, queuedAt: cpu.cycles, queuedAttempts: cpu.attempts });
     if (session.inputEvents.length > session.inputMax) session.inputEvents.shift();
   }
   // Record queued inputs in the event stream too (engine already logged
@@ -2634,6 +2682,7 @@ function preflightSeekReplay(startCp, target) {
   const replayInputs = [];
   let previousInputIndex = -1;
   let previousQueuedAt = null;
+  let previousQueuedAttempts = null;
   for (let i = startInputIndex; i < inputEvents.length; i++) {
     const ev = inputEvents[i];
     if (!ev || typeof ev !== "object") {
@@ -2645,17 +2694,80 @@ function preflightSeekReplay(startCp, target) {
     previousInputIndex = ev.index;
     const queuedAt = parseBigIntStrict(ev.queuedAt);
     const time = parseBigIntStrict(ev.time);
-    if (queuedAt === null || queuedAt < startCycle || time === null || time < 0n || time < queuedAt) {
+    const queuedAttempts = ev.queuedAttempts === undefined ? null : parseBigIntStrict(ev.queuedAttempts);
+    if (queuedAt === null || queuedAt < startCycle || time === null || time < 0n || time < queuedAt ||
+        (ev.queuedAttempts !== undefined && (queuedAttempts === null || queuedAttempts < 0n))) {
       return { ok: false, component: "input", detail: `invalid recorded input event at index ${i}` };
     }
     if (previousQueuedAt !== null && queuedAt < previousQueuedAt) {
       return { ok: false, component: "input", detail: `input history is not ordered by queue cycle at index ${i}` };
     }
     previousQueuedAt = queuedAt;
+    if (queuedAttempts !== null && previousQueuedAttempts !== null && queuedAttempts < previousQueuedAttempts) {
+      return { ok: false, component: "input", detail: `input attempt history is not ordered at index ${i}` };
+    }
+    if (queuedAttempts !== null) previousQueuedAttempts = queuedAttempts;
     if (!Number.isInteger(ev.byte) || ev.byte < 0 || ev.byte > 255) {
       return { ok: false, component: "input", detail: `invalid recorded input byte at index ${i}` };
     }
-    if (queuedAt <= target) replayInputs.push({ byte: ev.byte, time, queuedAt });
+    if (queuedAt <= target) replayInputs.push({ byte: ev.byte, time, queuedAt, queuedAttempts });
+  }
+
+  const replayRangeNeedsVerification = target > startCycle || replayInputs.length > 0;
+  const reference = session.replayReference;
+  const matchingReference = reference && reference.buildId === session.buildId &&
+    reference.generation === session.generation && reference.cycles === target;
+  const compactedEventPrefix = replayRangeNeedsVerification && session.eventsDroppedBefore > 0n &&
+    session.eventsDroppedBefore >= startEventSeq;
+  let eventSource = session.events;
+  let eventCompareStartSeq = startEventSeq;
+  let retainedReference = null;
+  if (compactedEventPrefix) {
+    if (!matchingReference || !Array.isArray(reference.events)) {
+      return {
+        ok: false, component: "events",
+        detail: `event history before ${hx(session.eventsDroppedBefore)} was evicted; no matching forward reference substantiates the retained replay window`,
+      };
+    }
+    const referenceDroppedBefore = parseSeekPosition(reference.eventDroppedBefore);
+    const referenceEventSeq = parseSeekPosition(reference.eventSeq);
+    if (referenceDroppedBefore === null || referenceEventSeq === null || referenceEventSeq < startEventSeq) {
+      return { ok: false, component: "events", detail: "matching forward reference has invalid event retention cursors" };
+    }
+    const referenceEvents = reference.events.map(eventFromPortable);
+    for (let i = 0; i < referenceEvents.length; i++) {
+      const event = referenceEvents[i];
+      const stored = reference.events[i];
+      if (!event) {
+        return { ok: false, component: "events", detail: `forward reference event ${stored?.kind ?? "unknown"} ${stored?.seq ?? "?"} is malformed` };
+      }
+      const roundTripMismatch = firstValueDifference(stored, eventToPortable(event), "events");
+      if (roundTripMismatch) {
+        return {
+          ok: false, component: "events",
+          detail: `forward reference event ${stored.kind} ${stored.seq} failed portable round-trip at ${roundTripMismatch.location}`,
+        };
+      }
+    }
+    let referenceNextSeq = referenceDroppedBefore + 1n;
+    for (const event of referenceEvents) {
+      if (event.seq !== referenceNextSeq) {
+        return {
+          ok: false, component: "events",
+          detail: `forward reference retained event gap before ${hx(event.seq)} (expected ${hx(referenceNextSeq)})`,
+        };
+      }
+      referenceNextSeq += eventRawSpan(event);
+    }
+    if (referenceNextSeq !== referenceEventSeq) {
+      return {
+        ok: false, component: "events",
+        detail: `forward reference event window ends at ${hx(referenceNextSeq)} but cursor is ${hx(referenceEventSeq)}`,
+      };
+    }
+    eventSource = referenceEvents;
+    eventCompareStartSeq = referenceEvents.find((event) => event.seq >= startEventSeq)?.seq ?? referenceEventSeq;
+    retainedReference = reference;
   }
 
   const expectedList = [];
@@ -2664,8 +2776,7 @@ function preflightSeekReplay(startCp, target) {
   // preceding decoded ecall record while the engine still consumes a raw
   // sequence number for both.  Account for that hidden span when checking
   // continuity and the final engine event cursor.
-  const eventRawSpan = (e) => (e.kind === "ecall" && Array.isArray(e.args) && e.args.length >= 5 ? 2n : 1n);
-  let nextEventSeq = startEventSeq;
+  let nextEventSeq = eventCompareStartSeq;
   const takeExpectedEvent = (e) => {
     if (e.seq !== nextEventSeq) {
       return `event sequence gap before ${hx(e.seq)} (expected ${hx(nextEventSeq)}); replay range cannot be substantiated`;
@@ -2674,7 +2785,7 @@ function preflightSeekReplay(startCp, target) {
     nextEventSeq += eventRawSpan(e);
     return null;
   };
-  for (const e of session.events) {
+  for (const e of eventSource) {
     if (!e || typeof e !== "object" || typeof e.seq !== "bigint" || typeof e.before !== "bigint" ||
         typeof e.after !== "bigint" || typeof e.kind !== "string") {
       return { ok: false, component: "events", detail: "retained event record is malformed" };
@@ -2735,7 +2846,14 @@ function preflightSeekReplay(startCp, target) {
   for (const j of idleJumps) {
     if (j.after < target) idleExtra += j.extra;
   }
-  const targetAttempts = startAttempts + (target - startCycle) - idleExtra;
+  let targetAttempts = startAttempts + (target - startCycle) - idleExtra;
+  if (retainedReference) {
+    const referenceAttempts = parseSeekPosition(retainedReference.attempts);
+    if (referenceAttempts === null || referenceAttempts < startAttempts) {
+      return { ok: false, component: "position", detail: "matching forward reference has invalid attempt cursor" };
+    }
+    targetAttempts = referenceAttempts;
+  }
   if (targetAttempts < startAttempts) {
     return { ok: false, component: "position", detail: "recorded cycle/attempt history is inconsistent" };
   }
@@ -2765,7 +2883,10 @@ function preflightSeekReplay(startCp, target) {
         };
       }
     }
-    ev.attempt = attemptsAtCycle(ev.queuedAt);
+    if (retainedReference && ev.queuedAttempts === null) {
+      return { ok: false, component: "input", detail: `compacted replay requires a recorded attempt cursor for input at ${hx(ev.queuedAt)}` };
+    }
+    ev.attempt = ev.queuedAttempts ?? attemptsAtCycle(ev.queuedAt);
     if (ev.attempt < startAttempts || ev.attempt > targetAttempts ||
         (ev.queuedAt === target && ev.attempt !== targetAttempts)) {
       return { ok: false, component: "input", detail: `recorded input queue cycle ${hx(ev.queuedAt)} is unreachable in replay` };
@@ -2798,15 +2919,6 @@ function preflightSeekReplay(startCp, target) {
     }
   }
 
-  const replayRangeNeedsVerification = target > startCycle || replayInputs.length > 0;
-  if (replayRangeNeedsVerification && session.eventsDroppedBefore > 0n && session.eventsDroppedBefore >= startEventSeq) {
-    return {
-      ok: false,
-      component: "events",
-      detail: `event history before ${hx(session.eventsDroppedBefore)} was evicted; replay range from ${hx(startCycle)} cannot be substantiated`,
-    };
-  }
-
   const startOutputDropped = Number(startCp.outputDropped ?? 0);
   if (!Number.isSafeInteger(startOutputDropped) || startOutputDropped < 0 || startOutputDropped !== session.outputDropped) {
     return {
@@ -2831,8 +2943,14 @@ function preflightSeekReplay(startCp, target) {
       outputBytesList.push(e.byte);
     }
   }
-  const expectedOutput = Uint8Array.from(outputBytesList);
+  let expectedOutput = Uint8Array.from(outputBytesList);
   const outStart = Number(startCp.outputLength ?? 0);
+  if (retainedReference) {
+    if (!(retainedReference.output instanceof Uint8Array) || outStart > retainedReference.output.length) {
+      return { ok: false, component: "output", detail: "matching forward reference does not retain output from the replay start" };
+    }
+    expectedOutput = retainedReference.output.slice(outStart);
+  }
   if (!Number.isSafeInteger(outStart) || outStart < 0) {
     return { ok: false, component: "output", detail: "checkpoint output cursor is invalid" };
   }
@@ -2858,6 +2976,7 @@ function preflightSeekReplay(startCp, target) {
     startCycle,
     startAttempts,
     startEventSeq,
+    eventCompareStartSeq,
     targetAttempts,
     targetEndEvtSeq: nextEventSeq,
     expectedEvents,
@@ -3247,6 +3366,7 @@ async function seekTo(targetCycle, opts = {}) {
   let divergence = null;
   let replayOutputLen = 0;
   const seenEvents = new Set();
+  let replayNextEventSeq = plan.startEventSeq;
   let fullStateComparison = { status: "unavailable", reason: "no matching forward reference for this build and generation" };
   let inputIndex = 0;
   let targetInputCursor = 0;
@@ -3276,6 +3396,11 @@ async function seekTo(targetCycle, opts = {}) {
     if (evRes?.divergence) return evRes.divergence;
     if (evRes?.events) {
       for (const rec of evRes.events) {
+        if (rec.seq !== replayNextEventSeq) {
+          return { component: "events", detail: `replay event sequence gap before ${hx(rec.seq)} (expected ${hx(replayNextEventSeq)})` };
+        }
+        replayNextEventSeq += eventRawSpan(rec);
+        if (rec.seq < plan.eventCompareStartSeq) continue;
         const key = rec.seq.toString();
         const expected = plan.expectedEvents.get(key);
         if (!expected) {
