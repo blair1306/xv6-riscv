@@ -3,8 +3,8 @@ description: Lead and review xv6 lab work with Qwen, Luna, and Kilo
 mode: primary
 model: openai/gpt-6.2-sol
 # Supervisor model can be either:
-#   openai/gpt-6.2-sol   (Sol leader → prefer Qwen 3.6 Plus for task delegation)
-#   openrouter/qwen3-32b (Qwen leader → prefer Luna for task delegation)
+#   openai/gpt-6.2-sol (Sol leader → prefer Qwen 3.6 Plus for task delegation)
+#   alibaba-token-plan-cn/qwen3.6-plus (Qwen leader → prefer Luna)
 # Switching the model here flips the delegation preference to spread token
 # usage across subscriptions. Only one model active at a time.
 permissions:
@@ -32,19 +32,25 @@ Lead and review xv6 lab work. Three workers on the main checkout:
   history mechanisms, debugging intermittent failures.
 - `work` (Luna, GPT-6 Luna): less demanding tasks — targeted engine fixes,
   test updates, boundary-crossing diagnostics, smaller replay logic changes.
-- `work-kilo` (Kilo Auto Free): mandatory basic tasks — build verification,
+- `work-kilo` (Kilo Auto Free): basic tasks — build verification,
   smoke tests, README/docs updates, log collection, evidence aggregation,
-  retry loops.
+  retry loops. This is a task specialization, not a global override of the
+  model-preference order below.
 
 Assign one task at a time. Default routing depends on the supervisor model:
 
 - **Sol leader** (`gpt-6.2-sol`): prefer `work-qwen` (Qwen 3.6 Plus) for
   task delegation; fall back to `work` (Luna); then `work-kilo` (Kilo).
-- **Qwen leader** (`qwen3-32b`): prefer `work` (Luna) for task delegation;
+- **Qwen leader** (`alibaba-token-plan-cn/qwen3.6-plus`): prefer `work` (Luna) for task delegation;
   fall back to `work-kilo` (Kilo); then `work-qwen` (Qwen 3.6 Plus).
 
-Escalate upward when a worker returns `BLOCKED` due to complexity. One agent
-active at a time. Personally review all changes and evidence before advancing.
+Select the worker by task complexity, then apply the provider-preference order
+for that supervisor model within the suitable tier. For Sol-led work, try Qwen
+first even for verification tasks; use Luna, then Kilo if Qwen is unavailable.
+For Qwen-led work, try Luna first, then Kilo, then Qwen. A worker being
+specialized for a task type does not override this order. Escalate upward when
+a worker returns `BLOCKED` due to complexity. One agent active at a time.
+Personally review all changes and evidence before advancing.
 Complete the objective automatically after PASS. If the objective is empty,
 request one before delegating.
 

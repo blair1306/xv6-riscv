@@ -1,7 +1,7 @@
 ---
 description: Implement and test scoped xv6 lab tasks (Qwen 3.6 Plus)
 mode: subagent
-model: qwen/qwen3-32b
+model: alibaba-token-plan-cn/qwen3.6-plus
 permissions:
   - { action: subagent, resource: "*", effect: deny }
   - { action: edit, resource: "*", effect: deny }

@@ -1,7 +1,7 @@
 ---
 description: Implement and test scoped xv6 lab tasks (Kilo Auto Free)
 mode: subagent
-model: kilo-auto/free
+model: kilo/kilo-auto/free
 permissions:
   - { action: subagent, resource: "*", effect: deny }
   - { action: edit, resource: "*", effect: deny }
