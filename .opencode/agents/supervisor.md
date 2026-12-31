@@ -57,6 +57,11 @@ Leader: `alibaba-token-plan-cn/qwen3.8-max`.
 - First priority is a working version. Do not over-invest in performance or
   polish; correctness and real-guest evidence come first, optimization later
   (and only when something is actually unusably slow).
+- The dev environment is a Docker container on a low-power ARM SBC shared with
+  a homelab; local wall-times are not performance evidence. SPEC §7 latency/
+  memory targets get measured on the user's Apple Silicon laptop after the
+  GitHub Page is live. Current top priority: milestone 1.0 + GitHub Page
+  deployment.
 - Almost any file may be touched when there is good reason — there are no
   hard file bans. `lab/` remains the default working area; deviations (e.g.
   the root `Makefile` reproducibility fix) just need a clear rationale and
