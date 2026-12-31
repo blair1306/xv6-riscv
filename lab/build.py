@@ -391,7 +391,7 @@ def main():
             print(f"[build] native lazy_alloc fixture: {'PASS' if fixture_ok else 'FAIL'}")
 
         # Build identity and metadata.
-        syscalls = metadata.extract_syscall_numbers(tmp / "kernel" / "syscall.h")
+        syscalls = metadata.extract_syscall_numbers(REPO / "kernel" / "syscall.h")
         artifact_hashes = {
             "kernel.bin": sha256_file(kernel_bin),
             "fs.img": sha256_file(fs_img),
