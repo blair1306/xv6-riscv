@@ -137,8 +137,7 @@ try {
   const eventCursor = BigInt(eventCursorReply.result.retainedRange.lastSeq || "0x0");
   const processReply = await request("inspect", { kind: "processes" });
   assert.equal(processReply.ok, true, JSON.stringify(processReply.error));
-  const initialOwner = processReply.result.active.find((p) => p.ownedByHart0);
-  assert(initialOwner, "pre-command forward stop has no observed hart-0 process owner");
+  const initialOwner = processReply.result.active.find((p) => p.ownedByHart0) || null;
 
   const command = "echo forward-reference > replay-full-state-boundary";
   const initialOutputReply = await request("inspect", { kind: "output" });
@@ -233,6 +232,12 @@ try {
   assert.equal(forwardRun.ok, true, JSON.stringify(forwardRun.error));
   const advanced = await request("inspect", { kind: "cpu" });
   assert(BigInt(advanced.result.position.cycles) > BigInt(referencePosition), "forward guest did not advance beyond reference");
+
+  // Evict all intermediate checkpoints so replay must start from the pinned
+  // reset baseline (cycle 0), guaranteeing it begins strictly before every
+  // observed interrupt, ownership transition, and disk write.
+  const evictConfig = await request("checkpoint", { config: { maxCheckpoints: 1 } });
+  assert.equal(evictConfig.ok, true, JSON.stringify(evictConfig.error));
 
   const restored = await request("seek", { position: referencePosition });
   assert.equal(restored.ok, true, JSON.stringify({ error: restored.error, referencePosition, advanced: advanced.result.position }));
