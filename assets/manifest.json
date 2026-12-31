@@ -1,0 +1,99 @@
+{
+  "artifacts": {
+    "disk": {
+      "bytes": 2048000,
+      "path": "assets/fs.img",
+      "sha256": "43613e6b32296dc2bc6a962ed347fc85b9b34e3cc44db34d388ca74e65e60e5b"
+    },
+    "kernel": {
+      "bytes": 144936,
+      "path": "assets/kernel.bin",
+      "sha256": "6ca1c72e9f967b3e00973415270f373e15c3b3f233662e7f0757a3b2a3d4246b"
+    },
+    "metadata": {
+      "bytes": 2565289,
+      "path": "assets/metadata.json",
+      "sha256": "b41a64ceb345b22ea8e00a880e47992ff137a1c964ccea8bb4c2bd3c21782098"
+    }
+  },
+  "buildId": "b5da19c837ec1540afba877444b3aac14cac58321896d83050fca7a5145d5d86",
+  "buildSeconds": 2.588,
+  "engine": {
+    "apiVersion": 2,
+    "javascript": "assets/engine.js",
+    "javascriptSha256": "b6fc3cc47fea8cae7e04a03ba35a059fd718c98f6390fa4b65440b7c883259ad",
+    "wasm": "assets/engine.wasm",
+    "wasmSha256": "a5c35d225422d953b94c790898e9bb16422115f2c4c2302bec2b417cd595abad"
+  },
+  "engineApiVersion": 2,
+  "flags": {
+    "cpus": 1,
+    "defines": "Makefile CFLAGS/LDFLAGS (unchanged)",
+    "make": "make -j4 CPUS=1 O=<build-dir>",
+    "qemu": "-machine virt -bios none -m 128M -smp 1 -nographic -global virtio-mmio.force-legacy=false -drive file=<fresh fs.img>,if=none,format=raw,id=x0 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0"
+  },
+  "nativeBoot": {
+    "command": "qemu-system-riscv64 -machine virt -bios none -kernel /tmp/opencode/xv6-lab-build-1d5unt4z/kernel/kernel -m 128M -smp 1 -nographic -global virtio-mmio.force-legacy=false -drive file=/tmp/opencode/xv6-native-82pp2xn2/fs.img,if=none,format=raw,id=x0 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0",
+    "log": "assets/logs/native-boot.log",
+    "passed": true,
+    "runs": 2
+  },
+  "nativeFixture": {
+    "buildId": "b5da19c837ec1540afba877444b3aac14cac58321896d83050fca7a5145d5d86",
+    "command": "qemu-system-riscv64 -machine virt -bios none -kernel /tmp/opencode/xv6-lab-build-1d5unt4z/kernel/kernel -m 128M -smp 1 -nographic -global virtio-mmio.force-legacy=false -d int -D /tmp/opencode/xv6-lazy-native-zbob2x8j/qemu-int.log -drive file=/tmp/opencode/xv6-lazy-native-zbob2x8j/fs.img,if=none,format=raw,id=x0 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0",
+    "diskSha256": "43613e6b32296dc2bc6a962ed347fc85b9b34e3cc44db34d388ca74e65e60e5b",
+    "faultInstruction": "4b06:\te39c                \tsd\ta5,0(a5)",
+    "kernelSha256": "6ca1c72e9f967b3e00973415270f373e15c3b3f233662e7f0757a3b2a3d4246b",
+    "log": "assets/logs/native-lazy-alloc.log",
+    "logSha256": "a9a69d71825b51a52c438b41ac6640cbc27071a6f51526a9e47fe1daed2c08e5",
+    "passed": true,
+    "referenceFault": {
+      "cause": 15,
+      "sepc": "0x4b06",
+      "stval": "0x15000"
+    },
+    "status": "passed",
+    "storeContract": {
+      "baseRegister": "a5",
+      "mnemonic": "sd",
+      "sourceRegister": "a5",
+      "widthBytes": 8
+    },
+    "test": "usertests lazy_alloc"
+  },
+  "schemaVersion": 1,
+  "sourceBaseline": "fa2ddcb7ca87a77af579380a6eafd5aff163b44f",
+  "sourceRevision": "d912a81aa47bfcaf44fced95c9b77cf6c27828ea",
+  "toolchain": {
+    "cc": "riscv64-linux-gnu-gcc (Debian 14.2.0-19) 14.2.0",
+    "emcc": "emcc (Emscripten gcc/clang-like replacement + linker emulating GNU ld) 3.1.69 ()",
+    "ld": "GNU ld (GNU Binutils for Debian) 2.44",
+    "make": "GNU Make 4.4.1",
+    "objdump": "GNU objdump (GNU Binutils for Debian) 2.44",
+    "python": "3.13.5",
+    "qemu": "QEMU emulator version 10.0.13 (Debian 1:10.0.13+ds-0+deb13u1)"
+  },
+  "upstreamTreeDigest": "19803764d2d715d668fc3cf2861ba120225cda91528b6b9282053966798fad77",
+  "userElfs": {
+    "cat": "3c9afb34b10dd3bcff73b1172beac32159327de421268d38724602a6d480e0ee",
+    "dorphan": "6231e23e4fdc3bc46b7e724ed918b7d5f59260d2cb4443301357f00bd3b00667",
+    "echo": "638c495d3765633030a8d7acc4bf611ff2276e03323e0177bd2186bba9abcf42",
+    "forktest": "e1f4ccfa7e2e3100ef97e21db9274d687e5951bbb432e3389de548c51d321a7e",
+    "forphan": "3c240ee6ee345ef428a52f0a6f01f9b5f92b20461e8e313bc886e54cabce02f3",
+    "grep": "6cc94cf13fb4b59b178bf0853de9749404786531209dc8f2d494df732f464fa3",
+    "grind": "27591b3b53463631916fc660e4a829d76a2611d6c79daaf310e06dfa60dc70ad",
+    "init": "28c6e88b2289b478a0064a79da2f3bd5943b0607e677689e16bc2962bbb2f5be",
+    "kill": "2ec3c9de949431d305e42e9c65c7a5f411d9b64de6558579a5ac2c8c670f147e",
+    "ln": "61a09a23fa4929711c8c84c1eb23b283b8ce3c685cc5bba8421d446251bbe5c1",
+    "logstress": "06e564786c27cc50cbcbfcd0993513163f7d35d458897e9e28919d48cf65f634",
+    "ls": "a1386c63f6b1f57e01c5789c6de5eaa1c46729f7ede1227518c00cf9757e787b",
+    "mkdir": "067e42073116e57f31d10079b9b49453b9c9b60f2b6b7e4777d010a378e2a8d3",
+    "rm": "d43983c63569fe03d77b8923308932d75d671c758001c1bbf8e435ab46c3a01a",
+    "sh": "7ee600c5a969d5f21341152c459ab95b6fb969f60eaedabfe2d27f45179560be",
+    "stressfs": "e15c254d2466fdf105ac9c4e93e6fd2d7c36c6ebcab67a6d1340616f2c4cee46",
+    "sync": "2e2c1730dd81fddf1f335d65d3a475d63473f440bece8832771bc1a0b85fa43d",
+    "usertests": "0eacbd2f56b656b1e9ef5c2a4e063c3d5c57269896631beef361517915f7e4ae",
+    "wc": "161cf4bf49b5d2e6a0a0c4a7fa67e5186bf6d432666fb7a251f1fcaa06a66b89",
+    "zombie": "c372eb72fb3ceb6910ed825c01fdfa9a2abad6199289ac579c649526124d226c"
+  }
+}

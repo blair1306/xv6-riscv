@@ -1,0 +1,66 @@
+=== native cold boot 1: PASS ===
+
+xv6 kernel is booting
+
+init: starting sh
+$ echo hello
+hello
+$ ls
+.              1 1 1024
+..             1 1 1024
+README         2 2 2441
+cat            2 3 35504
+echo           2 4 34408
+forktest       2 5 31360
+grep           2 6 42864
+init           2 7 34888
+kill           2 8 34336
+ln             2 9 34152
+ls             2 10 41632
+mkdir          2 11 34400
+rm             2 12 34384
+sh             2 13 56240
+stressfs       2 14 35280
+usertests      2 15 207008
+grind          2 16 50400
+wc             2 17 36384
+zombie         2 18 33760
+logstress      2 19 36304
+forphan        2 20 35224
+dorphan        2 21 34680
+sync           2 22 33832
+console        3 23 0
+$ 
+=== native cold boot 2: PASS ===
+
+xv6 kernel is booting
+
+init: starting sh
+$ echo hello
+hello
+$ ls
+.              1 1 1024
+..             1 1 1024
+README         2 2 2441
+cat            2 3 35504
+echo           2 4 34408
+forktest       2 5 31360
+grep           2 6 42864
+init           2 7 34888
+kill           2 8 34336
+ln             2 9 34152
+ls             2 10 41632
+mkdir          2 11 34400
+rm             2 12 34384
+sh             2 13 56240
+stressfs       2 14 35280
+usertests      2 15 207008
+grind          2 16 50400
+wc             2 17 36384
+zombie         2 18 33760
+logstress      2 19 36304
+forphan        2 20 35224
+dorphan        2 21 34680
+sync           2 22 33832
+console        3 23 0
+$ 
