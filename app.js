@@ -215,6 +215,7 @@ const ui = {
   cpuChangeClearPending: false,
   storageUnavailable: false,
   storageNoticeShown: false,
+  byteJourney: null,
 };
 
 function toast(text, ms = 3000) {
@@ -970,10 +971,32 @@ function eventBrief(e) {
   return "";
 }
 
+function renderByteJourney() {
+  const wrap = h("section", { class: "byte-journey", "aria-label": "Observed hello byte journey" });
+  wrap.append(h("h3", { text: "Where did hello go? — byte journey" }));
+  wrap.append(h("p", { class: "note label-interpretation", text: "Aligned byte positions are compared only when each stage was read from live guest memory, event history, or output inspection. The kernel stage is sampled at uartwrite entry; the source identifies its buffer as consolewrite's copied stack buffer." }));
+  const stages = ui.byteJourney?.stages || {};
+  const grid = h("div", { class: "byte-journey-grid" });
+  for (const [key, label] of [["user-buffer", "User buffer at a1"], ["kernel-copy", "Kernel buffer at uartwrite"], ["uart-tx", "UART transmit events"], ["terminal-output", "Terminal output"]]) {
+    const stage = stages[key];
+    const column = h("section", { class: `byte-stage${stage?.bytesHex === "68656c6c6f" ? " bytes-match" : ""}`, dataset: { stage: key, bytes: stage?.bytesHex || "" } });
+    column.append(h("h4", { text: label }));
+    column.append(h("p", { class: stage?.observed ? "note label-observed" : "note label-interpretation", text: stage?.observed ? `${stage.point || "observed"} · ${stage.pc || "PC unavailable"} · tick ${stage.tick || "unavailable"}${stage.seq ? ` · seq ${stage.seq}` : ""}` : (stage?.gap || "Not observed at this stage.") }));
+    if (stage?.observed && stage.bytesHex) {
+      const bytes = hexToBytes(stage.bytesHex);
+      column.append(h("div", { class: "byte-cells", role: "list", "aria-label": `${label} bytes` }, [...bytes].map((b, i) => h("span", { class: "byte-cell hello-byte", role: "listitem", dataset: { index: i, byte: b.toString(16).padStart(2, "0") }, text: `${b.toString(16).padStart(2, "0")} ${asciiSafe([b])}` }))));
+    } else column.append(h("p", { class: "byte-gap", text: "Observation unavailable; no bytes inferred." }));
+    grid.append(column);
+  }
+  wrap.append(grid);
+  return wrap;
+}
+
 async function renderTraps(body) {
   const wrap = h("div", {});
   wrap.append(h("h3", { text: "Traps and system calls" }));
   wrap.append(h("p", { class: "note label-observed", text: "Exceptions and interrupts are separated by scause bit 63; user and kernel entries are separated by recorded privilege before/after trap. ECALL events retain the trapping instruction even though it does not retire." }));
+  if (ui.byteJourney) wrap.append(renderByteJourney());
   const causeIn = h("input", { type: "text", placeholder: "cause (8, 13, 15, any)", value: ui.trapCause || "8", style: "width:180px" });
   const privSel = h("select", {}, h("option", { value: "1", text: "from U" }), h("option", { value: "2", text: "from S" }), h("option", { value: "15", text: "any" }));
   const setBtn = h("button", { class: "btn small", text: "Stop on matching trap", onclick: async () => {
@@ -1828,8 +1851,12 @@ const actionHandlers = {
     await ui.client.call("breakpoint", { action: "set", addr: ecallAddr, image: "echo" });
     const res = await ui.client.call("run", { budget: 10000000n }, { timeoutMs: 60000 });
     await refreshSnapshot();
+    const cpu = await ui.client.call("inspect", { kind: "cpu" });
+    const regs = Object.fromEntries(cpu.registers.map((r) => [r.abi, r.value]));
+    const memory = await ui.client.call("inspect", { kind: "memory", memKind: "virtual", va: regs.a1, length: 5, rootKind: "process", priv: "U" });
+    const userStage = { observed: !!memory.bytesHex, bytesHex: memory.bytesHex || "", point: `process VA ${regs.a1}`, pc: cpu.pc, tick: cpu.position.cycles, seq: null, pid: cpu.currentProcess?.pid ?? null, va: regs.a1 };
     store.echoEcall = ecallAddr;
-    store[id] = { ecallAddr, candidates: info.candidates, stop: res };
+    store[id] = { ecallAddr, candidates: info.candidates, stop: res, registers: { a7: regs.a7, a0: regs.a0, a1: regs.a1, a2: regs.a2 }, userStage };
     return { toast: `Stopped before write ecall at ${ecallAddr}` };
   },
   async stepIntoEcall({ action, store, id }) {
@@ -1885,6 +1912,10 @@ const actionHandlers = {
     for (const b of bps) await ui.client.call("breakpoint", { action: "set", addr: b.addr, image: b.name === "__return__" ? "echo" : "kernel" });
     await ui.client.call("trapFilter", { clear: true });
     const visited = [];
+    const beforeOutput = await ui.client.call("inspect", { kind: "output" });
+    const beforeEvents = await ui.client.call("inspect", { kind: "events", limit: 800 });
+    const eventCursor = beforeEvents.retainedRange?.lastSeq || "0x0";
+    let kernelStage = null;
     const activeBps = new Set(bps.map((b) => b.addr));
     let last = null;
     for (let i = 0; i < 60; i++) {
@@ -1894,7 +1925,17 @@ const actionHandlers = {
         const cpuNow = await ui.client.call("inspect", { kind: "cpu" });
         const pc = cpuNow.pc;
         const name = addrs.get(pc) || `breakpoint(${pc})`;
-        visited.push({ name, pc });
+        visited.push({ name, pc, tick: cpuNow.position?.cycles || null });
+        if (name === "uartwrite" && !kernelStage) {
+          const regsNow = Object.fromEntries(cpuNow.registers.map((r) => [r.abi, r.value]));
+          try {
+            const n = Math.max(0, Math.min(5, Number(BigInt(regsNow.a1 || "0x0"))));
+            const mem = await ui.client.call("inspect", { kind: "memory", memKind: "virtual", va: regsNow.a0, length: n, rootKind: "kernel", priv: "S" });
+            const txStopEvents = await ui.client.call("inspect", { kind: "events", limit: 800 });
+            const bpEvent = txStopEvents.events.filter((e) => e.kind === "breakpoint" && e.pc === pc).at(-1);
+            kernelStage = { observed: !!mem.bytesHex, bytesHex: mem.bytesHex || "", point: `kernel virtual RAM at uartwrite(a0=${regsNow.a0}, a1=${regsNow.a1})`, pc, tick: cpuNow.position?.cycles || null, seq: bpEvent?.seq || null, address: regsNow.a0 };
+          } catch (e) { kernelStage = { observed: false, bytesHex: "", gap: `Kernel buffer read unavailable at uartwrite entry: ${e.message}`, pc, tick: cpuNow.position?.cycles || null }; }
+        }
         if (name === "__return__") break;
         // remove hit breakpoint so we continue past it
         await ui.client.call("breakpoint", { action: "remove", addr: pc });
@@ -1905,7 +1946,27 @@ const actionHandlers = {
     }
     await ui.client.call("breakpoint", { action: "clear-all" });
     await refreshSnapshot();
-    store[id] = { returnPc, visited, stop: last };
+    const afterOutput = await ui.client.call("inspect", { kind: "output" });
+    const afterEvents = await ui.client.call("inspect", { kind: "events", limit: 800 });
+    const afterHex = afterOutput.bytesHex || "";
+    const beforeHex = beforeOutput.bytesHex || "";
+    const outputDeltaHex = afterHex.startsWith(beforeHex) ? afterHex.slice(beforeHex.length) : "";
+    const uartEvents = afterEvents.events.filter((e) => e.kind === "uart_tx" && BigInt(e.seq || "0x0") > BigInt(eventCursor));
+    const helloEvents = uartEvents.slice(-5);
+    const uartHex = bytesToHex(helloEvents.map((e) => Number(e.byte)));
+    const terminalHex = outputDeltaHex.includes("68656c6c6f") ? "68656c6c6f" : "";
+    const b2 = store["B.B2"];
+    const journey = {
+      stages: {
+        "user-buffer": b2?.userStage || { observed: false, gap: "B2 user-buffer read not retained." },
+        "kernel-copy": kernelStage || { observed: false, gap: "No readable uartwrite buffer was observed." },
+        "uart-tx": { observed: helloEvents.length === 5, bytesHex: uartHex, point: "five UART_TX event bytes", pc: helloEvents.at(-1)?.pc || null, tick: helloEvents.at(-1)?.after || null, seq: helloEvents.map((e) => e.seq).join(", ") || null },
+        "terminal-output": { observed: !!terminalHex, bytesHex: terminalHex, point: "output inspect delta after B4", pc: returnPc, tick: last?.position?.cycles || null, seq: null },
+      },
+      eventCursor, outputBeforeHex: beforeHex, outputAfterHex: afterHex, outputDeltaHex,
+    };
+    ui.byteJourney = journey;
+    store[id] = { returnPc, visited, stop: last, byteJourney: journey };
     store.b4ReturnPc = returnPc;
     return { toast: `Traced ${visited.map((v) => v.name).join(" → ")}` };
   },
@@ -2109,11 +2170,24 @@ const actionHandlers = {
     await syncOutputFromWorker();
     const afterEv = await ui.client.call("inspect", { kind: "events", limit: 800 });
     const uartAfter = afterEv.events.filter((e) => e.kind === "uart_tx").map((e) => e.byte);
+    const replay = { returnPc, stop: res, position: cpu.position, a0: cpu.registers[10].value, recordedReturn, uartBefore, uartAfter };
+    const ecallAddr = store.echoEcall;
+    await ui.client.call("breakpoint", { action: "clear-all" });
+    await ui.client.call("breakpoint", { action: "set", addr: ecallAddr, image: "echo" });
+    const newlineStop = await ui.client.call("run", { budget: 1000000n }, { timeoutMs: 30000 });
+    await refreshSnapshot();
+    const newlineCpu = await ui.client.call("inspect", { kind: "cpu" });
+    const newlineRegs = Object.fromEntries(newlineCpu.registers.map((r) => [r.abi, r.value]));
+    let newlineHex = "";
+    if (newlineRegs.a2 === "0x1") {
+      const newlineMem = await ui.client.call("inspect", { kind: "memory", memKind: "virtual", va: newlineRegs.a1, length: 1, rootKind: "process", priv: "U" });
+      newlineHex = newlineMem.bytesHex || "";
+    }
     store[id] = {
-      seek: { stop: seekStop, restored: seekRes.restored },
-      replay: { returnPc, stop: res, position: cpu.position, a0: cpu.registers[10].value, recordedReturn, uartBefore, uartAfter },
+      seek: { stop: seekStop, restored: seekRes.restored }, replay,
+      newline: { stop: newlineStop, pc: newlineCpu.pc, tick: newlineCpu.position?.cycles, a1: newlineRegs.a1, a2: newlineRegs.a2, bytesHex: newlineHex },
     };
-    return { toast: `Restored ${target} and replayed to ${cpu.position.cycles}` };
+    return { toast: `Restored ${target}, replayed hello, and found the separate newline write` };
   },
   async prepareD1({ action, store, id, context }) {
     await ensureAtShellPrompt(context);
@@ -2710,7 +2784,7 @@ const lessonPredicates = {
     // history may be absent at an exact single-step boundary, so it is
     // supplemental evidence rather than a gate.
     return met(cpu.privilege === "S" && cpu.csrs.scause.code === 8 && cpu.csrs.sepc.raw === ecallPc && inTrampoline,
-      "Expected S-mode at uservec in trampoline high alias with scause=8 and sepc equal to the ecall PC.", { ecallPc, pc: cpu.pc, scause: cpu.csrs.scause, sepc: cpu.csrs.sepc.raw, trapEvent: trapEv || null });
+      "Expected S-mode at uservec in trampoline high alias with scause=8 and sepc equal to the ecall PC.", { ecallPc, pc: cpu.pc, privilege: cpu.privilege, scause: cpu.csrs.scause, sepc: cpu.csrs.sepc.raw, trapEvent: trapEv || null });
   },
   async "B3b"({ cpu, snap, events, store, met }) {
     const ecallPc = store.b3aEcall || store.echoEcall;
@@ -2719,7 +2793,7 @@ const lessonPredicates = {
     const trapEv = events.find((e) => e.kind === "trap" && e.code === 8 && e.fromPriv === 0 && e.toPriv === 1);
     const incremented = tf && ecallPc && tf.epc === "0x" + (BigInt(ecallPc) + 4n).toString(16);
     return met(cpu.privilege === "S" && cpu.csrs.scause.code === 8 && incremented && cur?.name === "echo",
-      "Expected usertrap epc increment: saved trapframe.epc = ecall+4 with scause=8 after uservec switched to the kernel page table.", { ecallPc, trapframeEpc: tf?.epc, expectedEpc: ecallPc ? "0x" + (BigInt(ecallPc) + 4n).toString(16) : null, kernelSatp: tf?.kernelSatp, kernelTrap: tf?.kernelTrap, trapEvent: trapEv || null });
+      "Expected usertrap epc increment: saved trapframe.epc = ecall+4 with scause=8 after uservec switched to the kernel page table.", { ecallPc, trapframeEpc: tf?.epc, expectedEpc: ecallPc ? "0x" + (BigInt(ecallPc) + 4n).toString(16) : null, privilege: cpu.privilege, scause: cpu.csrs.scause, kernelSatp: tf?.kernelSatp, kernelTrap: tf?.kernelTrap, trapEvent: trapEv || null });
   },
   async "B4"({ cpu, events, store, met }) {
     const visited = store["B.B4"]?.visited || [];
@@ -2728,10 +2802,14 @@ const lessonPredicates = {
     const missing = required.filter((x) => !names.includes(x));
     const regs = Object.fromEntries(cpu.registers.map((r) => [r.abi, r.value]));
     const tx = events.filter((e) => e.kind === "uart_tx").slice(-5).map((e) => e.char).join("");
-    const helloBytes = tx === "hello";
+    const journey = store["B.B4"]?.byteJourney;
+    const stages = journey?.stages || {};
+    const stageHex = Object.fromEntries(Object.entries(stages).map(([k, v]) => [k, v.bytesHex || null]));
+    const allStagesMatch = ["user-buffer", "kernel-copy", "uart-tx", "terminal-output"].every((k) => stages[k]?.observed && stages[k]?.bytesHex === "68656c6c6f");
+    const helloBytes = tx === "hello" && allStagesMatch;
     return met(missing.length === 0 && regs.a0 === "0x5" && helloBytes,
-      missing.length ? `Missing observed kernel path points: ${missing.join(", ")}` : "Expected observed kernel path and a0=5 after sret, with UART_TX bytes matching 'hello'.",
-      { visited: names, a0: regs.a0, uartLast5: tx });
+      missing.length ? `Missing observed kernel path points: ${missing.join(", ")}` : (!allStagesMatch ? "Expected five matching hello bytes at each observed user, kernel-copy, UART_TX, and terminal-output stage." : "Expected observed kernel path and a0=5 after sret, with matching UART_TX and terminal output bytes."),
+      { visited: names, a0: regs.a0, uartLast5: tx, byteStages: stages, stageHex, outputDeltaHex: journey?.outputDeltaHex || null });
   },
   async "B5"({ cpu, events, store, met }) {
     const rec = store["B.B5"] || {};
@@ -2743,9 +2821,11 @@ const lessonPredicates = {
     const lastFive = uartBytes.slice(-5);
     const helloBytes = lastFive.length === 5 && lastFive.every((b, i) => b === "hello".charCodeAt(i));
     const stopAtReturn = replay?.stop?.reason === "breakpoint";
-    return met(verified && sameReturn && helloBytes && stopAtReturn,
-      "Expected seek verification at the first ecall plus replay to the identical recorded return position with a0=5 and UART bytes matching 'hello'.",
-      { restored: seek?.restored || null, seekStop: seek?.stop?.position || null, replay: replay ? { position: replay.position, recordedReturn: replay.recordedReturn, a0: replay.a0, stopReason: replay.stop?.reason, lastFiveBytes: lastFive } : null });
+    const newline = rec.newline;
+    const newlineFound = newline?.stop?.reason === "breakpoint" && newline.a2 === "0x1" && newline.bytesHex === "0a";
+    return met(verified && sameReturn && helloBytes && stopAtReturn && newlineFound,
+      "Expected seek verification and identical hello return state, then a separate one-byte newline write at the next write-stub ecall.",
+      { restored: seek?.restored || null, seekStop: seek?.stop?.position || null, replay: replay ? { position: replay.position, recordedReturn: replay.recordedReturn, a0: replay.a0, stopReason: replay.stop?.reason, lastFiveBytes: lastFive } : null, newline: newline || null });
   },
   async "C1"({ cpu, snap, events, store, met }) {
     const cur = snap.processes.active.find((p) => p.ownedByHart0);
