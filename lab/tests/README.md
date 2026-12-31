@@ -255,3 +255,10 @@ at `_entry` and `start`, mret to S-mode `main`, the before/after `satp` values,
 trampoline `userret` / `sret` path, named init syscalls and init/sh process
 observations, and the raw UART/output prompt bytes `24 20`. This is bounded
 single-build browser evidence; run twice for the requested repeatability check.
+
+### Milestone 1.0 release check (SPEC §7 evidence driver)
+- Run: `node lab/tests/release-check.mjs <repo>/lab/public [--guided-reps 3] [--quick] [--out report.md]` (sequential; one browser/QEMU run at a time).
+- Default guided reps = 3 (lazy-alloc/processes/filesystem/byte-journey/investigation-a); replay/quality runners run once (replay 3× evidence is already durably recorded in logs).
+- `--quick` runs 1 guided rep and skips `replay-full-state`, `browser-experience`, `lazy-alloc-guided`, `machine-correctness` (marked `SKIPPED-QUICK`). `machine-correctness` is `NOT-COVERED` when `gdb-multiarch` is missing; `investigation-a` is `SKIPPED-NOT-YET-LANDED` if absent.
+- PASS rule: exit 0 AND a runner-specific PASS marker in output; reported buildIds must all match manifest buildId (mismatch/no-missing-evidence-as-pass => FAIL). Per-run logs go to `/tmp/opencode/release-check-<ts>/`; the markdown table includes log paths and wall times.
+- The script restores tracked `lab/tests/` evidence files on exit (`git checkout -- lab/tests/`) and never commits/pushes.
