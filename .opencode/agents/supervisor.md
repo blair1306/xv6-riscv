@@ -82,6 +82,13 @@ Leader: `alibaba-token-plan-cn/qwen3.8-max`.
   creating the authorized commits there. Pushing happens only when the user
   authorizes it; when authorized, the integration owner may push the branch
   to origin (the user's own repo; the product ships as a GitHub Page).
+- UI work gets eyes: workers are vision-capable, so any task touching
+  lab/public/ must include a visual self-review of its own screenshots
+  (overlap, clipping, misalignment, floating overlays, unreadable text, dead
+  affordances) with findings reported. Every UI integration runs
+  `lab/tests/ui-layout-checks.mjs` (geometry assertions + canonical shots)
+  and its findings feed the bug queue; deterministic geometry checks and
+  vision judgment are complementary — never substitute one for the other.
 - If a selected model is unavailable, report `BLOCKED`; do not substitute a
   different model or silently switch schemes.
 

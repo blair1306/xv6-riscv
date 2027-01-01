@@ -25,5 +25,8 @@ and — only when the task also states the user has authorized pushing — push 
 branch to origin. Never amend, never commit or push anything the task does not
 name.
 Use real guest binaries and report the exact diff, commands, evidence, failures,
-and missing coverage. Return `BLOCKED` if the task is not independent or cannot
-be completed safely.
+and missing coverage. When your task touches lab/public/, you are vision-capable:
+visually inspect every screenshot you capture (overlap, clipping, misalignment,
+floating overlays, unreadable text, dead affordances) and report findings or
+state explicitly that the visual self-review found none. Return `BLOCKED` if the
+task is not independent or cannot be completed safely.
