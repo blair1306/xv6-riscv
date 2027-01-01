@@ -344,16 +344,21 @@ function stopReasonLabel(reason) {
 function feedOutputHex(hex) {
   if (!hex) return;
   ui.outputText.feedBytes(hexToBytes(hex));
-  const term = $("#terminal");
-  ui.outputText.render(term);
+  renderTerminalOutput();
   if (ui.running) updatePositionLabel();
+}
+
+function renderTerminalOutput() {
+  ui.outputText.render($("#terminal"));
+  const meaningful = ui.outputText.text().split("\n").map((line) => line.trim()).filter(Boolean).slice(-2);
+  $("#terminalStatus").textContent = meaningful.length ? meaningful.join(" · ").slice(-160) : "No output yet";
 }
 
 async function syncOutputFromWorker() {
   const res = await ui.client.call("inspect", { kind: "output" });
   ui.outputText.reset();
   ui.outputText.feedBytes(hexToBytes(res.bytesHex || ""));
-  ui.outputText.render($("#terminal"));
+  renderTerminalOutput();
 }
 
 async function refreshSnapshot({ preserveSourceSelection = true, refreshInspector = true } = {}) {
@@ -482,8 +487,6 @@ function updateHeaderFromSnapshot(snap) {
   else if (["reset", "idle", "user"].includes(reason)) cls = "badge ok";
   setStatus(`${ui.running ? "running · " : ""}${stopReasonLabel(reason)}`, cls.replace("badge ", ""));
   updatePositionLabel();
-  const paused = snap.cpu.privilege;
-  $("#privBadge").textContent = paused ? `priv ${paused}` : "—";
   $("#buildLabel").textContent = `build ${ui.manifest?.buildId?.slice(0, 12) || "—"} · single hart · RV64GC`;
 }
 
@@ -492,18 +495,26 @@ function updateHeaderFromSnapshot(snap) {
 function renderCpu(cpu) {
   const summary = $("#cpuSummary");
   summary.replaceChildren();
-  const cur = cpu.currentProcess;
-  const rows = [
-    ["PC", cpu.pc],
-    ["Privilege", `${cpu.privilege} (${cpu.privilegeCode})`],
-    ["Spec", `pc ${cpu.instruction?.image?.kind || "unknown"}${cpu.instruction?.image?.name ? ":" + cpu.instruction.image.name : ""}`],
-    ["Next PC", cpu.instruction?.disasm?.nextPc || "—"],
-    ["Current process", cur ? `slot ${cur.index} pid ${cur.pid} ${cur.name || "(unnamed)"} ${cur.state}` : "none"],
-    ["satp", `${cpu.csrs.satp.mode} root ${cpu.csrs.satp.rootPa}`],
-    ["Ticks / retired", `${hxToDec(cpu.position.cycles)} / ${hxToDec(cpu.position.retired)}`],
-    ["Stop", cpu.stop ? `${stopReasonLabel(cpu.stop.reason)}${cpu.stop.pc ? " @ " + cpu.stop.pc : ""}` : "—"],
-  ];
-  for (const [k, v] of rows) summary.append(h("div", { class: "kv" + (k === "satp" ? " wide" : "") }, h("span", { text: k }), h("span", { text: v })));
+  const delta = ui.cpuStopDiff;
+  let deltaText;
+  if (delta.status === "baseline") deltaText = "Last-stop delta: baseline";
+  else if (delta.status === "unchanged") deltaText = "Last-stop delta: no CPU changes";
+  else if (delta.status === "unavailable") deltaText = `Last-stop delta: incomplete (${delta.unavailable.length} unavailable)`;
+  else {
+    const changes = delta.changes;
+    const pieces = [];
+    if (changes.pc) pieces.push(`PC ${changes.pc.old}→${changes.pc.value}`);
+    if (changes.privilege) pieces.push(`priv ${changes.privilege.old}→${changes.privilege.value}`);
+    const otherCount = Object.keys(changes).length - Number(Boolean(changes.pc)) - Number(Boolean(changes.privilege));
+    if (otherCount) pieces.push(`+${otherCount} CPU field${otherCount === 1 ? "" : "s"}`);
+    deltaText = `Last-stop delta: ${pieces.join(" · ") || "changed CPU state"}`;
+  }
+  summary.append(
+    h("div", { class: "cpu-summary-primary" },
+      h("span", {}, h("strong", { text: "PC " }), cpu.pc || "—"),
+      h("span", {}, h("strong", { text: "Priv " }), `${cpu.privilege || "—"} (${cpu.privilegeCode ?? "?"})`)),
+    h("div", { class: "cpu-summary-delta", title: deltaText, text: deltaText }),
+  );
 
   const detail = $("#cpuDetail");
   if (ui.cpuTab === "registers") {
@@ -520,7 +531,15 @@ function renderCpu(cpu) {
     else if (cpuDiff.status === "unavailable") cpuSummary.append(h("p", { class: "note label-observed", text: `Comparison incomplete: ${cpuDiff.unavailable.join(", ")} unavailable in prior stop data.` }));
     else cpuSummary.append(h("p", { class: "note label-observed", text: "Observed CPU changes between consecutive stops (PC, privilege, live registers, and CSRs)." }));
     if (diffRows.length) cpuSummary.append(table(["CPU field", "previous stop", "current stop"], diffRows));
-    detail.replaceChildren(cpuSummary, table(["#", "ABI", "value (hex)", "old (previous stop)", "delta"], rows));
+    const process = cpu.currentProcess;
+    const context = table(["Snapshot field", "Value"], [
+      ["Next PC", cpu.instruction?.disasm?.nextPc || "—"],
+      ["Current process", process ? `slot ${process.index} pid ${process.pid} ${process.name || "(unnamed)"} ${process.state}` : "none"],
+      ["satp", `${cpu.csrs.satp.mode} root ${cpu.csrs.satp.rootPa}`],
+      ["Ticks / retired", `${hxToDec(cpu.position.cycles)} / ${hxToDec(cpu.position.retired)}`],
+      ["Stop", cpu.stop ? `${stopReasonLabel(cpu.stop.reason)}${cpu.stop.pc ? " @ " + cpu.stop.pc : ""}` : "—"],
+    ]);
+    detail.replaceChildren(cpuSummary, h("h4", { text: "Current snapshot" }), context, table(["#", "ABI", "value (hex)", "old (previous stop)", "delta"], rows));
     const registerChanges = cpu.registers.map(r => ({ name: r.abi, ...ui.cpuChanges[`reg.${r.abi}`] })).filter(c => c.old !== undefined);
     if (registerChanges.length) detail.prepend(h("div", { class: "callout" }, `Observed CPU register changes since previous stop: ${registerChanges.map(c => `${c.name}: ${c.old} → ${c.value}`).join("; ")}`));
     else detail.prepend(h("p", { class: "note label-observed", text: "Observed live register file (64-bit values shown losslessly in hexadecimal)." }));
@@ -688,8 +707,9 @@ function openSource(file, line) {
   ui.selectedFile = file;
   ui.selectedLine = Number(line);
   ui.sourceMode = "source";
+  setWorkbenchPane("source");
   renderSourceAndDisasm(ui.snapshot?.cpu, false);
-  switchInspector("overview");
+  $("#sourceView").focus({ preventScroll: true });
 }
 
 function findLineRangesInImage(file, line, imgName = null) {
@@ -734,7 +754,8 @@ function renderSourceAndDisasm(cpu, keepSelection = true) {
     const end = Math.min(lines.length, (selectedLine || 1) + 160);
     for (let i = start; i <= end; i++) {
       const lineNode = h("div", {
-        class: "code-line selectable" + (i === currentLine && currentFile ? " current" : ""),
+        class: "code-line selectable" + (i === currentLine && currentFile ? " current" : "") + (i === selectedLine ? " selected-source" : ""),
+        "data-source-line": String(i),
         onclick: () => selectSourceLine(selectedFile, i),
         title: "Click to highlight corresponding instructions without moving the execution cursor",
       }, h("span", { class: "ln", text: i }), h("span", { text: lines[i - 1] ?? "" }));
@@ -783,7 +804,10 @@ function renderSourceAndDisasm(cpu, keepSelection = true) {
     disasmView.replaceChildren(h("p", { class: "note", text: "Image identity unavailable; showing raw addresses only." }));
   }
   const activeView = isDisasm ? disasmView : sourceView;
-  const current = activeView.querySelector(".current");
+  const requestedSource = !isDisasm && selectedFile === ui.selectedFile && selectedLine
+    ? sourceView.querySelector(`[data-source-line="${Number(selectedLine)}"]`)
+    : null;
+  const current = requestedSource || activeView.querySelector(".current");
   if (current) {
     current.scrollIntoView({ block: "nearest", behavior: "instant" });
     const viewRect = activeView.getBoundingClientRect();
@@ -817,6 +841,7 @@ function walkRequest(st) {
 
 function switchInspector(tab) {
   ui.inspectorTab = tab;
+  setWorkbenchPane("inspector");
   for (const b of $$("[data-inspector]")) b.classList.toggle("active", b.dataset.inspector === tab);
   renderInspector();
 }
@@ -853,7 +878,7 @@ function renderOverview(body) {
       h("div", {},
         h("h3", { text: "Current source / instruction" }),
         cpu.instruction?.line
-          ? h("p", {}, h("button", { class: "link", text: `${cpu.instruction.line.file}:${cpu.instruction.line.line}`, onclick: () => openSource(cpu.instruction.line.file, cpu.instruction.line.line) }))
+          ? h("p", {}, h("button", { class: "link", text: `${cpu.instruction.line.file}:${cpu.instruction.line.line}`, "data-source-file": cpu.instruction.line.file, "data-source-line": String(cpu.instruction.line.line), onclick: () => openSource(cpu.instruction.line.file, cpu.instruction.line.line) }))
           : h("p", { class: "note", text: "Instruction is unmapped; raw PC and bytes are shown in the CPU pane." }),
         h("pre", { class: "mono small", text: cpu.instruction?.disasm?.asm || "unavailable" }),
         h("p", { class: "note label-observed", text: "Live machine state; observations are separated from interpretations below." })),
@@ -1653,7 +1678,7 @@ async function doResetFromUI(quiet = false, context = null) {
     context.generation = client.generation;
   }
   ui.workerGeneration = client.generation;
-  ui.outputText.reset(); ui.outputText.render($("#terminal"));
+  ui.outputText.reset(); renderTerminalOutput();
   ui.selectedFile = null; ui.selectedLine = null; ui.sourceSelection = null;
   ui.walk = null; ui.walkResult = null; ui.memResult = null; ui.fsResult = null; ui.devResult = null; ui.eventsResult = null;
   ui.history = []; ui.historyPos = 0;
@@ -1672,6 +1697,7 @@ async function doBootEntry() {
 }
 
 async function doRunToShell() {
+  setWorkbenchPane("terminal", { expandTerminal: true });
   await ui.initPromise;
   if (!ui.initReady || ui.running) return;
   invalidateLessonProgress();
@@ -1681,7 +1707,7 @@ async function doRunToShell() {
     // Clean boot from reset for the boot-gate experience.
     clearCpuChangeBaseline();
     await ui.client.call("reset", { confirmed: true });
-    ui.outputText.reset(); ui.outputText.render($("#terminal"));
+    ui.outputText.reset(); renderTerminalOutput();
     ui.history = []; ui.historyPos = 0;
     ui.fsResult = null; ui.devResult = null;
     const res = await ui.client.call("boot", { mode: "shell", budget: 800000000n }, { timeoutMs: 180000 });
@@ -1800,6 +1826,15 @@ function updateQueuedLabel() {
 function setupTerminal() {
   const form = $("#terminalForm");
   const input = $("#terminalInput");
+  const panel = $(".terminal-panel");
+  const toggle = $("#terminalToggle");
+  toggle.addEventListener("click", () => setTerminalExpanded(panel.dataset.terminalCollapsed !== "false"));
+  input.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && !window.matchMedia("(max-width: 900px)").matches) {
+      ev.preventDefault();
+      setTerminalExpanded(false, { restoreToggle: true });
+    }
+  });
   form.addEventListener("submit", async (ev) => {
     ev.preventDefault();
     if (!ui.initReady) return;
@@ -1818,6 +1853,70 @@ function setupTerminal() {
       updateQueuedLabel();
       toast(`Queued ${res.queuedBytes} byte${res.queuedBytes === 1 ? "" : "s"} at ${res.boundary}; execution not resumed`);
     } catch (e) { toast(e.message, 6000); }
+  });
+}
+
+function setTerminalExpanded(expanded, { restoreToggle = false } = {}) {
+  const panel = $(".terminal-panel");
+  const toggle = $("#terminalToggle");
+  panel.dataset.terminalCollapsed = String(!expanded);
+  toggle.setAttribute("aria-expanded", String(expanded));
+  toggle.textContent = expanded ? "Hide output" : "Show output";
+  if (!expanded && (restoreToggle || $("#terminalForm").contains(document.activeElement))) {
+    toggle.focus({ preventScroll: true });
+  }
+}
+
+function setWorkbenchPane(name, { expandTerminal = false } = {}) {
+  const main = document.querySelector("main");
+  main.dataset.mobilePane = name;
+  const mobile = window.matchMedia("(max-width: 900px)").matches;
+  $(".terminal-panel").dataset.mobileSelected = String(mobile && name === "terminal");
+  for (const button of $$("#mobilePaneSwitcher [data-pane]")) {
+    const selected = button.dataset.pane === name;
+    button.classList.toggle("active", selected);
+    button.setAttribute("aria-pressed", String(selected));
+  }
+  if (name === "cpu" || name === "inspector") {
+    const mode = name === "cpu" ? "cpu" : "inspector";
+    main.dataset.detailMode = mode;
+    $("#detailCpu").classList.toggle("active", mode === "cpu");
+    $("#detailCpu").setAttribute("aria-pressed", String(mode === "cpu"));
+    $("#detailInspector").classList.toggle("active", mode === "inspector");
+    $("#detailInspector").setAttribute("aria-pressed", String(mode === "inspector"));
+  }
+  if (name === "terminal" && (expandTerminal || mobile)) setTerminalExpanded(true);
+}
+
+function setupMobilePaneSwitcher() {
+  const bar = $(".topbar");
+  let lastPaneFocus = null;
+  document.addEventListener("focusin", (event) => {
+    if (event.target?.closest?.(".detail-mode-tabs, #terminalToggle, #mobilePaneSwitcher [data-pane]")) lastPaneFocus = event.target;
+    else if (event.target !== document.body) lastPaneFocus = null;
+  }, true);
+  const update = () => document.documentElement.style.setProperty("--topbar-height", `${bar.getBoundingClientRect().height}px`);
+  update();
+  if (typeof ResizeObserver === "function") new ResizeObserver(update).observe(bar);
+  else window.addEventListener("resize", update);
+  const breakpoint = window.matchMedia("(max-width: 900px)");
+  breakpoint.addEventListener?.("change", (event) => {
+    const active = document.activeElement;
+    const focusedControl = active?.closest?.(".detail-mode-tabs, #terminalToggle, #mobilePaneSwitcher [data-pane]") ? active : lastPaneFocus;
+    const selected = document.querySelector("main").dataset.mobilePane;
+    $(".terminal-panel").dataset.mobileSelected = String(event.matches && selected === "terminal");
+    if (event.matches && selected === "terminal") setTerminalExpanded(true);
+    if (event.matches && focusedControl?.closest?.(".detail-mode-tabs")) {
+      $(`#mobilePaneSwitcher [data-pane="${document.querySelector("main").dataset.detailMode}"]`)?.focus({ preventScroll: true });
+    } else if (event.matches && focusedControl?.id === "terminalToggle") {
+      setWorkbenchPane("terminal", { expandTerminal: true });
+      $('#mobilePaneSwitcher [data-pane="terminal"]')?.focus({ preventScroll: true });
+    } else if (!event.matches && focusedControl?.closest?.("#mobilePaneSwitcher")) {
+      const pane = focusedControl.dataset.pane;
+      const next = pane === "cpu" || pane === "inspector" ? $(`#detail${pane === "cpu" ? "Cpu" : "Inspector"}`)
+        : pane === "terminal" ? $("#terminalToggle") : $("#tabSource");
+      next?.focus({ preventScroll: true });
+    }
   });
 }
 
@@ -1903,7 +2002,7 @@ function renderGuided(body) {
     box.append(h("h4", { text: `${idx + 1}. ${step.title} ${st.done ? "✓ verified" : ""}` }));
     const question = h("p", {}); question.append(glossaryFragment(step.question)); box.append(question);
     if (step.source) {
-      box.append(h("p", {}, h("button", { class: "link", text: `source: ${step.source.file}:${step.source.line}`, onclick: () => openSource(step.source.file, step.source.line) })));
+      box.append(h("p", {}, h("button", { class: "link", text: `source: ${step.source.file}:${step.source.line}`, "data-source-file": step.source.file, "data-source-line": String(step.source.line), onclick: () => openSource(step.source.file, step.source.line) })));
     }
     const actions = h("div", { class: "lesson-actions" });
     for (const action of step.actions || []) {
@@ -1984,7 +2083,7 @@ async function ensureAtShellPrompt(context = null) {
     if (client !== ui.client || context.epoch !== ui.lessonEpoch) throw new Error("Shell preparation was interrupted by reset or worker replacement.");
     context.generation = client.generation;
   }
-  ui.outputText.reset(); ui.outputText.render($("#terminal"));
+  ui.outputText.reset(); renderTerminalOutput();
   const res = await client.call("boot", { mode: "shell", budget: 800000000n }, { timeoutMs: 180000 });
   if (context) assertLessonActionCurrent(context);
   await syncOutputFromWorker();
@@ -3546,37 +3645,6 @@ function toggleTheme() {
   $("#btnTheme").textContent = next === "dark" ? "Light" : "Dark";
 }
 
-function setupResizer() {
-  const resizer = $("#resizer");
-  const inspector = $(".inspector");
-  let startY = 0, startH = 0;
-  const down = (ev) => {
-    startY = ev.clientY ?? 0;
-    startH = inspector.getBoundingClientRect().height;
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up);
-    ev.preventDefault();
-  };
-  const move = (ev) => {
-    if (!ev.clientY) return;
-    const next = Math.max(160, Math.min(window.innerHeight * 0.8, startH + (startY - ev.clientY)));
-    document.querySelector("main").style.setProperty("--inspector-h", next + "px");
-  };
-  const up = () => {
-    window.removeEventListener("pointermove", move);
-    window.removeEventListener("pointerup", up);
-  };
-  resizer.addEventListener("pointerdown", down);
-  resizer.addEventListener("keydown", (ev) => {
-    if (ev.key === "ArrowUp" || ev.key === "ArrowDown") {
-      const rect = inspector.getBoundingClientRect();
-      const delta = ev.key === "ArrowUp" ? 24 : -24;
-      document.querySelector("main").style.setProperty("--inspector-h", Math.max(160, Math.min(window.innerHeight * 0.8, rect.height + delta)) + "px");
-      ev.preventDefault();
-    }
-  });
-}
-
 function toggleShortcutHelp(force) {
   const dialog = $("#shortcutHelp");
   const opening = force ?? dialog.hidden;
@@ -3716,6 +3784,15 @@ function setupEvents() {
   $("#btnWelcomeShell").addEventListener("click", doRunToShell);
   $("#btnWelcomeEntry").addEventListener("click", doBootEntry);
   $("#btnFollow").addEventListener("click", doFollowSystemCall);
+  $$("#mobilePaneSwitcher [data-pane]").forEach((button) => button.addEventListener("click", () => {
+    setWorkbenchPane(button.dataset.pane, { expandTerminal: button.dataset.pane === "terminal" });
+  }));
+  $("#detailInspector").addEventListener("click", () => {
+    setWorkbenchPane("inspector");
+  });
+  $("#detailCpu").addEventListener("click", () => {
+    setWorkbenchPane("cpu");
+  });
   $("#btnTheme").addEventListener("click", toggleTheme);
   $("#btnRestartWorker").addEventListener("click", restartWorker);
   $("#tabSource").addEventListener("click", () => { ui.sourceMode = "source"; renderSourceAndDisasm(ui.snapshot?.cpu, false); });
@@ -3750,7 +3827,18 @@ function setupEvents() {
     }
     if (ev.key === "Escape" && help && !help.hidden) { ev.preventDefault(); toggleShortcutHelp(false); return; }
     if (help && !help.hidden) return;
-    if (t?.id === "terminal" || t?.closest?.("#terminalForm")) return;
+    if (ev.key === "/" && t?.id !== "terminalInput" && !t?.closest?.("#terminalForm")) {
+      ev.preventDefault();
+      setWorkbenchPane("terminal", { expandTerminal: true });
+      $("#terminalInput").focus({ preventScroll: true });
+      return;
+    }
+    if (t?.id === "terminal") {
+      return;
+    }
+    if (t?.closest?.("#terminalForm")) {
+      return;
+    }
     const interactive = ["button", "a", "summary", "select"].includes(tag) || t?.matches?.('[role="button"], [role="tab"]');
     if ((ev.key === " " || ev.key === "Enter") && interactive) return;
     if (["input", "textarea", "select"].includes(tag) || t?.isContentEditable) return;
@@ -3765,7 +3853,6 @@ function setupEvents() {
     else if (key === "e") { ev.preventDefault(); doBootEntry(); }
     else if (key === "g") { ev.preventDefault(); doRunToShell(); }
     else if (key === "t") { ev.preventDefault(); toggleTheme(); }
-    else if (ev.key === "/") { ev.preventDefault(); $("#terminalInput").focus(); }
     else if (ev.key === "?") { ev.preventDefault(); toggleShortcutHelp(); }
     else if (/^[1-8]$/.test(ev.key)) {
       const tabs = $$('[data-inspector]');
@@ -3828,8 +3915,8 @@ async function initWithWorker() {
 async function init() {
   setTransportReady(false);
   initTheme();
+  setupMobilePaneSwitcher();
   setupEvents();
-  setupResizer();
   setupTerminal();
   ui.client = new WorkerClient();
   wireClient();
