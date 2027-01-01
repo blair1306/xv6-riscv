@@ -218,9 +218,19 @@ const ui = {
   byteJourney: null,
 };
 
+function positionToast() {
+  const topbar = $(".topbar");
+  const welcome = $("#welcomeCard");
+  const topbarBottom = topbar?.getBoundingClientRect().bottom || 0;
+  const welcomeBottom = welcome && !welcome.hidden ? welcome.getBoundingClientRect().bottom : 0;
+  const paneHeaderBottom = $(".source-pane .pane-header")?.getBoundingClientRect().bottom || 0;
+  $("#toast").style.top = `${Math.ceil(Math.max(topbarBottom, welcomeBottom, paneHeaderBottom) + 8)}px`;
+}
+
 function toast(text, ms = 3000) {
   const t = $("#toast");
   t.textContent = text;
+  positionToast();
   t.hidden = false;
   clearTimeout(toast._timer);
   toast._timer = setTimeout(() => { t.hidden = true; }, ms);
