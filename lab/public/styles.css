@@ -158,8 +158,9 @@ html[data-theme="light"] .terminal { background: #10151c; color: #ecf2f8; }
 .terminal-form input { flex: 1 1 auto; min-width: 0; font-family: var(--mono); }
 .terminal-status { padding: 0 10px 8px; }
 .toast {
-  position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); background: var(--ink); color: var(--panel);
-  padding: 8px 14px; border-radius: 999px; z-index: 50; max-width: 90vw; box-shadow: 0 4px 20px rgba(0,0,0,0.25);
+  position: fixed; top: 100px; right: 14px; background: var(--ink); color: var(--panel);
+  padding: 8px 14px; border-radius: 999px; z-index: 50; max-width: min(520px, calc(100vw - 28px));
+  box-shadow: 0 4px 20px rgba(0,0,0,0.25);
 }
 .lesson-step { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; margin: 8px 0; }
 .lesson-step.done { border-color: var(--ok); background: var(--ok-bg); }
@@ -190,6 +191,13 @@ th button.link, button.link { border: 0; background: transparent; color: var(--a
   .welcome > div:first-of-type { min-width: 0; flex: 1 1 100%; }
   .welcome-actions { width: 100%; margin-left: 0; }
   .code-view, .scroll-panel { max-height: 300px; }
+}
+@media (max-width: 700px) {
+  .cpu-summary { grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 12px; }
+  .kv { display: grid; grid-template-columns: minmax(0, 1fr); justify-content: initial; gap: 4px; padding: 8px 0; }
+  .kv span:last-child { text-align: left; }
+  .cpu-summary .wide { grid-column: auto; }
+  .toast { left: 8px; right: 8px; max-width: none; max-height: min(30vh, 180px); overflow-y: auto; border-radius: 10px; }
 }
 @media (prefers-reduced-motion: reduce) {
   * { scroll-behavior: auto !important; animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }

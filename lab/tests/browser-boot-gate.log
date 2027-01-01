@@ -3,9 +3,9 @@
 > node boot-gate.mjs
 
 browser=159.0.8154.112 executable=/usr/bin/google-chrome
-PASS browser cold run 1 seconds=13.001 buildId=e3fd19e8f9dc28c6081080fc9cd7b25c38837a7eea2a08178de94b220efc57fb
+PASS browser cold run 1 seconds=12.796 buildId=fd27f3150c8736ab1c8bcd9622c144a893062a84ab10e088c5f9ab590d97e459
 boot="\nxv6 kernel is booting\n\ninit: starting sh\n$ " echo="echo hello\nhello\n$ " ls="ls\n.              1 1 1024\n..             1 1 1024\nREADME         2 2 2441\ncat            2 3 35504\necho           2 4 34408\nforktest       2 5 31360\ngrep           2 6 42864\ninit           2 7 34888\nkill           2 8 34336\nln             2 9 34152\nls             2 10 41632\nmkdir          2 11 34400\nrm             2 12 34384\nsh             2 13 56240\nstressfs       2 14 35280\nusertests      2 15 207008\ngrind          2 16 50400\nwc             2 17 36384\nzombie         2 18 33760\nlogstress      2 19 36304\nforphan        2 20 35224\ndorphan        2 21 34680\nsync           2 22 33832\nconsole        3 23 0\n$ "
-PASS browser cold run 2 seconds=12.722 buildId=e3fd19e8f9dc28c6081080fc9cd7b25c38837a7eea2a08178de94b220efc57fb
+PASS browser cold run 2 seconds=12.469 buildId=fd27f3150c8736ab1c8bcd9622c144a893062a84ab10e088c5f9ab590d97e459
 boot="\nxv6 kernel is booting\n\ninit: starting sh\n$ " echo="echo hello\nhello\n$ " ls="ls\n.              1 1 1024\n..             1 1 1024\nREADME         2 2 2441\ncat            2 3 35504\necho           2 4 34408\nforktest       2 5 31360\ngrep           2 6 42864\ninit           2 7 34888\nkill           2 8 34336\nln             2 9 34152\nls             2 10 41632\nmkdir          2 11 34400\nrm             2 12 34384\nsh             2 13 56240\nstressfs       2 14 35280\nusertests      2 15 207008\ngrind          2 16 50400\nwc             2 17 36384\nzombie         2 18 33760\nlogstress      2 19 36304\nforphan        2 20 35224\ndorphan        2 21 34680\nsync           2 22 33832\nconsole        3 23 0\n$ "
-END_EPOCH= 1798771668
+END_EPOCH= 1798773865
 EXIT_CODE=0
