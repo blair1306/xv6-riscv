@@ -77,6 +77,7 @@ try {
     await call("breakpoint", { action: "clear-all" });
     const faultStop = await call("run", { budget: 2_000_000_000n }, timeoutMs);
     const cpuAtFault = await call("inspect", { kind: "cpu" });
+    const faultSnapshot = await call("inspect", { kind: "snapshot", eventLimit: 100 });
     const beforeWalk = await call("inspect", { kind: "walk", va: cpuAtFault.csrs.stval.raw, access: "write", priv: "U" });
     const faultProcess = cpuAtFault.currentProcess?.pid;
     await call("breakpoint", { addr: cpuAtFault.csrs.sepc.raw, image: "usertests" });
@@ -91,7 +92,7 @@ try {
     await call("run", { budget: 2_000_000_000n }, timeoutMs);
     const transcript = output;
     w.terminate();
-    return { buildId: hello.buildId, transcript, firstAttemptStop, beforeFault, firstWalk, faultStop, cpuAtFault, beforeWalk, faultProcess, retryStop, cpuBeforeRetry, retryWalk, retryRegister, retryStep, retryMemory };
+    return { buildId: hello.buildId, transcript, firstAttemptStop, beforeFault, firstWalk, faultStop, cpuAtFault, faultSnapshot, beforeWalk, faultProcess, retryStop, cpuBeforeRetry, retryWalk, retryRegister, retryStep, retryMemory };
   }, { timeoutMs, nativeFault, storeContract, buildId: manifest.buildId });
   assert.match(result.transcript, /lazy_alloc: OK/);
   assert.match(result.transcript, /ALL TESTS PASSED/);
@@ -105,6 +106,14 @@ try {
   assert.equal(result.cpuAtFault.csrs.scause.raw, "0xf");
   assert.equal(result.cpuAtFault.csrs.stval.raw, nativeFault.stval);
   assert.equal(result.cpuAtFault.csrs.sepc.raw, nativeFault.sepc);
+  const currentFaultEvent = result.faultSnapshot.events.events.find((event) =>
+    event.kind === "trap" && !event.interrupt && event.code === 15 &&
+    event.cause === result.cpuAtFault.csrs.scause.raw &&
+    event.tval === result.cpuAtFault.csrs.stval.raw &&
+    event.after === result.faultSnapshot.position.cycles &&
+    result.faultSnapshot.cpu.stop.reason === "trap_filter");
+  assert(currentFaultEvent, "fault context must match the exact current stop event, not a latched scause alone");
+  assert.equal(currentFaultEvent.fromPriv, 0, "faulting privilege must come from the observed trap event");
   assert.equal(result.cpuAtFault.currentProcess.pid, result.beforeFault.currentProcess.pid);
   assert.equal(result.beforeWalk.walk.status, "fault");
   assert.equal(result.beforeWalk.walk.levels.at(-1).flags.V, false);

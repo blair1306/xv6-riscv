@@ -34,6 +34,20 @@ try {
   evidence.browser = browser.version();
   const context = await browser.newContext({ serviceWorkers: "block" });
   const page = await context.newPage();
+  await page.addInitScript(() => {
+    window.__guestRpcs = [];
+    const NativeWorker = window.Worker;
+    window.Worker = class extends NativeWorker {
+      constructor(...args) {
+        super(...args);
+        const send = this.postMessage.bind(this);
+        this.postMessage = (message, transfer) => {
+          window.__guestRpcs.push({ type: message?.type, args: message?.args });
+          return send(message, transfer);
+        };
+      }
+    };
+  });
   page.on("dialog", dialog => dialog.accept());
   page.on("pageerror", e => console.error(`pageerror=${e.message}`));
   const base = `http://127.0.0.1:${server.address().port}/`;
@@ -52,6 +66,27 @@ try {
   await page.locator('.tab[data-inspector="guided"]').click();
   await page.locator("select").selectOption("C");
   evidence.positive.push({ step: "C1", predicateEvidence: await clickAndCapture(page, /Run usertests lazy_alloc/, 240_000) });
+  await page.locator('[data-inspector="memory"]').click();
+  const faultShortcut = page.getByRole("button", { name: "Walk this observed U-mode fault" });
+  await faultShortcut.waitFor({ state: "visible" });
+  const rpcStart = await page.evaluate(() => window.__guestRpcs.length);
+  await faultShortcut.click();
+  await page.locator("#inspectorBody .label-observed").filter({ hasText: "Observed U-mode page fault at current stop" }).waitFor();
+  const faultWalkUi = {
+    result: await page.locator('[aria-label="Translation result"]').innerText(),
+    context: await page.locator("#inspectorBody .label-observed").innerText(),
+    selects: await page.locator("#inspectorBody select").evaluateAll(nodes => nodes.map(node => node.value)),
+    requests: await page.evaluate(start => window.__guestRpcs.slice(start), rpcStart),
+  };
+  assert.match(faultWalkUi.result, /No translation/);
+  assert.match(faultWalkUi.context, /scause 0xf/);
+  assert.match(faultWalkUi.context, /stval 0x15000/);
+  assert.match(faultWalkUi.context, /PID \d+'s saved root/);
+  assert.deepEqual(faultWalkUi.selects.slice(0, 3), ["process", "write", "U"]);
+  assert(faultWalkUi.requests.length > 0 && faultWalkUi.requests.every(r => r.type === "inspect"),
+    `fault walk must only inspect; got ${JSON.stringify(faultWalkUi.requests)}`);
+  evidence.positive.push({ step: "C1 Explorer fault shortcut", faultWalkUi });
+  await page.locator('.tab[data-inspector="guided"]').click();
   const c2 = await clickAndCapture(page, /Run to retry, inspect mapping/, 240_000);
   const c2Position = c2.position;
   assert.equal(c2Position, c2.retry.step.position.cycles, "C2 predicate position must equal the actual retired-step position");
@@ -123,5 +158,9 @@ try {
   evidence.regression.obsoleteSeekBlockedAfterWorkerReplacement = true;
   console.log(`PASS guided lazy_alloc buildId=${evidence.buildId} browser=${evidence.browser}`);
   console.log(JSON.stringify(evidence, null, 2));
-  await writeFile(resolve(import.meta.dirname, "lazy-alloc-guided-evidence.json"), JSON.stringify(evidence, null, 2) + "\n");
+  const evidencePath = process.env.LAZY_ALLOC_GUIDED_EVIDENCE
+    ? resolve(process.env.LAZY_ALLOC_GUIDED_EVIDENCE)
+    : resolve(import.meta.dirname, "lazy-alloc-guided-evidence.json");
+  await writeFile(evidencePath, JSON.stringify(evidence, null, 2) + "\n");
+  console.log(`evidence=${evidencePath}`);
 } finally { await browser?.close(); server.close(); }

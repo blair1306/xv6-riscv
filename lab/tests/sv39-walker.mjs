@@ -15,7 +15,10 @@ const manifest = JSON.parse(await readFile(resolve(publicDir, "assets/manifest.j
 assert.equal(manifest.engineApiVersion, 2);
 assert.equal(manifest.nativeBoot?.passed, true);
 assert.equal(manifest.nativeFixture?.passed, true);
-assert.equal(manifest.sourceRevision, sourceRevision);
+if (process.env.SV39_ALLOW_SOURCE_REVISION_MISMATCH !== "1")
+  assert.equal(manifest.sourceRevision, sourceRevision);
+else
+  console.warn(`WARNING using existing built assets from ${manifest.sourceRevision} with source HEAD ${sourceRevision}`);
 assert.equal(manifest.nativeFixture?.buildId, manifest.buildId);
 const mime = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".wasm": "application/wasm", ".json": "application/json", ".img": "application/octet-stream", ".bin": "application/octet-stream" };
 const server = createServer(async (req, res) => {
@@ -55,16 +58,19 @@ try {
   if (!(await page.locator("#btnPause").isDisabled())) await page.locator("#btnPause").click();
   await page.waitForFunction(() => !document.querySelector("#btnRun")?.disabled);
   await page.locator('[data-inspector="memory"]').click();
+  assert.equal(await page.getByRole("button", { name: "Walk this observed U-mode fault" }).count(), 0,
+    "a latched CSR at an ordinary stop must not offer a fault shortcut");
   await page.locator("#inspectorBody select").first().selectOption("process");
   await page.locator("#inspectorBody input[type=number]").first().fill("0");
   const vaInput = page.locator("#inspectorBody input[type=text]").nth(1);
   await vaInput.fill("0x392");
   await page.getByRole("button", { name: "Walk", exact: true }).click();
-  await page.waitForFunction(() => document.querySelector(".sv39-final")?.textContent.includes("Computed PA"));
+  await page.waitForFunction(() => [...document.querySelectorAll(".sv39-final")].some((el) => el.textContent.includes("Computed PA")));
   const rendered = await page.evaluate(() => ({
     text: document.querySelector("#inspectorBody")?.innerText,
     rows: [...document.querySelectorAll(".sv39-level table tbody tr.sv39-walked")].map((tr) => [...tr.cells].map((c) => c.textContent.trim())),
-    pa: document.querySelector(".sv39-final")?.innerText,
+    pa: [...document.querySelectorAll(".sv39-final")].find((el) => el.textContent.includes("Computed PA"))?.innerText,
+    translation: document.querySelector('[aria-label="Translation result"]')?.innerText,
     worker: window.__sv39Workers.at(-1),
   }));
   assert.equal(rendered.rows.length, 3, `expected 3 lit walked entries, got ${rendered.rows.length}`);
@@ -80,6 +86,12 @@ try {
       worker.addEventListener("message", onMessage);
       worker.postMessage({ type, requestId, generation: worker.__sv39Generation, args });
     });
+    const beforeWalk = await call("inspect", { kind: "walk", va: "0x392", access: "exec", priv: "U", rootKind: "process", procIndex: 0 });
+    const beforePtes = [];
+    for (const level of beforeWalk.walk.levels) {
+      const read = await call("inspect", { kind: "memory", memKind: "physical", pa: level.pteAddr, length: 8 });
+      beforePtes.push(read.bytesHex);
+    }
     const walk = await call("inspect", { kind: "walk", va: "0x392", access: "exec", priv: "U", rootKind: "process", procIndex: 0 });
     const records = [];
     for (const level of walk.walk.levels) {
@@ -88,33 +100,42 @@ try {
       for (let i = 7; i >= 0; i--) value = (value << 8n) | BigInt(parseInt(read.bytesHex.slice(i * 2, i * 2 + 2), 16));
       records.push({ level: level.level, expected: level.pte, observed: `0x${value.toString(16)}`, bytesHex: read.bytesHex });
     }
-    return { walk, records };
+    return { walk, records, beforePtes };
   });
   assert.equal(checks.walk.walk.levels.length, 3);
   for (let i = 0; i < checks.records.length; i++) {
     assert.equal(checks.records[i].observed, checks.walk.walk.levels[i].pte, `worker PTE bytes mismatch at L${checks.records[i].level}`);
     assert.equal(rendered.rows[i][1], checks.records[i].observed, `rendered raw PTE mismatch at L${checks.records[i].level}`);
+    assert.equal(checks.records[i].bytesHex, checks.beforePtes[i], `read-only inspection changed PTE bytes at L${checks.records[i].level}`);
   }
   const leaf = checks.walk.walk.levels.find((x) => x.leaf);
   const expectedPa = `0x${((BigInt(leaf.ppn) << 12n) | 0x392n).toString(16)}`;
   assert.match(rendered.pa, new RegExp(expectedPa));
   assert.equal(checks.walk.walk.pa, expectedPa);
-  const screenshotDir = resolve(root, "../sv39-screenshots");
+  assert.match(rendered.translation, new RegExp(`0x392.*${expectedPa}`));
+  assert.match(rendered.text, /Raw PTE details/);
+  assert.equal(await page.locator("#inspectorBody select").first().inputValue(), "process", "root choice must survive the completed walk");
+  assert.equal(await page.getByRole("button", { name: "SP", exact: true }).count(), 1, "SP preset must use the snapshot's ABI register array");
+  const screenshotDir = process.env.SV39_SCREENSHOTS_DIR ? resolve(process.env.SV39_SCREENSHOTS_DIR) : null;
   const scrollToPanelPart = async (selector) => page.locator("#inspectorBody").evaluate((body, target) => { const el = body.querySelector(target); body.scrollTop = Math.max(0, el?.offsetTop || 0); }, selector);
-  await mkdir(screenshotDir, { recursive: true });
-  await scrollToPanelPart(".sv39-walk-visual");
-  await page.screenshot({ path: resolve(screenshotDir, "user-walk-light.png"), fullPage: true });
-  await page.locator("#btnTheme").click();
-  await page.screenshot({ path: resolve(screenshotDir, "user-walk-dark.png"), fullPage: true });
-  await page.locator("#btnTheme").click();
+  if (screenshotDir) {
+    await mkdir(screenshotDir, { recursive: true });
+    await scrollToPanelPart(".sv39-walk-visual");
+    await page.screenshot({ path: resolve(screenshotDir, "user-walk-light.png"), fullPage: true });
+    await page.locator("#btnTheme").click();
+    await page.screenshot({ path: resolve(screenshotDir, "user-walk-dark.png"), fullPage: true });
+    await page.locator("#btnTheme").click();
+  }
   await page.locator(".sv39-level summary").first().click();
   await page.locator(".sv39-level button").first().click();
   await page.waitForFunction(() => document.querySelector(".sv39-level table tbody tr")?.parentElement?.children.length === 512);
-  await scrollToPanelPart(".sv39-level");
-  await page.screenshot({ path: resolve(screenshotDir, "pte-expanded-light.png"), fullPage: true });
-  await page.locator("#btnTheme").click();
-  await page.screenshot({ path: resolve(screenshotDir, "pte-expanded-dark.png"), fullPage: true });
-  await page.locator("#btnTheme").click();
+  if (screenshotDir) {
+    await scrollToPanelPart(".sv39-level");
+    await page.screenshot({ path: resolve(screenshotDir, "pte-expanded-light.png"), fullPage: true });
+    await page.locator("#btnTheme").click();
+    await page.screenshot({ path: resolve(screenshotDir, "pte-expanded-dark.png"), fullPage: true });
+    await page.locator("#btnTheme").click();
+  }
 
   await vaInput.fill("0x100000");
   await page.getByRole("button", { name: "Walk", exact: true }).click();
@@ -123,13 +144,45 @@ try {
   assert.match(dead, /fault/i);
   assert.match(dead, /invalid PTE|V=0/);
   assert.match(dead, /0x0/);
-  await scrollToPanelPart(".sv39-walk-visual");
-  await page.screenshot({ path: resolve(screenshotDir, "unmapped-light.png"), fullPage: true });
-  await page.locator("#btnTheme").click();
-  await page.screenshot({ path: resolve(screenshotDir, "unmapped-dark.png"), fullPage: true });
+  if (screenshotDir) {
+    await scrollToPanelPart(".sv39-walk-visual");
+    await page.screenshot({ path: resolve(screenshotDir, "unmapped-light.png"), fullPage: true });
+    await page.locator("#btnTheme").click();
+    await page.screenshot({ path: resolve(screenshotDir, "unmapped-dark.png"), fullPage: true });
+  }
   const geometry = await page.evaluate(() => ({ innerHeight, scrollHeight: document.documentElement.scrollHeight, panelClient: document.querySelector("#inspectorBody").clientHeight, panelScroll: document.querySelector("#inspectorBody").scrollHeight }));
   console.log("GEOMETRY", JSON.stringify(geometry));
-  console.log("SCREENSHOTS", screenshotDir);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const mobile = await page.evaluate(() => ({ width: innerWidth, height: innerHeight, inspectorVisible: !!document.querySelector("#inspectorBody")?.isConnected, translationVisible: !!document.querySelector('[aria-label="Translation result"]') }));
+  assert.equal(mobile.width, 390);
+  assert(mobile.inspectorVisible && mobile.translationVisible, `mobile walk UI unavailable: ${JSON.stringify(mobile)}`);
+  if (screenshotDir) await page.screenshot({ path: resolve(screenshotDir, "mobile-unmapped.png"), fullPage: true });
+  await page.evaluate(() => {
+    const worker = window.__sv39Workers.at(-1);
+    const send = worker.postMessage.bind(worker);
+    worker.__holdWalk = true;
+    worker.__heldWalkMessages = [];
+    worker.postMessage = (message, transfer) => {
+      if (worker.__holdWalk && message?.type === "inspect" && message.args?.kind === "walk") {
+        worker.__heldWalkMessages.push([message, transfer]);
+        return;
+      }
+      send(message, transfer);
+    };
+  });
+  await page.getByRole("button", { name: "Walk", exact: true }).click();
+  await page.locator('[data-inspector="overview"]').click();
+  await page.evaluate(() => {
+    const worker = window.__sv39Workers.at(-1);
+    worker.__holdWalk = false;
+    for (const [message, transfer] of worker.__heldWalkMessages) worker.postMessage(message, transfer);
+    worker.__heldWalkMessages = [];
+  });
+  await page.waitForTimeout(100);
+  assert.match(await page.locator("#inspectorBody").innerText(), /Observed stop:/);
+  assert.equal(await page.locator("#inspectorBody .sv39-final").count(), 0, "late walk reply must not overwrite the newly selected inspector pane");
+  console.log("MOBILE", JSON.stringify(mobile));
+  console.log("SCREENSHOTS", screenshotDir || "disabled");
   assert(geometry.scrollHeight <= geometry.innerHeight, `single viewport overflow: ${JSON.stringify(geometry)}`);
   console.log("PASS real UI Sv39 walk: three observed PTEs match independent guest RAM reads; computed PA agrees");
   console.log(`PASS unmapped VA dead-end: ${dead.match(/L[0-2].{0,180}/s)?.[0] || "invalid PTE shown"}`);

@@ -222,6 +222,8 @@ const ui = {
   inspectorTab: "overview",
   walk: null,
   walkResult: null,
+  memoryRenderSeq: 0,
+  memoryRequestSeq: 0,
   memResult: null,
   memKind: "physical",
   memAddr: "0x80000000",
@@ -369,6 +371,7 @@ async function syncOutputFromWorker() {
 }
 
 async function refreshSnapshot({ preserveSourceSelection = true, refreshInspector = true } = {}) {
+  ui.memoryRenderSeq++;
   const snap = await ui.client.call("inspect", { kind: "snapshot", eventLimit: 100 });
   ui.snapshot = snap;
   updateCpuChangeComparison(snap);
@@ -380,8 +383,20 @@ async function refreshSnapshot({ preserveSourceSelection = true, refreshInspecto
   renderCpu(snap.cpu);
   renderSourceAndDisasm(snap.cpu);
   if (ui.inspectorTab === "memory" && ui.walk && refreshInspector) {
-    try { ui.walkResult = await ui.client.call("inspect", walkRequest(ui.walk)); }
-    catch (e) { ui.walkResult = { error: e.message }; }
+    const context = ui.walk.faultContext;
+    const slot = context ? snap.processes?.slots?.[context.processIndex] : null;
+    const sameFaultProcess = !context || (slot?.used && Number(slot.pid) === context.processPid &&
+      slot.pagetable === context.savedRoot);
+    if (sameFaultProcess) {
+      try {
+        const nextResult = await ui.client.call("inspect", walkRequest(ui.walk));
+        if (ui.snapshot === snap && ui.walk?.faultContext === context) {
+          ui.walkResult = nextResult;
+          if (context) context.walkPosition = snap.position.cycles;
+        }
+      }
+      catch (e) { if (ui.snapshot === snap && ui.walk?.faultContext === context) ui.walkResult = { error: e.message }; }
+    }
   }
   if (refreshInspector) await renderInspector();
   return snap;
@@ -844,7 +859,9 @@ function walkRequest(st) {
   if (st.rootKind === "active" || st.rootKind === "kernel") return { ...common, rootKind: st.rootKind };
   if (st.rootKind === "process") return { ...common, rootKind: "process", procIndex: st.procIndex };
   const raw = st.satpInput || "0";
-  return { ...common, root: (toBN(raw) >> 60n) === 8n ? { satp: raw, label: "explicit satp" } : { pagetable: raw, label: "explicit root PA" } };
+  const explicitSatp = /^satp\s*:/i.test(raw);
+  const value = explicitSatp ? raw.replace(/^satp\s*:/i, "").trim() : raw;
+  return { ...common, root: explicitSatp || (toBN(value) >> 60n) === 8n ? { satp: value, label: "explicit satp" } : { pagetable: value, label: "explicit root PA" } };
 }
 
 function switchInspector(tab) {
@@ -855,6 +872,7 @@ function switchInspector(tab) {
 }
 
 async function renderInspector() {
+  ui.memoryRenderSeq++;
   const body = $("#inspectorBody");
   if (!ui.snapshot) return;
   const tab = ui.inspectorTab;
@@ -952,20 +970,29 @@ function debugControls() {
 }
 
 async function renderMemory(body) {
+  const renderSeq = ++ui.memoryRenderSeq;
+  const renderClient = ui.client, renderWorker = ui.client?.worker;
+  const renderGeneration = ui.client?.generation, renderSnapshot = ui.snapshot;
+  const renderPosition = ui.snapshot?.position?.cycles;
+  const stillOwned = () => renderSeq === ui.memoryRenderSeq && ui.client === renderClient &&
+    ui.client?.worker === renderWorker && ui.client?.generation === renderGeneration &&
+    ui.snapshot === renderSnapshot && ui.snapshot?.position?.cycles === renderPosition &&
+    ui.inspectorTab === "memory" && ui.layoutMode === "explorer";
   const wrap = h("div", {});
   wrap.append(h("h3", { text: "Physical memory & Sv39 translation" }));
   const walkNote = h("p", { class: "note label-readonly" }); walkNote.append(glossaryFragment("The Sv39 walk below is a read-only software walk; it is not an observed hardware translation and never sets A/D bits. Observed page faults appear in the timeline with scause/stval evidence.")); wrap.append(walkNote);
   const rootSel = h("select", {},
-    h("option", { value: "active", text: "active satp" }),
-    h("option", { value: "kernel", text: "kernel_pagetable" }),
-    h("option", { value: "process", text: "current process saved root" }),
-    h("option", { value: "satp", text: "explicit satp/root" }));
+    h("option", { value: "active", text: "active satp", selected: (ui.walk?.rootKind || "active") === "active" ? true : undefined }),
+    h("option", { value: "kernel", text: "kernel_pagetable", selected: ui.walk?.rootKind === "kernel" ? true : undefined }),
+    h("option", { value: "process", text: "current process saved root", selected: ui.walk?.rootKind === "process" ? true : undefined }),
+    h("option", { value: "satp", text: "explicit satp/root", selected: ui.walk?.rootKind === "satp" ? true : undefined }));
   const procIdx = h("input", { type: "number", placeholder: "slot", value: ui.walk?.procIndex ?? "", style: "width:80px" });
-  const satpIn = h("input", { type: "text", placeholder: "satp or root PA hex", value: ui.walk?.satpInput || "", style: "min-width:190px" });
+  const satpIn = h("input", { type: "text", placeholder: "satp or root PA hex (Bare: satp:0x0)", value: ui.walk?.satpInput || "", style: "min-width:190px" });
   const vaIn = h("input", { type: "text", value: ui.walk?.va || ui.snapshot?.cpu?.pc || "0x0", style: "min-width:160px", "aria-label": "Virtual address" });
   const accessSel = h("select", {}, ...["read", "write", "exec"].map((x) => h("option", { value: x, text: x, selected: (ui.walk?.access || "read") === x ? true : undefined })));
   const privSel = h("select", {}, ...["U", "S", "M"].map((x) => h("option", { value: x, text: x, selected: (ui.walk?.priv || "U") === x ? true : undefined })));
   const walkBtn = h("button", { class: "btn primary small", text: "Walk", onclick: async () => {
+    const requestSeq = ++ui.memoryRequestSeq;
     const kind = rootSel.value;
     const st = { kind: "walk", rootKind: kind, procIndex: procIdx.value !== "" ? Number(procIdx.value) : undefined, satpInput: satpIn.value.trim(), va: vaIn.value.trim(), access: accessSel.value, priv: privSel.value };
     try {
@@ -975,23 +1002,74 @@ async function renderMemory(body) {
       else if (kind === "process") args = { kind: "walk", va: vaIn.value.trim(), access: accessSel.value, priv: privSel.value, rootKind: "process", procIndex: procIdx.value !== "" ? Number(procIdx.value) : undefined };
       else {
         const raw = satpIn.value.trim();
-        const b = toBN(raw);
-        const isSatp = (b >> 60n) === 8n;
-        args = { kind: "walk", va: vaIn.value.trim(), access: accessSel.value, priv: privSel.value, root: isSatp ? { satp: raw, label: "explicit satp" } : { pagetable: raw, label: "explicit root PA" } };
+        const explicitSatp = /^satp\s*:/i.test(raw);
+        const value = explicitSatp ? raw.replace(/^satp\s*:/i, "").trim() : raw;
+        const isSatp = explicitSatp || (toBN(value) >> 60n) === 8n;
+        args = { kind: "walk", va: vaIn.value.trim(), access: accessSel.value, priv: privSel.value, root: isSatp ? { satp: value, label: "explicit satp" } : { pagetable: value, label: "explicit root PA" } };
       }
       const res = await ui.client.call("inspect", args);
+      if (!stillOwned() || requestSeq !== ui.memoryRequestSeq) return;
       ui.walk = st;
       ui.walkResult = res;
       await renderMemory(body);
-    } catch (e) { toast(`Walk failed: ${e.message}`, 5000); }
+    } catch (e) { if (stillOwned() && requestSeq === ui.memoryRequestSeq) toast(`Walk failed: ${e.message}`, 5000); }
   }});
+  const fault = ui.snapshot?.cpu?.csrs;
+  const stop = ui.snapshot?.cpu?.stop;
+  const faultEvent = ui.snapshot?.events?.events?.find((event) =>
+    event.kind === "trap" && !event.interrupt &&
+    event.after === ui.snapshot?.position?.cycles &&
+    stop?.reason === "trap_filter" &&
+    event.cause === fault?.scause?.raw && event.tval === fault?.stval?.raw &&
+    [12, 13, 15].includes(event.code) && event.fromPriv === 0);
+  if (stop?.reason === "trap_filter" && faultEvent && ui.snapshot?.cpu?.currentProcess?.index !== undefined) {
+    const faultBtn = h("button", { class: "btn small", text: "Walk this observed U-mode fault", onclick: async () => {
+      const requestSeq = ++ui.memoryRequestSeq;
+      const context = {
+        kind: "current-observed-fault", eventSeq: faultEvent.seq, stopPosition: ui.snapshot.position.cycles,
+        cause: faultEvent.cause, stval: faultEvent.tval, fromPriv: "U",
+        processIndex: ui.snapshot.cpu.currentProcess.index,
+      };
+      const slot = ui.snapshot.processes?.slots?.[context.processIndex];
+      if (!slot?.used || Number(slot.pid) !== ui.snapshot.cpu.currentProcess.pid || !slot.pagetable) return;
+      context.processPid = Number(slot.pid);
+      context.savedRoot = slot.pagetable;
+      const st = { kind: "walk", rootKind: "process", procIndex: context.processIndex,
+        va: context.stval, access: faultEvent.code === 12 ? "exec" : (faultEvent.code === 15 ? "write" : "read"),
+        priv: "U", faultContext: context };
+      try {
+        const res = await ui.client.call("inspect", { kind: "walk", va: st.va, access: st.access, priv: st.priv, rootKind: "process", procIndex: st.procIndex });
+        if (!stillOwned() || requestSeq !== ui.memoryRequestSeq) return;
+        context.walkPosition = context.stopPosition;
+        ui.walk = st;
+        ui.walkResult = res;
+        await renderMemory(body);
+      } catch (e) { if (stillOwned() && requestSeq === ui.memoryRequestSeq) toast(`Fault walk failed: ${e.message}`, 5000); }
+    }});
+    wrap.append(faultBtn);
+  }
   const preset = (label, value) => h("button", { class: "btn small", text: label, onclick: () => { vaIn.value = value; } });
   const currentPc = ui.snapshot?.cpu?.pc || "0x0";
-  const currentSp = ui.snapshot?.cpu?.registers?.sp || ui.snapshot?.cpu?.regs?.sp || currentPc;
-  wrap.append(h("div", { class: "field" }, h("label", { text: "Root:" }), rootSel, procIdx, satpIn, h("label", { text: "VA:" }), vaIn, preset("Current PC", currentPc), preset("SP", currentSp), h("label", { text: "access:" }), accessSel, h("label", { text: "effective privilege:" }), privSel, walkBtn));
+  const currentSp = ui.snapshot?.cpu?.registers?.find?.((reg) => reg.abi === "sp")?.value || ui.snapshot?.cpu?.regs?.sp || null;
+  const walkControls = [h("label", { text: "Root:" }), rootSel, procIdx, satpIn,
+    h("label", { text: "VA:" }), vaIn, preset("Current PC", currentPc)];
+  if (currentSp) walkControls.push(preset("SP", currentSp));
+  walkControls.push(h("label", { text: "access:" }), accessSel, h("label", { text: "effective privilege:" }), privSel, walkBtn);
+  wrap.append(h("div", { class: "field" }, ...walkControls));
 
   if (ui.walkResult?.walk) {
     const w = ui.walkResult.walk;
+    if (ui.walk?.faultContext) {
+      const current = ui.snapshot?.position?.cycles === ui.walk.faultContext.stopPosition &&
+        ui.snapshot?.cpu?.stop?.reason === "trap_filter";
+      wrap.append(h("p", { class: "callout warn label-observed", text: current
+        ? `Observed U-mode page fault at current stop (event ${ui.walk.faultContext.eventSeq}): scause ${ui.walk.faultContext.cause}, stval ${ui.walk.faultContext.stval}. Read-only walk of PID ${ui.walk.faultContext.processPid}'s saved root ${ui.walk.faultContext.savedRoot}; it does not replay the access or prove that hardware used this mapping.`
+        : `Historical observed U-mode page fault (event ${ui.walk.faultContext.eventSeq}, stop ${ui.walk.faultContext.stopPosition}): scause ${ui.walk.faultContext.cause}, stval ${ui.walk.faultContext.stval}. The software walk was sampled at ${ui.walk.faultContext.walkPosition || ui.walk.faultContext.stopPosition}, using PID ${ui.walk.faultContext.processPid}'s saved root ${ui.walk.faultContext.savedRoot}; this is not current privilege/active-root evidence and does not replay the fault.` }));
+    }
+    const summary = h("section", { class: `sv39-final ${w.status === "ok" ? "ok" : "fault"}`, "aria-label": "Translation result" });
+    summary.append(h("strong", { text: w.status === "ok" ? `${w.va} → ${w.pa}` : `No translation: ${w.note || w.causeName || "walk failed"}` }),
+      h("span", { text: `Root: ${w.source} (${w.rootPa}) · ${w.mode} · ${w.access} · effective ${w.priv}` }));
+    wrap.append(summary);
     wrap.append(h("div", { class: "callout " + (w.status === "ok" ? "ok" : "warn") },
       h("strong", { text: `Read-only walk: ${w.status.toUpperCase()} ` }),
       `${w.mode} · root ${w.rootPa} · va ${w.va} · access ${w.access} · effective priv ${w.priv}`,
@@ -1005,13 +1083,15 @@ async function renderMemory(body) {
         l.error || "",
       ],
     }));
-    if (rows.length) wrap.append(table(["level", "VPN idx", "PTE address", "raw PTE", "flags", "PPN", "next/leaf", "fault note"], rows));
+    const rawDetails = h("details", { class: "sv39-raw-details" }, h("summary", { text: `Raw PTE details (${rows.length} walked entries)` }));
+    if (rows.length) rawDetails.append(table(["level", "VPN idx", "PTE address", "raw PTE", "flags", "PPN", "next/leaf", "fault note"], rows));
     const pteCards = h("div", { class: "sv39-pte-cards" });
     for (const level of (w.levels || [])) {
       const flags = "VRWXUGAD".split("").map((name) => h("span", { class: `sv39-flag ${level.flags?.[name] ? "set" : "clear"}`, text: `${name} ${level.flags?.[name] ? 1 : 0}` }));
       pteCards.append(h("article", { class: `sv39-pte-card ${level.flags?.V ? "" : "invalid"}` }, h("strong", { text: `L${level.level} · PTE @ ${level.pteAddr}` }), h("code", { class: "sv39-raw", text: level.pte }), h("div", { class: "sv39-flags" }, ...flags), h("span", { class: "mono", text: `PPN ${level.ppn}` })));
     }
-    if (pteCards.childNodes.length) wrap.append(pteCards);
+    if (pteCards.childNodes.length) rawDetails.append(pteCards);
+    wrap.append(rawDetails);
     const va = toBN(w.va), vpnParts = [Number((va >> 30n) & 0x1ffn), Number((va >> 21n) & 0x1ffn), Number((va >> 12n) & 0x1ffn)], offset = va & 0xfffn;
     const bitPart = (name, range, value, cls) => h("div", { class: `sv39-bit ${cls}` }, h("strong", { text: name }), h("span", { text: `bits ${range}` }), h("code", { text: value }));
     wrap.append(h("section", { class: "sv39-walk-visual", "aria-label": "Sv39 translation walk" },
@@ -1025,6 +1105,7 @@ async function renderMemory(body) {
       const idx = Number(level.vpnIndex), tablePa = toBN(level.pteAddr) - BigInt(idx * 8), start = Math.max(0, idx - 8), count = Math.min(17, 512 - start);
       try {
         const read = await ui.client.call("inspect", { kind: "memory", memKind: "physical", pa: hx(tablePa + BigInt(start * 8)), length: count * 8 });
+        if (!stillOwned()) return;
         const raw = read.bytesHex || "";
         const cells = [];
         for (let i = 0; i < count; i++) {
@@ -1037,6 +1118,7 @@ async function renderMemory(body) {
         const fullBtn = h("button", { class: "btn small", text: "Expand to all 512 entries", onclick: async () => {
           try {
             const full = await ui.client.call("inspect", { kind: "memory", memKind: "physical", pa: hx(tablePa), length: 4096 });
+            if (!stillOwned()) return;
             const all = [];
             for (let n = 0; n < 512; n++) {
               let pte = 0n;
@@ -1061,6 +1143,7 @@ async function renderMemory(body) {
       const readBtn = h("button", { class: "btn small", text: "Read physical bytes at resulting PA", onclick: async () => {
         ui.memKind = "physical"; ui.memAddr = w.pa; ui.memLen = "64";
         const res = await ui.client.call("inspect", { kind: "memory", memKind: "physical", pa: w.pa, length: 64 });
+        if (!stillOwned()) return;
         ui.memResult = res;
         await renderMemory(body);
       }});
@@ -1080,6 +1163,7 @@ async function renderMemory(body) {
       const res = await ui.client.call("inspect", mKind.value === "virtual"
         ? { kind: "memory", memKind: "virtual", va: mAddr.value.trim(), length: Number(mLen.value), rootKind: "active", priv: "U" }
         : { kind: "memory", memKind: mKind.value, ...(mKind.value === "disk" ? { offset: mAddr.value.trim() } : { pa: mAddr.value.trim() }), length: Number(mLen.value) });
+      if (!stillOwned()) return;
       ui.memResult = res;
       await renderMemory(body);
     } catch (e) { toast(`Read failed: ${e.message}`, 5000); }
@@ -1093,7 +1177,7 @@ async function renderMemory(body) {
     } else wrap.append(h("p", { class: "note", text: ui.memResult.note || ui.memResult.error || "no bytes available" }));
     if (ui.memResult.readOnlyWalk) wrap.append(h("p", { class: "note label-readonly", text: "Virtual read used a read-only walk: " + (ui.memResult.readOnlyWalk.note || ui.memResult.readOnlyWalk.status) }));
   }
-  body.replaceChildren(wrap);
+  if (stillOwned()) body.replaceChildren(wrap);
 }
 
 function schedulerLaneChart() {
@@ -4081,6 +4165,7 @@ function handleCommandPaletteKeydown(ev) {
 }
 
 function setLayoutMode(mode, { focus = true } = {}) {
+  ui.memoryRenderSeq++;
   ui.layoutMode = mode;
   ui.courseUiVersion++;
   const course = mode === "course";
@@ -4445,6 +4530,7 @@ async function restartWorker() {
   ui.courseStepIndices = {};
   if (ui.running) { try { await ui.client.call("pause", {}, { timeoutMs: 5000 }); } catch {} }
   ui.client.terminate();
+  ui.memoryRenderSeq++;
   ui.client = new WorkerClient();
   wireClient();
   $("#crashBanner").hidden = true;
@@ -4497,6 +4583,7 @@ async function init() {
   setupMobilePaneSwitcher();
   setupEvents();
   setupTerminal();
+  ui.memoryRenderSeq++;
   ui.client = new WorkerClient();
   wireClient();
   try {
