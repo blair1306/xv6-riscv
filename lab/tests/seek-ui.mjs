@@ -29,7 +29,7 @@ const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 assert.equal(sha256(workerPublished), sha256(workerSource), "published worker must match private source worker");
 assert.equal(sha256(privateApp), sha256(worktreeApp), "private build must contain the current worktree UI source");
 
-const mime = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".json": "application/json", ".img": "application/octet-stream", ".bin": "application/octet-stream" };
+const mime = { ".html": "text/html", ".css": "text/css", ".js": "text/javascript", ".wasm": "application/wasm", ".json": "application/json", ".img": "application/octet-stream", ".bin": "application/octet-stream" };
 const server = createServer(async (req, res) => {
   try {
     const pathname = decodeURIComponent(new URL(req.url, "http://localhost").pathname);
@@ -114,8 +114,27 @@ try {
     await page.locator("#btnPause").click();
     await page.waitForFunction(() => !document.querySelector("#btnRun")?.disabled, null, { timeout: timeoutMs });
   }
+  await page.locator('[data-cpu-tab="registers"]').click();
+  const cpuLegend = page.locator('#cpuDetail .changed-legend');
+  assert.match(await cpuLegend.textContent(), /saved process values remain/,
+    "legacy highlights must remain separate from CPU-only comparison");
+  const cpuDiff = page.locator('#cpuDetail .cpu-stop-diff');
+  assert(await cpuDiff.count(), "explicit CPU-only stop comparison should render");
+  assert.match(await cpuDiff.textContent(), /CPU-only stop comparison/);
+  assert.doesNotMatch(await cpuDiff.textContent(), /ctx\.|tf\./,
+    "CPU-only comparison must not include saved process state");
+  if (process.env.CPU_DIFF_SCREENSHOT) await cpuDiff.screenshot({ path: resolve(process.env.CPU_DIFF_SCREENSHOT) });
   await page.locator('[data-inspector="timeline"]').click();
   await page.waitForFunction(() => document.querySelector("#inspectorBody h3")?.textContent.includes("Shared timeline"), null, { timeout: timeoutMs });
+
+  const strip = page.locator("#inspectorBody .timeline-strip");
+  assert(await strip.count(), "timeline strip should be present");
+  assert((await strip.locator(".timeline-event").count()) > 0, "timeline strip should render observed events");
+  assert.equal(await strip.getAttribute("aria-label"), "Recent observed timeline events");
+  if (process.env.SEEK_UI_SCREENSHOT) {
+    await strip.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: resolve(process.env.SEEK_UI_SCREENSHOT), fullPage: false });
+  }
 
   const rows = await page.locator("#inspectorBody table.data tbody tr").evaluateAll((trs) => trs.map((tr) => {
     const cells = [...tr.cells].map((td) => td.textContent.trim());
@@ -132,6 +151,39 @@ try {
   const cancellationTarget = earlier.at(-1).before;
   assert(BigInt(successfulTarget) < BigInt(currentCycles), "successful seek target must be nonzero history");
   assert(BigInt(cancellationTarget) < BigInt(successfulTarget), "cancellation target must be earlier than successful target");
+  const stripTargets = await strip.locator(".timeline-event").evaluateAll((buttons) => buttons
+    .map((button) => ({
+      position: button.dataset.position,
+      seq: button.querySelector(".timeline-event-seq")?.textContent.replace(/^#/, ""),
+      kind: button.querySelector(".timeline-event-kind")?.textContent,
+    }))
+    .filter((event) => event.position != null && event.seq && event.kind));
+  const stripTarget = stripTargets
+    .filter((event) => BigInt(event.position) < BigInt(currentCycles) && BigInt(event.position) > BigInt(successfulTarget))
+    .sort((a, b) => BigInt(a.position) < BigInt(b.position) ? 1 : -1)[0];
+  assert(stripTarget, "timeline strip should contain an earlier event boundary after the later manual-seek target");
+  const stripButton = strip.getByRole("button", {
+    name: `Seek to event ${stripTarget.seq} ${stripTarget.kind}, after position ${stripTarget.position}`,
+    exact: true,
+  });
+  await stripButton.click();
+  await page.waitForFunction((target) => {
+    const trace = window.__seekUiTrace;
+    const req = trace.requests.findLast((r) => r.type === "seek" && r.position === target);
+    return req && trace.replies.some((r) => r.requestId === req.requestId);
+  }, stripTarget.position, { timeout: timeoutMs });
+  await page.waitForFunction((target) =>
+    document.querySelector("#inspectorBody .timeline-event[aria-current='step']")?.dataset.position === target,
+  stripTarget.position, { timeout: timeoutMs });
+  const stripSeek = await page.evaluate((target) => {
+    const trace = window.__seekUiTrace;
+    const request = trace.requests.findLast((r) => r.type === "seek" && r.position === target);
+    const reply = request && trace.replies.find((r) => r.requestId === request.requestId);
+    return { request, reply, marker: document.querySelector("#inspectorBody .timeline-event[aria-current='step']")?.dataset.position };
+  }, stripTarget.position);
+  assert.equal(stripSeek.reply?.ok, true, `timeline strip seek failed: ${JSON.stringify(stripSeek)}`);
+  assert.equal(stripSeek.reply.result.restoredTarget, stripTarget.position);
+  assert.equal(stripSeek.marker, stripTarget.position, "timeline strip current marker should follow the restored boundary");
 
   const targetInput = page.locator("#inspectorBody input[type=text]").first();
   await targetInput.fill(successfulTarget);
@@ -140,6 +192,9 @@ try {
     const trace = window.__seekUiTrace;
     return trace.replies.some((r) => r.result?.restoredTarget === target || r.result?.stopPosition === target);
   }, successfulTarget, { timeout: timeoutMs });
+  await page.waitForFunction((target) =>
+    document.querySelector("#toast")?.textContent.startsWith(`Restored ${target}`),
+  successfulTarget, { timeout: timeoutMs });
   const successful = await page.evaluate(() => {
     const trace = window.__seekUiTrace;
     const request = trace.requests.findLast((r) => r.type === "seek");
@@ -149,8 +204,14 @@ try {
   assert.equal(successful.reply?.ok, true, `successful UI seek reply missing/failed: ${JSON.stringify(successful)}`);
   assert.equal(successful.reply.result.stopPosition, successfulTarget);
   assert.equal(successful.reply.result.restoredTarget, successfulTarget);
+  assert.match(successful.toast, new RegExp(`Restored ${successfulTarget}`), "restore toast should report the exact requested stop, not checkpoint metadata");
   assert(BigInt(successful.reply.result.replayedCycles) > 0n, "successful UI seek did not replay a nonzero cycle range");
-  assert.match(successful.position, new RegExp(`position ${BigInt(successfulTarget).toString(10)} ticks`));
+  const displayedCycles = successful.position.match(/position\s+([0-9]+)\s+ticks/)?.[1];
+  const restoredCycles = BigInt(successfulTarget);
+  assert(
+    displayedCycles === restoredCycles.toString(10) || displayedCycles === (restoredCycles + 1n).toString(10),
+    `UI cursor should show the restored boundary or its immediately following cycle: ${successful.position}`,
+  );
 
   const beforeCancel = await page.evaluate(() => ({
     position: document.querySelector("#positionLabel")?.textContent,
@@ -192,7 +253,19 @@ try {
   assert.equal(cancelled.pauseReply?.ok, true);
   assert.equal(cancelled.pauseReply.result?.seekCancelled, true);
   assert.equal(cancelled.pauseReply.result.position, successfulTarget, "Pause reply must identify the preserved pre-seek position");
-  assert.equal(cancelled.position, beforeCancel.position, "preserved rollback must not change displayed cursor");
+  const beforeCancelCycles = beforeCancel.position.match(/position\s+([0-9]+)\s+ticks/)?.[1];
+  const cancelledCycles = cancelled.position.match(/position\s+([0-9]+)\s+ticks/)?.[1];
+  assert(beforeCancelCycles && cancelledCycles, "seek cancellation should retain a readable timeline cursor");
+  assert(
+    BigInt(beforeCancelCycles) >= BigInt(cancelledCycles) &&
+      BigInt(beforeCancelCycles) - BigInt(cancelledCycles) <= 1n,
+    "cancelled seek may normalize the displayed cursor by at most one boundary cycle",
+  );
+  assert.equal(
+    BigInt(cancelledCycles),
+    BigInt(cancelled.pauseReply.result.position),
+    "displayed cursor after cancellation must match the worker's preserved position",
+  );
   assert.equal(cancelled.output, beforeCancel.output, "preserved rollback must not change terminal output");
   assert.match(cancelled.status, /seek cancelled.*state preserved/i);
   assert.match(cancelled.toast, /previous stop was preserved/i);

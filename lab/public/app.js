@@ -256,6 +256,7 @@ const ui = {
   previousCpuValues: null,
   previousCpuPosition: null,
   cpuChanges: {},
+  cpuStopDiff: { status: "baseline", changes: {}, unavailable: [] },
   cpuChangeClient: null,
   cpuChangeGeneration: null,
   cpuChangeClearPending: false,
@@ -395,7 +396,7 @@ async function captureSchedulerSample(snap = ui.snapshot) {
 }
 
 function cpuStopValues(cpu) {
-  const values = { privilege: String(cpu.privilege) };
+  const values = { pc: String(cpu.pc), privilege: String(cpu.privilege) };
   for (const r of cpu.registers || []) values[`reg.${r.abi}`] = String(r.value);
   const visit = (prefix, value) => {
     if (value === undefined) return;
@@ -410,6 +411,28 @@ function cpuStopValues(cpu) {
   return values;
 }
 
+function cpuOnlyValues(values) {
+  const entries = Object.entries(values || {}).filter(([key]) =>
+    key === "pc" || key === "privilege" || key.startsWith("reg.") || key.startsWith("csr."));
+  return Object.fromEntries(entries.filter(([key]) =>
+    !key.startsWith("csr.") || !entries.some(([other]) => other.startsWith(`${key}.`))));
+}
+
+function compareValues(previous, current) {
+  const changes = {}, unavailable = [];
+  const before = previous || {}, after = current || {};
+  for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    if (!Object.hasOwn(before, key)) { unavailable.push(`${key} (previous stop)`); continue; }
+    if (!Object.hasOwn(after, key)) { unavailable.push(`${key} (current stop)`); continue; }
+    if (before[key] !== after[key]) changes[key] = { old: before[key], value: after[key] };
+  }
+  return { changes, unavailable };
+}
+
+function compareCpuStops(previous, current) {
+  return compareValues(cpuOnlyValues(previous), cpuOnlyValues(current));
+}
+
 function updateCpuChangeComparison(snap) {
   const cpu = snap.cpu;
   const position = cpu.position?.cycles ?? null;
@@ -418,15 +441,18 @@ function updateCpuChangeComparison(snap) {
     ui.cpuChangeGeneration !== generation || ["reset", "restore"].includes(cpu.stop?.reason);
   if (discontinuity || ui.previousCpuValues == null) {
     ui.cpuChanges = {};
+    ui.cpuStopDiff = { status: "baseline", changes: {}, unavailable: [] };
     ui.previousCpuValues = cpuStopValues(cpu);
     ui.previousCpuPosition = position;
   } else if (position !== ui.previousCpuPosition) {
-    const current = cpuStopValues(cpu), changes = {};
-    for (const [key, value] of Object.entries(current)) {
-      const old = ui.previousCpuValues[key];
-      if (old !== undefined && old !== value) changes[key] = { old, value };
-    }
-    ui.cpuChanges = changes;
+    const current = cpuStopValues(cpu);
+    const comparison = compareValues(ui.previousCpuValues, current);
+    ui.cpuChanges = { ...comparison.changes, __unavailable: comparison.unavailable };
+    const cpuCompared = compareCpuStops(ui.previousCpuValues, current);
+    ui.cpuStopDiff = {
+      status: cpuCompared.unavailable.length ? "unavailable" : Object.keys(cpuCompared.changes).length ? "changed" : "unchanged",
+      changes: cpuCompared.changes, unavailable: cpuCompared.unavailable,
+    };
     ui.previousCpuValues = current;
     ui.previousCpuPosition = position;
   }
@@ -439,6 +465,7 @@ function clearCpuChangeBaseline() {
   ui.previousCpuValues = null;
   ui.previousCpuPosition = null;
   ui.cpuChanges = {};
+  ui.cpuStopDiff = { status: "baseline", changes: {}, unavailable: [] };
   ui.cpuChangeClearPending = true;
 }
 
@@ -484,9 +511,18 @@ function renderCpu(cpu) {
       __class: ui.cpuChanges[`reg.${r.abi}`] ? "changed" : "",
       cells: [`x${r.num}`, r.abi, pointerValueCell(r.value), ui.cpuChanges[`reg.${r.abi}`]?.old ?? "—", ui.cpuChanges[`reg.${r.abi}`] ? "changed" : ""],
     }));
-    detail.replaceChildren(table(["#", "ABI", "value (hex)", "old (previous stop)", "delta"], rows));
+    const cpuDiff = ui.cpuStopDiff;
+    const diffRows = Object.entries(cpuDiff.changes).map(([key, change]) => [key, change.old, change.value]);
+    const cpuSummary = h("section", { class: "cpu-stop-diff", "aria-label": "CPU-only stop comparison" });
+    cpuSummary.append(h("h4", { text: "CPU-only stop comparison" }));
+    if (cpuDiff.status === "baseline") cpuSummary.append(h("p", { class: "note label-observed", text: "Baseline stop captured; no prior stop is available for comparison (PC, privilege, live registers, and CSRs)." }));
+    else if (cpuDiff.status === "unchanged") cpuSummary.append(h("p", { class: "note label-observed", text: "No PC, privilege, live register, or CSR values changed between these observed stops." }));
+    else if (cpuDiff.status === "unavailable") cpuSummary.append(h("p", { class: "note label-observed", text: `Comparison incomplete: ${cpuDiff.unavailable.join(", ")} unavailable in prior stop data.` }));
+    else cpuSummary.append(h("p", { class: "note label-observed", text: "Observed CPU changes between consecutive stops (PC, privilege, live registers, and CSRs)." }));
+    if (diffRows.length) cpuSummary.append(table(["CPU field", "previous stop", "current stop"], diffRows));
+    detail.replaceChildren(cpuSummary, table(["#", "ABI", "value (hex)", "old (previous stop)", "delta"], rows));
     const registerChanges = cpu.registers.map(r => ({ name: r.abi, ...ui.cpuChanges[`reg.${r.abi}`] })).filter(c => c.old !== undefined);
-    if (registerChanges.length) detail.prepend(h("div", { class: "callout" }, `Changed since previous stop: ${registerChanges.map(c => `${c.name}: ${c.old} → ${c.value}`).join("; ")}`));
+    if (registerChanges.length) detail.prepend(h("div", { class: "callout" }, `Observed CPU register changes since previous stop: ${registerChanges.map(c => `${c.name}: ${c.old} → ${c.value}`).join("; ")}`));
     else detail.prepend(h("p", { class: "note label-observed", text: "Observed live register file (64-bit values shown losslessly in hexadecimal)." }));
   } else if (ui.cpuTab === "csrs") {
     const c = cpu.csrs;
@@ -548,7 +584,7 @@ function renderCpu(cpu) {
       }
     }
   }
-  detail.prepend(h("p", { class: "note changed-legend", "aria-label": "Changed-value highlight legend", text: "Highlighted = differs from previous stop (consecutive observed stops only)." }));
+  detail.prepend(h("p", { class: "note changed-legend", "aria-label": "Changed-value highlight legend", text: "Highlighted = value differs from previous observed snapshot; saved process values remain part of these legacy highlights." }));
 }
 function kvBlock(obj, changePrefix = "", pointerValues = false) {
   const wrap = h("div", { class: "grid2" });
@@ -1339,17 +1375,19 @@ async function renderTimeline(body) {
     retainedCheckpoints: `${cpInfo.retained.length}/${cpInfo.maxCheckpoints}`, checkpointInterval: cpInfo.interval,
     replayCostHint: cpInfo.replayCostHint, browsing: cpInfo.browsing, inputEvents: cpInfo.inputEvents, outputBytes: cpInfo.outputBytes,
   }));
-  const targetIn = h("input", { type: "text", placeholder: "target position (hex or decimal)", value: ui.seekTarget || "", style: "min-width:190px" });
-  const seekBtn = h("button", { class: "btn small", text: "Seek / restore boundary", onclick: async () => {
-    ui.seekTarget = targetIn.value.trim();
+  const seekToBoundary = async (position) => {
+    if (ui.running) return;
     setRunning(true);
+    strip.querySelectorAll(".timeline-event").forEach((button) => { button.disabled = true; });
     try {
       try {
-        const res = await callMaybeBranch("seek", { position: ui.seekTarget }, `Restore position ${ui.seekTarget}?`);
+        const res = await callMaybeBranch("seek", { position }, `Restore position ${position}?`);
         if (res) {
-          ui.outputText.reset(); await syncOutputFromWorker();
+          ui.outputText.reset();
+          await syncOutputFromWorker();
           await refreshSnapshot();
-          toast(res.restored ? `Restored ${res.restored.target} (from ${res.restored.fromCheckpoint})` : "Restored");
+          const restored = res.stop?.position?.cycles ?? res.restored?.target ?? position;
+          toast(`Restored ${restored}${res.restored?.fromCheckpoint ? ` (from ${res.restored.fromCheckpoint})` : ""}`);
         }
       } catch (e) {
         if (e.reply?.error?.cancelled && e.reply.error.preservedPreviousState) {
@@ -1360,8 +1398,33 @@ async function renderTimeline(body) {
         }
       }
     } finally {
+      strip.querySelectorAll(".timeline-event").forEach((button) => { button.disabled = false; });
       setRunning(false);
     }
+  };
+  const stripEvents = evRes.events.slice(-120);
+  const strip = h("div", { class: "timeline-strip", role: "group", "aria-label": "Recent observed timeline events" });
+  if (!stripEvents.length) {
+    strip.append(h("p", { class: "note", text: "No retained events are available for the timeline strip." }));
+  } else {
+    for (const e of stripEvents) {
+      const atCurrent = String(cpInfo.current) === String(e.after);
+      strip.append(h("button", {
+        class: `timeline-event${atCurrent ? " current" : ""}`,
+        type: "button",
+        title: `Event ${e.seq}: ${e.kind}, ${e.before} to ${e.after}`,
+        "data-position": e.after,
+        "aria-label": `Seek to event ${e.seq} ${e.kind}, after position ${e.after}${atCurrent ? ", current position" : ""}`,
+        "aria-current": atCurrent ? "step" : undefined,
+        onclick: () => seekToBoundary(e.after),
+      }, h("span", { class: "timeline-event-seq", text: `#${e.seq}` }), h("span", { class: "timeline-event-kind", text: e.kind })));
+    }
+  }
+  wrap.append(h("h4", { text: "Recent event strip" }), strip);
+  const targetIn = h("input", { type: "text", placeholder: "target position (hex or decimal)", value: ui.seekTarget || "", style: "min-width:190px" });
+  const seekBtn = h("button", { class: "btn small", text: "Seek / restore boundary", onclick: async () => {
+    ui.seekTarget = targetIn.value.trim();
+    await seekToBoundary(ui.seekTarget);
   }});
   const branchBtn = h("button", { class: "btn small", text: "Confirm branch (abandon future)", onclick: async () => {
     if (!confirm("Branch from this historical position and abandon the old future?")) return;

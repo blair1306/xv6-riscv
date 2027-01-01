@@ -1,0 +1,25 @@
+#!/usr/bin/env node
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import vm from "node:vm";
+const source = await readFile(new URL("../public/app.js", import.meta.url), "utf8");
+const start = source.indexOf("function cpuOnlyValues(");
+const end = source.indexOf("\nfunction updateCpuChangeComparison", start);
+assert(start >= 0 && end > start, "CPU stop comparison helpers must be present");
+const helpers = vm.runInNewContext(`${source.slice(start, end)}; ({ cpuOnlyValues, compareValues, compareCpuStops })`);
+const { cpuOnlyValues, compareValues, compareCpuStops } = helpers;
+const prior = { pc: "0x10", privilege: "S", "reg.a0": "0x1", "csr.sstatus.raw": "0x2", "csr.sstatus": '{"raw":"0x2"}', "tf.epc": "0x44", "ctx.ra": "0x88" };
+const next = { pc: "0x14", privilege: "U", "reg.a0": "0x1", "csr.sstatus.raw": "0x3", "csr.sstatus": '{"raw":"0x3"}', "tf.epc": "0x99", "ctx.ra": "0xaa" };
+assert.deepEqual(Object.keys(cpuOnlyValues(next)).sort(), ["csr.sstatus.raw", "pc", "privilege", "reg.a0"].sort());
+const legacy = compareValues(prior, next);
+assert.deepEqual(JSON.parse(JSON.stringify(legacy.changes["tf.epc"])), { old: "0x44", value: "0x99" }, "legacy process-field comparison remains available");
+const changed = compareCpuStops(prior, next);
+assert.deepEqual(JSON.parse(JSON.stringify(changed.changes)), { pc: { old: "0x10", value: "0x14" }, privilege: { old: "S", value: "U" }, "csr.sstatus.raw": { old: "0x2", value: "0x3" } });
+assert.deepEqual(Array.from(changed.unavailable), []);
+const unchanged = compareCpuStops(prior, { pc: "0x10", privilege: "S", "reg.a0": "0x1", "csr.sstatus.raw": "0x2" });
+assert.deepEqual(JSON.parse(JSON.stringify(unchanged.changes)), {});
+assert.deepEqual(Array.from(unchanged.unavailable), []);
+assert.deepEqual(Array.from(compareCpuStops({ pc: "0x10", privilege: "S", "reg.a0": "0x1" }, { pc: "0x10", privilege: "S", "reg.a0": "0x1", "csr.sstatus.raw": "0x2" }).unavailable), ["csr.sstatus.raw (previous stop)"]);
+assert.deepEqual(Array.from(compareCpuStops({ pc: "0x10", privilege: "S", "reg.a0": "0x1", "csr.sstatus.raw": "0x2" }, { pc: "0x10", privilege: "S", "reg.a0": "0x1" }).unavailable), ["csr.sstatus.raw (current stop)"]);
+assert.deepEqual(Array.from(compareCpuStops(null, next).unavailable).sort(), ["pc (previous stop)", "privilege (previous stop)", "reg.a0 (previous stop)", "csr.sstatus.raw (previous stop)"].sort());
+console.log("cpu-stop-diff: changed/unchanged, both-side missing, baseline, privilege, CSR de-duplication and legacy-field cases passed");
