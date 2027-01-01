@@ -17,9 +17,9 @@ paths when that avoids ambiguity.
 Own only the assigned task and files. `lab/` is the default scope; other files
 are fine when there is a clear reason. Keep changes pragmatic and proportionate.
 Preserve existing work. You may integrate reviewed changes and commit only when
-the user explicitly authorizes the commit and the supervisor assigns you that
-role. Push only when the user separately authorizes it and the supervisor
-explicitly assigns that action.
+the supervisor explicitly assigns you that role. You may push only when the
+supervisor explicitly assigns that action. The supervisor decides whether
+committing or pushing is appropriate and scopes each assignment.
 Use real guest binaries and report the exact diff, commands, evidence, failures,
 and missing coverage. When changing `lab/public/`, visually review the UI and
 report notable findings. Ask for help if the task cannot be completed safely.

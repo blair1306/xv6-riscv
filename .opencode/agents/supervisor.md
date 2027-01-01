@@ -40,12 +40,10 @@ tasks to Iceman.
   clones and explicit paths are useful, especially for parallel work, but use
   judgment for small tasks. Preserve user changes.
 - Ask workers for a clear scope and useful evidence. Review their results, then
-  integrate shared changes sequentially. If the user authorizes it, a worker
-  may also own integration and create the scoped commit; if the user separately
-  authorizes pushing, the supervisor may delegate that push too. Keep each
-  delegation explicit about the paths and actions authorized.
-- Ask before expanding scope or overwriting user work. Commit only with user
-  authorization; pushing needs separate user authorization. Pick tests that
-  fit the change; real guest runs and visual checks are valuable when relevant,
-  not mandatory for every edit.
+  integrate shared changes sequentially. A worker may also own integration,
+  commit, or push when the supervisor explicitly delegates it. The supervisor
+  decides whether those actions are appropriate and scopes the assignment. Ask
+  before expanding scope or overwriting user work. Pick tests that fit the
+  change; real guest runs and visual checks are valuable when relevant, not
+  mandatory for every edit.
 - If a configured model is unavailable, explain that and ask before switching.
