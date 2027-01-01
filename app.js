@@ -37,6 +37,52 @@ const hexToBytes = (hex) => {
 };
 const bytesToHex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 const asciiSafe = (bytes) => [...bytes].map((b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : ".")).join("");
+const GLOSSARY = {
+  satp: "The supervisor address-translation register selects the active page-table mode and root.",
+  pte: "A page-table entry records whether a virtual page is mapped and how it may be accessed.",
+  sv39: "Sv39 is RISC-V's three-level virtual-memory scheme using 39-bit virtual addresses.",
+  trapframe: "A trapframe is the saved user register state used while the kernel handles a trap.",
+  swtch: "swtch saves one kernel execution context and restores another during a context switch.",
+  ecall: "ecall is an instruction that requests a service and transfers control to a privilege handler.",
+  sret: "sret returns from a supervisor trap using the saved supervisor exception state.",
+  mret: "mret returns from a machine-mode trap using the saved machine exception state.",
+  uservec: "uservec is the trampoline entry that saves user registers when control enters the kernel.",
+  "trap return": "A trap return is an observed privilege transition back from a trap handler.",
+  uart: "UART is the serial device used by xv6's console for byte input and output.",
+  plic: "The PLIC is the platform interrupt controller that routes external device interrupts.",
+  virtio: "virtio is the virtual-device interface used here for block storage.",
+  zombie: "A zombie is an exited process whose parent has not yet collected its status.",
+  chan: "chan is a kernel wait-channel address associated with a sleeping process.",
+  "fence.i": "fence.i synchronizes instruction fetch with prior writes to executable memory.",
+  kexec: "kexec is this xv6 fork's kernel routine for replacing a process image with an executable."
+};
+let glossaryId = 0;
+const glossaryPattern = /\b(satp|pte|sv39|trapframe|swtch|ecall|sret|mret|uservec|trap[ _]return|uart|plic|virtio|zombie|chan|fence\.i|kexec)\b/gi;
+function glossaryFragment(text) {
+  const fragment = document.createDocumentFragment();
+  const source = String(text ?? "");
+  let offset = 0;
+  for (const match of source.matchAll(glossaryPattern)) {
+    fragment.append(document.createTextNode(source.slice(offset, match.index)));
+    const shown = match[0];
+    const key = shown.toLowerCase().replace("_", " ");
+    const tipId = `glossary-tip-${++glossaryId}`;
+    const term = h("span", { class: "gloss", tabindex: "0", role: "term", "aria-describedby": tipId }, shown,
+      h("span", { class: "gloss-tip", id: tipId, role: "tooltip", text: GLOSSARY[key] }));
+    const placeTip = () => {
+      term.removeAttribute("data-dismissed");
+      const rect = term.getBoundingClientRect();
+      term.classList.toggle("gloss-align-right", rect.right + Math.min(280, window.innerWidth - 32) > window.innerWidth - 12);
+    };
+    term.addEventListener("pointerenter", placeTip);
+    term.addEventListener("focus", placeTip);
+    term.addEventListener("blur", () => term.setAttribute("data-dismissed", "true"));
+    fragment.append(term);
+    offset = match.index + shown.length;
+  }
+  fragment.append(document.createTextNode(source.slice(offset)));
+  return fragment;
+}
 function hexDump(bytes, base = 0n, width = 16) {
   const lines = [];
   for (let i = 0; i < bytes.length; i += width) {
@@ -247,11 +293,25 @@ function hideWelcomeCard() {
   if (card) card.hidden = true;
 }
 
+function compactTicks(hex) {
+  let n;
+  try { n = BigInt(hex); } catch { return "—"; }
+  const tiers = [[1_000_000_000n, "G", 2], [1_000_000n, "M", 1], [1_000n, "k", 0]];
+  for (const [unit, suffix, decimals] of tiers) {
+    if (n >= unit) {
+      const scaled = Number(n) / Number(unit);
+      const amount = decimals === 2 ? scaled.toFixed(2) : scaled.toFixed(decimals).replace(/\.0$/, "");
+      return `${amount}${suffix}`;
+    }
+  }
+  return `${n}`;
+}
+
 function updatePositionLabel() {
   const snap = ui.snapshot;
   const pos = snap?.cpu?.position;
   const browsing = snap?.checkpoints?.browsing;
-  const label = pos ? `position ${hxToDec(pos.cycles)} ticks · retired ${hxToDec(pos.retired)} · ${browsing ? "history (read-only)" : (ui.running ? "live" : "paused")}` : "position —";
+  const label = pos ? `position ${hxToDec(pos.cycles)} ticks (${compactTicks(pos.cycles)}) · retired ${hxToDec(pos.retired)} · ${browsing ? "history (read-only)" : (ui.running ? "live" : "paused")}` : "position —";
   $("#positionLabel").textContent = label;
 }
 
@@ -335,7 +395,7 @@ async function captureSchedulerSample(snap = ui.snapshot) {
 }
 
 function cpuStopValues(cpu) {
-  const values = {};
+  const values = { privilege: String(cpu.privilege) };
   for (const r of cpu.registers || []) values[`reg.${r.abi}`] = String(r.value);
   const visit = (prefix, value) => {
     if (value === undefined) return;
@@ -422,7 +482,7 @@ function renderCpu(cpu) {
   if (ui.cpuTab === "registers") {
     const rows = cpu.registers.map((r) => ({
       __class: ui.cpuChanges[`reg.${r.abi}`] ? "changed" : "",
-      cells: [`x${r.num}`, r.abi, r.value, ui.cpuChanges[`reg.${r.abi}`]?.old ?? "—", ui.cpuChanges[`reg.${r.abi}`] ? "changed" : ""],
+      cells: [`x${r.num}`, r.abi, pointerValueCell(r.value), ui.cpuChanges[`reg.${r.abi}`]?.old ?? "—", ui.cpuChanges[`reg.${r.abi}`] ? "changed" : ""],
     }));
     detail.replaceChildren(table(["#", "ABI", "value (hex)", "old (previous stop)", "delta"], rows));
     const registerChanges = cpu.registers.map(r => ({ name: r.abi, ...ui.cpuChanges[`reg.${r.abi}`] })).filter(c => c.old !== undefined);
@@ -432,15 +492,15 @@ function renderCpu(cpu) {
     const c = cpu.csrs;
     const parts = [
       h("h4", { text: "satp" }),
-      kvBlock({ mode: c.satp.mode, asid: c.satp.asid, ppn: c.satp.ppn, rootPa: c.satp.rootPa, raw: c.satp.raw }, "csr.satp."),
+      kvBlock({ mode: c.satp.mode, asid: c.satp.asid, ppn: c.satp.ppn, rootPa: c.satp.rootPa, raw: c.satp.raw }, "csr.satp.", true),
       h("h4", { text: "sstatus" }),
-      kvBlock(c.sstatus, "csr.sstatus."),
+      kvBlock(c.sstatus, "csr.sstatus.", true),
       h("h4", { text: "Trap CSRs" }),
-      kvBlock({ stvec: `${c.stvec.base} mode ${c.stvec.mode}`, sepc: c.sepc.raw, scause: `${c.scause.name} (code ${c.scause.code})`, stval: c.stval.raw, sie: c.sie.raw, sip: c.sip.raw }, "csr."),
+      kvBlock({ stvec: `${c.stvec.base} mode ${c.stvec.mode}`, sepc: c.sepc.raw, scause: `${c.scause.name} (code ${c.scause.code})`, stval: c.stval.raw, sie: c.sie.raw, sip: c.sip.raw }, "csr.", true),
       h("h4", { text: "Timer / env" }),
-      kvBlock({ time: c.time.raw, stimecmp: c.stimecmp.raw, timerPending: c.stimecmp.pending, menvcfg: c.menvcfg.raw, STCE: c.menvcfg.STCE, ADUE: c.menvcfg.ADUE, mcounteren: c.mcounteren.raw }, "csr."),
+      kvBlock({ time: c.time.raw, stimecmp: c.stimecmp.raw, timerPending: c.stimecmp.pending, menvcfg: c.menvcfg.raw, STCE: c.menvcfg.STCE, ADUE: c.menvcfg.ADUE, mcounteren: c.mcounteren.raw }, "csr.", true),
       h("h4", { text: "Machine CSRs" }),
-      kvBlock({ mstatus: c.mstatus.raw, mepc: c.mepc.raw, mcause: c.mcause.raw, mtval: c.mtval.raw, mtvec: c.mtvec.raw, medeleg: c.medeleg.raw, mideleg: c.mideleg.raw, mie: c.mie.raw, mip: c.mip.raw, pmpaddr0: c.pmpaddr0.raw, pmpcfg0: c.pmpcfg0.raw, misa: c.misa.raw, mhartid: c.mhartid }, "csr."),
+      kvBlock({ mstatus: c.mstatus.raw, mepc: c.mepc.raw, mcause: c.mcause.raw, mtval: c.mtval.raw, mtvec: c.mtvec.raw, medeleg: c.medeleg.raw, mideleg: c.mideleg.raw, mie: c.mie.raw, mip: c.mip.raw, pmpaddr0: c.pmpaddr0.raw, pmpcfg0: c.pmpcfg0.raw, misa: c.misa.raw, mhartid: c.mhartid }, "csr.", true),
     ];
     detail.replaceChildren(...parts);
   } else if (ui.cpuTab === "trapframe") {
@@ -490,14 +550,92 @@ function renderCpu(cpu) {
   }
   detail.prepend(h("p", { class: "note changed-legend", "aria-label": "Changed-value highlight legend", text: "Highlighted = differs from previous stop (consecutive observed stops only)." }));
 }
-function kvBlock(obj, changePrefix = "") {
+function kvBlock(obj, changePrefix = "", pointerValues = false) {
   const wrap = h("div", { class: "grid2" });
   for (const [k, v] of Object.entries(obj)) {
     if (typeof v === "object" && v !== null) continue;
     const change = ui.cpuChanges[`${changePrefix}${k}`];
-    wrap.append(h("div", { class: `kv${change ? " changed" : ""}`, title: change ? `Previous stop: ${change.old}` : "" }, h("span", { text: k }), h("span", { text: String(v) })));
+    wrap.append(h("div", { class: `kv${change ? " changed" : ""}`, title: change ? `Previous stop: ${change.old}` : "" }, h("span", { text: k }), pointerValues ? pointerValueCell(String(v)) : h("span", { text: String(v) })));
   }
   return wrap;
+}
+
+let closePointerPopover = null;
+function pointerAddress(value) {
+  if (typeof value !== "string" || !/^0x[0-9a-f]+$/i.test(value)) return null;
+  let n;
+  try { n = BigInt(value); } catch { return null; }
+  if (n >= 0x80000000n && n < 0x88000000n) return { kind: "kernel", value: `0x${n.toString(16)}` };
+  if (n > 0x1000n && n < (1n << 38n)) return { kind: "process", value: `0x${n.toString(16)}` };
+  return null;
+}
+
+function pointerValueCell(value) {
+  const target = pointerAddress(String(value));
+  if (!target) return h("span", { text: String(value) });
+  const cell = h("span", { class: "ptr-walkable", tabindex: "0", role: "button", "aria-haspopup": "dialog", title: "click to translate & read", text: String(value) });
+  const open = () => openPointerPopover(cell, target);
+  cell.addEventListener("click", open);
+  cell.addEventListener("keydown", (ev) => {
+    if (ev.key === " " || ev.key === "Enter") { ev.preventDefault(); open(); }
+  });
+  return cell;
+}
+
+async function openPointerPopover(anchor, target) {
+  if (closePointerPopover) closePointerPopover();
+  const proc = ui.snapshot?.cpu?.currentProcess;
+  const rootKind = target.kind;
+  const priv = rootKind === "kernel" ? "S" : "U";
+  const pop = h("section", { class: "walk-popover", role: "dialog", "aria-modal": "false", "aria-label": `Read-only walk for ${target.value}` });
+  const close = h("button", { class: "btn small", type: "button", "aria-label": "Close address walk", text: "×" });
+  pop.append(h("div", { class: "walk-popover-head" }, h("strong", { text: `${target.value} · ${rootKind} address` }), close));
+  const content = h("div", { class: "walk-popover-content", text: "Reading observed page-table and byte state…" });
+  pop.append(content);
+  document.body.append(pop);
+  const rect = anchor.getBoundingClientRect();
+  const width = Math.min(380, window.innerWidth - 24);
+  pop.style.left = `${Math.max(12, Math.min(rect.left, window.innerWidth - width - 12))}px`;
+  pop.style.top = `${Math.max(12, Math.min(rect.bottom + 6, window.innerHeight - 240))}px`;
+  const closePopover = () => {
+    document.removeEventListener("pointerdown", outside);
+    document.removeEventListener("keydown", escape);
+    pop.remove();
+    if (closePointerPopover === closePopover) closePointerPopover = null;
+    if (anchor.isConnected) anchor.focus();
+  };
+  const outside = (ev) => { if (!pop.contains(ev.target) && ev.target !== anchor) closePopover(); };
+  const escape = (ev) => { if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); closePopover(); } };
+  closePointerPopover = closePopover;
+  close.addEventListener("click", closePopover);
+  document.addEventListener("pointerdown", outside);
+  document.addEventListener("keydown", escape);
+  close.focus();
+  if (rootKind === "process" && !proc) {
+    content.replaceChildren(h("p", { class: "note", text: "No current process is observed; a process-root translation and virtual read are unavailable at this stop." }));
+    return;
+  }
+  const rootArgs = rootKind === "kernel" ? { rootKind: "kernel" } : { rootKind: "process", procIndex: proc.index };
+  const [walkResult, memoryResult] = await Promise.allSettled([
+    ui.client.call("inspect", { kind: "walk", va: target.value, access: "read", priv, ...rootArgs }),
+    ui.client.call("inspect", { kind: "memory", memKind: "virtual", va: target.value, length: 32, priv, ...rootArgs }),
+  ]);
+  if (!pop.isConnected) return;
+  const nodes = [h("h4", { text: "Read-only Sv39 walk" })];
+  if (walkResult.status === "rejected") nodes.push(h("p", { class: "note label-interpretation", text: `Walk failed: ${walkResult.reason?.message || String(walkResult.reason)}` }));
+  else {
+    const walk = walkResult.value.walk || walkResult.value;
+    nodes.push(h("p", { class: "note label-observed", text: `Observed result: ${walk.status || "status unavailable"}${walk.pa ? ` · PA ${walk.pa}` : ""}` }));
+    nodes.push(h("pre", { class: "hexdump small", text: JSON.stringify(walk, null, 2) }));
+  }
+  nodes.push(h("h4", { text: "Virtual bytes (up to 32)" }));
+  if (memoryResult.status === "rejected") nodes.push(h("p", { class: "note label-interpretation", text: `Read failed: ${memoryResult.reason?.message || String(memoryResult.reason)}` }));
+  else if (memoryResult.value.bytesHex) {
+    const bytes = hexToBytes(memoryResult.value.bytesHex);
+    const base = memoryResult.value.pa ? toBN(memoryResult.value.pa) : toBN(target.value);
+    nodes.push(h("pre", { class: "hexdump", text: hexDump(bytes.slice(0, 32), base) }));
+  } else nodes.push(h("p", { class: "note label-interpretation", text: memoryResult.value.note || memoryResult.value.error || "The worker returned no byte payload for this read." }));
+  content.replaceChildren(...nodes);
 }
 
 // ------------------------------------------------------------------ source/disassembly
@@ -607,6 +745,17 @@ function renderSourceAndDisasm(cpu, keepSelection = true) {
     disasmView.replaceChildren(frag);
   } else {
     disasmView.replaceChildren(h("p", { class: "note", text: "Image identity unavailable; showing raw addresses only." }));
+  }
+  const activeView = isDisasm ? disasmView : sourceView;
+  const current = activeView.querySelector(".current");
+  if (current) {
+    current.scrollIntoView({ block: "nearest", behavior: "instant" });
+    const viewRect = activeView.getBoundingClientRect();
+    const currentRect = current.getBoundingClientRect();
+    const visibleTop = viewRect.top + activeView.clientTop;
+    const visibleBottom = visibleTop + activeView.clientHeight;
+    if (currentRect.top < visibleTop) activeView.scrollTop -= visibleTop - currentRect.top + 1;
+    else if (currentRect.bottom > visibleBottom) activeView.scrollTop += currentRect.bottom - visibleBottom + 1;
   }
 }
 function toBN(v) { try { return BigInt(v); } catch { return 0n; } }
@@ -736,7 +885,7 @@ function debugControls() {
 async function renderMemory(body) {
   const wrap = h("div", {});
   wrap.append(h("h3", { text: "Physical memory & Sv39 translation" }));
-  wrap.append(h("p", { class: "note label-readonly", text: "The Sv39 walk below is a read-only software walk; it is not an observed hardware translation and never sets A/D bits. Observed page faults appear in the timeline with scause/stval evidence." }));
+  const walkNote = h("p", { class: "note label-readonly" }); walkNote.append(glossaryFragment("The Sv39 walk below is a read-only software walk; it is not an observed hardware translation and never sets A/D bits. Observed page faults appear in the timeline with scause/stval evidence.")); wrap.append(walkNote);
   const rootSel = h("select", {},
     h("option", { value: "active", text: "active satp" }),
     h("option", { value: "kernel", text: "kernel_pagetable" }),
@@ -968,8 +1117,55 @@ function renderProcesses(body) {
     det.append(h("p", { class: "note", text: `Open file descriptors: ${p.ofiles.filter((f) => f.pointer).map((f) => `fd${f.fd}=${f.pointer}`).join(", ") || "none"}` }));
     wrap.append(det);
   }
-  wrap.append(h("p", { class: "note label-interpretation", text: "States can be transient while the kernel updates a locked proc slot. Wait channels are addresses; wakeup causes are not inferred from snapshots." }));
+  const processNote = h("p", { class: "note label-interpretation" }); processNote.append(glossaryFragment("States can be transient while the kernel updates a locked proc slot. Wait channels are addresses; wakeup causes are not inferred from snapshots.")); wrap.append(processNote);
   body.replaceChildren(wrap);
+}
+
+function eventBoundaryMatches(event, position) {
+  return [event.before, event.after].some((boundary) => boundary != null && toBN(boundary) === toBN(position));
+}
+
+function renderTrapFilmstrip(events, cpu, wrap) {
+  const position = cpu.position?.cycles;
+  const reason = String(cpu.stop?.reason || "").toLowerCase();
+  const atStop = events.filter((event) => ["trap", "trap_return", "ecall", "breakpoint"].includes(event.kind) && eventBoundaryMatches(event, position));
+  const anchor = atStop.findLast((event) => event.kind === "breakpoint" && (!event.address || event.address === cpu.pc)) || atStop.at(-1);
+  const privilegeChanged = !!ui.cpuChanges?.privilege;
+  const trapRelated = reason.includes("trap") || privilegeChanged || (reason.includes("breakpoint") && anchor?.kind === "breakpoint");
+  if (!trapRelated) return;
+  wrap.append(h("h3", { text: "Observed trap episode" }));
+  if (!anchor) {
+    wrap.append(h("p", { class: "note label-interpretation", text: "This stop is trap-related, but no matching retained transition event is available for a filmstrip." }));
+    return;
+  }
+  const anchorIndex = events.indexOf(anchor);
+  let startIndex = events.findLastIndex((event, index) => index < anchorIndex && event.kind === "trap_return");
+  if (startIndex < 0) startIndex = 0;
+  const episode = events.slice(startIndex, anchorIndex + 1).filter((event) => ["trap", "trap_return", "ecall", "breakpoint"].includes(event.kind)).slice(-24);
+  if (episode.length < 2) {
+    wrap.append(h("p", { class: "note label-interpretation", text: "Fewer than two retained trap-transition events are available in this observed window; no strip is shown." }));
+    return;
+  }
+  const strip = h("div", { class: "trap-filmstrip", role: "list", "aria-label": "Observed events in the current trap episode" });
+  for (const event of episode) {
+    const active = event === anchor;
+    const priv = event.kind === "trap" ? `${["U", "S", "M"][event.fromPriv] || event.fromPriv || "unavailable"} → ${["U", "S", "M"][event.toPriv] || event.toPriv || "unavailable"}` : event.kind === "ecall" ? (event.syscallName || `syscall ${event.syscall ?? "unavailable"}`) : event.kind === "trap_return" ? `to ${["U", "S", "M"][event.toPriv] || event.toPriv || "unavailable"}` : "breakpoint stop";
+    const pc = event.pc || event.address || event.target || "unavailable";
+    const chip = h("article", { class: `trap-event-chip${active ? " current" : ""}`, role: "listitem", dataset: { seq: event.seq || "", kind: event.kind, current: String(active) } },
+      h("strong", { text: event.kind }), h("span", { text: priv }), h("span", { text: `tick ${event.before || "unavailable"}` }), h("code", { text: `PC ${pc}` }));
+    for (const edge of ["before", "after"]) {
+      const boundary = event[edge];
+      if (boundary == null) continue;
+      chip.append(h("button", { class: "btn small", type: "button", text: `${edge} ${hxToDec(boundary)}`, title: `Seek to observed ${edge} boundary ${boundary}`, onclick: async () => {
+        const res = await callMaybeBranch("seek", { position: boundary }, `Seek to event ${event.seq} ${edge} boundary?`);
+        if (!res) return;
+        await refreshSnapshot();
+        await syncOutputFromWorker();
+      }}));
+    }
+    strip.append(chip);
+  }
+  wrap.append(strip);
 }
 
 function eventBrief(e) {
@@ -1011,7 +1207,7 @@ function renderByteJourney() {
 async function renderTraps(body) {
   const wrap = h("div", {});
   wrap.append(h("h3", { text: "Traps and system calls" }));
-  wrap.append(h("p", { class: "note label-observed", text: "Exceptions and interrupts are separated by scause bit 63; user and kernel entries are separated by recorded privilege before/after trap. ECALL events retain the trapping instruction even though it does not retire." }));
+  const trapNote = h("p", { class: "note label-observed" }); trapNote.append(glossaryFragment("Exceptions and interrupts are separated by scause bit 63; user and kernel entries are separated by recorded privilege before/after trap. ECALL events retain the trapping instruction even though it does not retire.")); wrap.append(trapNote);
   if (ui.byteJourney) wrap.append(renderByteJourney());
   const causeIn = h("input", { type: "text", placeholder: "cause (8, 13, 15, any)", value: ui.trapCause || "8", style: "width:180px" });
   const privSel = h("select", {}, h("option", { value: "1", text: "from U" }), h("option", { value: "2", text: "from S" }), h("option", { value: "15", text: "any" }));
@@ -1024,6 +1220,7 @@ async function renderTraps(body) {
   const clearBtn = h("button", { class: "btn small", text: "Clear trap filter", onclick: async () => { await ui.client.call("trapFilter", { clear: true }); toast("Trap filter cleared"); } });
   wrap.append(h("div", { class: "field" }, h("label", { text: "Trap filter:" }), causeIn, privSel, setBtn, clearBtn));
   const evRes = await ui.client.call("inspect", { kind: "events", limit: 500 });
+  renderTrapFilmstrip(evRes.events, ui.snapshot.cpu, wrap);
   const all = evRes.events.filter((e) => ["trap", "trap_return", "ecall", "timer", "watch", "breakpoint"].includes(e.kind));
   const rows = all.slice(-150).reverse().map((e) => [e.seq, e.kind, e.before, e.after, e.pc, eventBrief(e)]);
   wrap.append(table(["seq", "kind", "before", "after", "pc", "evidence"], rows));
@@ -1641,7 +1838,7 @@ function renderGuided(body) {
     const st = lessonStateFor(lesson.id, step.id);
     const box = h("div", { class: "lesson-step" + (st.done ? " done" : "") + (idx === (ui.lessonState[lesson.id].activeIndex ?? 0) && !st.done ? " active" : "") });
     box.append(h("h4", { text: `${idx + 1}. ${step.title} ${st.done ? "✓ verified" : ""}` }));
-    box.append(h("p", { text: step.question }));
+    const question = h("p", {}); question.append(glossaryFragment(step.question)); box.append(question);
     if (step.source) {
       box.append(h("p", {}, h("button", { class: "link", text: `source: ${step.source.file}:${step.source.line}`, onclick: () => openSource(step.source.file, step.source.line) })));
     }
@@ -1678,7 +1875,7 @@ function renderGuided(body) {
       det.append(h("pre", { class: "hexdump", text: JSON.stringify(st.evidence, null, 2) }));
       box.append(det);
     }
-    box.append(h("p", { class: "note", text: "Explanation: " + step.explanation }));
+    const explanation = h("p", { class: "note" }); explanation.append(document.createTextNode("Explanation: "), glossaryFragment(step.explanation)); box.append(explanation);
     wrap.append(box);
   }
   if (lesson.fixture) {
@@ -3271,7 +3468,7 @@ function initTheme() {
   let saved = null;
   try { saved = window.localStorage.getItem("xv6-lab-theme"); }
   catch { ui.storageUnavailable = true; }
-  const theme = saved === "dark" ? "dark" : "light";
+  const theme = saved === "dark" || (saved !== "light" && window.matchMedia?.("(prefers-color-scheme: dark)").matches) ? "dark" : "light";
   document.documentElement.dataset.theme = theme;
   $("#btnTheme").textContent = theme === "dark" ? "Light" : "Dark";
   if (ui.storageUnavailable) showStorageDegradedNotice();
@@ -3317,6 +3514,14 @@ function setupResizer() {
   });
 }
 
+function toggleShortcutHelp(force) {
+  const dialog = $("#shortcutHelp");
+  const opening = force ?? dialog.hidden;
+  dialog.hidden = !opening;
+  if (opening) $("#btnShortcutClose").focus();
+  else $("#btnHelp").focus();
+}
+
 function setupEvents() {
   $("#btnWelcomeClose").addEventListener("click", hideWelcomeCard);
   for (const id of ["btnRun", "btnShell", "btnEntry", "btnFollow", "btnWelcomeShell", "btnWelcomeEntry"]) {
@@ -3346,17 +3551,44 @@ function setupEvents() {
     // Opening an inspector never advances the guest.
     switchInspector(b.dataset.inspector);
   }));
-  // Keyboard shortcuts yield to terminal and text input.
-  window.addEventListener("keydown", (ev) => {
+  $("#btnHelp").addEventListener("click", () => toggleShortcutHelp());
+  $("#btnShortcutClose").addEventListener("click", () => toggleShortcutHelp(false));
+  $("#shortcutHelp").addEventListener("click", (ev) => { if (ev.target === ev.currentTarget) toggleShortcutHelp(false); });
+  // Shortcuts yield to editable controls. While help is open only Escape is active.
+  document.addEventListener("keydown", (ev) => {
+    const help = $("#shortcutHelp");
     const t = ev.target;
     const tag = (t?.tagName || "").toLowerCase();
-    if (["input", "textarea", "select", "button"].includes(tag) || t?.isContentEditable || t?.id === "terminal" || t?.closest?.("#terminalForm")) return;
+    if (closePointerPopover) {
+      if (ev.key === "Escape") { ev.preventDefault(); closePointerPopover(); }
+      return;
+    }
+    if (ev.key === "Escape" && t?.closest?.(".gloss")) {
+      const term = t.closest(".gloss"); term.setAttribute("data-dismissed", "true"); term.blur(); ev.preventDefault(); return;
+    }
+    if (ev.key === "Escape" && help && !help.hidden) { ev.preventDefault(); toggleShortcutHelp(false); return; }
+    if (help && !help.hidden) return;
+    if (t?.id === "terminal" || t?.closest?.("#terminalForm")) return;
+    const interactive = ["button", "a", "summary", "select"].includes(tag) || t?.matches?.('[role="button"], [role="tab"]');
+    if ((ev.key === " " || ev.key === "Enter") && interactive) return;
+    if (["input", "textarea", "select"].includes(tag) || t?.isContentEditable) return;
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
-    if (ev.key === "r") { ev.preventDefault(); doRun(); }
-    else if (ev.key === "s") { ev.preventDefault(); doStep(); }
-    else if (ev.key === "p") { ev.preventDefault(); doPause(); }
-    else if (ev.key === ",") { ev.preventDefault(); doBack(); }
-    else if (ev.key === "n") { ev.preventDefault(); doNext(); }
+    const key = ev.key.toLowerCase();
+    if (ev.key === " ") { ev.preventDefault(); ui.running ? doPause() : doRun(); }
+    else if (key === "s") { ev.preventDefault(); doStep(); }
+    else if (key === "b") { ev.preventDefault(); doBack(); }
+    else if (key === "n") { ev.preventDefault(); doNext(); }
+    else if (key === "r") { ev.preventDefault(); doResetFromUI(false); }
+    else if (key === "e") { ev.preventDefault(); doBootEntry(); }
+    else if (key === "g") { ev.preventDefault(); doRunToShell(); }
+    else if (key === "t") { ev.preventDefault(); toggleTheme(); }
+    else if (ev.key === "/") { ev.preventDefault(); $("#terminalInput").focus(); }
+    else if (ev.key === "?") { ev.preventDefault(); toggleShortcutHelp(); }
+    else if (/^[1-8]$/.test(ev.key)) {
+      const tabs = $$('[data-inspector]');
+      const tab = tabs[Number(ev.key) - 1];
+      if (tab) { ev.preventDefault(); switchInspector(tab.dataset.inspector); }
+    }
   });
 }
 
