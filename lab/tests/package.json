@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "test:boot": "node boot-gate.mjs",
+    "test:disasm-inline": "node disasm-inline.mjs",
     "test:lazy-alloc": "node lazy-alloc.mjs",
     "test:lazy-alloc-guided": "node lazy-alloc-guided.mjs",
     "test:processes-guided": "node processes-guided.mjs",

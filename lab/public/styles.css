@@ -139,6 +139,8 @@ main { height: auto; flex: 1; min-height: 0; padding: 10px 12px; max-width: 1800
 .code-line.selected-source { box-shadow: inset 3px 0 var(--accent); }
 .code-line.selectable:hover { background: var(--code); cursor: pointer; }
 .code-line.focus-insn { background: var(--code); outline: 1px dashed var(--accent); }
+.disasm-explanation { grid-column: 1 / -1; white-space: normal; margin: 2px 0 6px; }
+.disasm-controls { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .cpu-summary { padding: 5px 10px 7px; display: grid; gap: 3px; font-family: var(--mono); font-size: 0.76rem; }
 .cpu-summary-primary { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; white-space: nowrap; }
 .cpu-summary-delta { min-width: 0; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .72rem; }

@@ -2,6 +2,7 @@ import { TerminalText } from "./terminal.js";
 import { LESSONS } from "./lessons.js";
 import { COURSE_EDITION, BOOK_CHAPTERS, OFFICIAL_LABS, COURSE_WALKTHROUGHS } from "./course.js";
 import { tokenizeCWindow, tokenizeDisasm, appendTokens } from "./syntax.js";
+import { explainInstruction } from "./disasm-explain.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -14,6 +15,7 @@ function h(tag, attrs = {}, ...children) {
     else if (k === "text") node.textContent = String(v);
     else if (k === "html") node.innerHTML = v; // static, non-guest markup only
     else if (k === "onclick") node.addEventListener("click", v);
+    else if (k === "onkeydown") node.addEventListener("keydown", v);
     else if (k === "onchange") node.addEventListener("change", v);
     else if (k === "onsubmit") node.addEventListener("submit", v);
     else if (k === "dataset") Object.assign(node.dataset, v);
@@ -218,6 +220,8 @@ const ui = {
   selectedFile: null,
   selectedLine: null,
   sourceSelection: null,
+  selectedDisasm: null,
+  focusedDisasm: null,
   sourceMode: "source",
   cpuTab: "registers",
   inspectorTab: "overview",
@@ -741,6 +745,11 @@ async function openPointerPopover(anchor, target) {
 // ------------------------------------------------------------------ source/disassembly
 
 function currentImage() {
+  if (ui.selectedDisasm) {
+    const name = ui.selectedDisasm.image;
+    if (name === "kernel") return { name, img: ui.meta.kernel, lookupBase: 0n };
+    if (ui.meta.userImages[name]) return { name, img: ui.meta.userImages[name], lookupBase: 0n };
+  }
   const ins = ui.snapshot?.cpu?.instruction;
   if (!ins) return null;
   if (ins.image.kind === "kernel" || ins.image.kind === "trampoline") return { name: "kernel", img: ui.meta.kernel, lookupBase: 0n };
@@ -773,12 +782,13 @@ function findLineRangesInImage(file, line, imgName = null) {
 }
 
 function renderSourceAndDisasm(cpu, keepSelection = true) {
-  if (!cpu || !ui.meta) return;
-  const cur = cpu.instruction;
+  if (!ui.meta) return;
+  const cur = cpu?.instruction || null;
   const selectedFile = ui.selectedFile || cur?.line?.file || null;
   const selectedLine = ui.selectedLine || cur?.line?.line || null;
   const sourceView = $("#sourceView");
   const disasmView = $("#disasmView");
+  const disasmHadFocus = disasmView.contains(document.activeElement);
   const isDisasm = ui.sourceMode === "disasm";
   sourceView.hidden = isDisasm;
   disasmView.hidden = !isDisasm;
@@ -788,7 +798,7 @@ function renderSourceAndDisasm(cpu, keepSelection = true) {
   $("#tabDisasm").setAttribute("aria-selected", String(isDisasm));
   $("#sourceLocation").textContent = cur
     ? `${cur.pc} · ${cur.image.kind}${cur.image.name ? ":" + cur.image.name : ""}${cur.line ? " · " + cur.line.file + ":" + cur.line.line : " · unmapped"}`
-    : "no instruction selected";
+    : "no live instruction available";
 
   if (selectedFile && ui.meta.sources[selectedFile]) {
     const lines = ui.meta.sources[selectedFile].split("\n");
@@ -819,12 +829,22 @@ function renderSourceAndDisasm(cpu, keepSelection = true) {
 
   // Disassembly window around current instruction from the resolved image.
   const imgInfo = currentImage();
+  const liveName = cur
+    ? (cur.image.kind === "user" ? cur.image.name : (cur.image.kind === "kernel" || cur.image.kind === "trampoline" ? "kernel" : null))
+    : null;
+  const isOtherImage = !!ui.selectedDisasm && !!liveName && ui.selectedDisasm.image !== liveName;
+  $("#followInstruction").hidden = !ui.selectedDisasm || !isDisasm;
+  $("#disasmContext").textContent = !isDisasm ? "" : isOtherImage
+    ? `Viewing ${ui.selectedDisasm.image} image · live PC is ${cur.pc} in ${liveName}`
+    : (ui.selectedDisasm ? "Pinned disassembly selection" : "Following live instruction");
   if (imgInfo) {
     const img = imgInfo.img;
-    let key = cur.pc;
-    if (cur.image.kind === "trampoline" && cur.lookupPc) key = cur.lookupPc;
+    let currentKey = cur?.pc || null;
+    if (cur?.image.kind === "trampoline" && cur.lookupPc) currentKey = cur.lookupPc;
+    const selection = ui.selectedDisasm || (currentKey ? { address: currentKey, image: imgInfo.name } : null);
+    const key = selection?.image === imgInfo.name ? selection.address : currentKey;
     const allKeys = Object.keys(img.disasm || {}).sort((a, b) => BigInt(a) < BigInt(b) ? -1 : 1);
-    let idx = allKeys.findIndex((k) => toBN(k) >= toBN(key));
+    let idx = key ? allKeys.findIndex((k) => toBN(k) >= toBN(key)) : 0;
     if (idx < 0) idx = allKeys.length - 1;
     const startIdx = Math.max(0, idx - 28);
     const endIdx = Math.min(allKeys.length, idx + 42);
@@ -837,17 +857,36 @@ function renderSourceAndDisasm(cpu, keepSelection = true) {
       const k = allKeys[i];
       const entry = img.disasm[k];
       const addr = toBN(k);
-      const isCur = addr === toBN(key);
+      const isCur = !!currentKey && addr === toBN(currentKey) && imgInfo.name === liveName;
       const isFocus = focusRanges.some(([s, e]) => addr >= s && addr < e);
+      const isSelected = !!selection && k === selection.address && selection.image === imgInfo.name;
+      const explanation = isSelected ? explainInstruction(entry[1]) : null;
       const line = h("div", {
-        class: "code-line disasm" + (isCur ? " current" : "") + (isFocus ? " focus-insn" : ""),
+        class: "code-line disasm selectable" + (isCur ? " current" : "") + (isFocus ? " focus-insn" : "") + (isSelected ? " selected-source" : ""),
+        tabindex: (k === (ui.focusedDisasm || selection?.address || currentKey)) ? "0" : "-1",
+        role: "button",
+        "aria-pressed": String(isSelected),
+        "aria-label": `${hx(k)} ${entry[1]}${isSelected ? explanation ? ". " + explanation : ". No explanation available." : ""}`,
         onclick: () => {
-          ui.selectedFile = cur?.line?.file || ui.selectedFile;
-          // clicking an instruction selects it visually only
+          ui.selectedDisasm = { address: k, image: imgInfo.name };
+          ui.focusedDisasm = k;
           ui.sourceSelection = k;
           renderSourceAndDisasm(ui.snapshot.cpu, false);
         },
-      }, h("span", { class: "ln", text: hx(k) }), (() => { const code = document.createElement("span"); const raw = `${entry[0].padEnd(10)} ${entry[1]}`; appendTokens(code, tokenizeDisasm(raw)); return code; })());
+        onkeydown: (event) => {
+          const rows = [...disasmView.querySelectorAll(".code-line.disasm")];
+          const at = rows.indexOf(event.currentTarget);
+          if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+            event.preventDefault();
+            const next = Math.max(0, Math.min(rows.length - 1, at + (event.key === "ArrowDown" ? 1 : -1)));
+            ui.focusedDisasm = rows[next]?.dataset.address || null;
+            rows.forEach((row, index) => row.tabIndex = index === next ? 0 : -1);
+            rows[next]?.focus();
+          } else if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.currentTarget.click(); }
+        },
+      }, h("span", { class: "ln", text: hx(k) }), (() => { const code = document.createElement("span"); const raw = `${entry[0].padEnd(10)} ${entry[1]}`; appendTokens(code, tokenizeDisasm(raw)); return code; })(),
+      isSelected ? h("span", { class: "note label-interpretation disasm-explanation", text: explanation || "Interpretation unavailable for this instruction form; raw disassembly is shown without guessing." }) : null);
+      line.dataset.address = k;
       frag.append(line);
     }
     disasmView.replaceChildren(frag);
@@ -858,9 +897,10 @@ function renderSourceAndDisasm(cpu, keepSelection = true) {
   const requestedSource = !isDisasm && selectedFile === ui.selectedFile && selectedLine
     ? sourceView.querySelector(`[data-source-line="${Number(selectedLine)}"]`)
     : null;
-  const current = requestedSource || activeView.querySelector(".current");
+  const current = requestedSource || (isDisasm ? activeView.querySelector(".selected-source") : null) || activeView.querySelector(".current");
   if (current) {
     current.scrollIntoView({ block: "nearest", behavior: "instant" });
+    if (isDisasm && disasmHadFocus) current.focus({ preventScroll: true });
     const viewRect = activeView.getBoundingClientRect();
     const currentRect = current.getBoundingClientRect();
     const visibleTop = viewRect.top + activeView.clientTop;
@@ -4526,6 +4566,12 @@ function setupEvents() {
   $("#btnRestartWorker").addEventListener("click", restartWorker);
   $("#tabSource").addEventListener("click", () => { ui.sourceMode = "source"; renderSourceAndDisasm(ui.snapshot?.cpu, false); });
   $("#tabDisasm").addEventListener("click", () => { ui.sourceMode = "disasm"; renderSourceAndDisasm(ui.snapshot?.cpu, false); });
+  $("#followInstruction").addEventListener("click", () => {
+    ui.selectedDisasm = null;
+    ui.focusedDisasm = null;
+    renderSourceAndDisasm(ui.snapshot?.cpu, false);
+    $("#disasmView .current")?.focus({ preventScroll: true });
+  });
   $$("[data-cpu-tab]").forEach((b) => b.addEventListener("click", () => {
     ui.cpuTab = b.dataset.cpuTab;
     for (const x of $$("[data-cpu-tab]")) { x.classList.toggle("active", x === b); x.setAttribute("aria-selected", String(x === b)); }

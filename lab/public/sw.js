@@ -6,6 +6,7 @@ const SHELL = [
   "index.html",
   "app.js",
   "syntax.js",
+  "disasm-explain.js",
   "styles.css",
   "terminal.js",
   "lessons.js",

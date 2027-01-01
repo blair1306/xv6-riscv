@@ -21,6 +21,15 @@ npm run test:boot
 provided to avoid downloading or bundling a browser. Set `CHROME_BIN` when it
 is not `/usr/bin/google-chrome`.
 
+## Inline disassembly interpretation
+
+Run `npm run test:disasm-inline` after building the public assets. The real
+Chrome test boots the guest to its shell on desktop and mobile, navigates a
+disassembly row with the keyboard, checks inline interpretation and retained
+C-line selection, and verifies that selection/follow actions do not send
+worker RPCs. It also checks the service-worker cache and offline reload of the
+new explanation module on desktop.
+
 The latest successful run's complete console output, including browser
 version, both build IDs and timings, and captured UART boot/echo/ls
 transcripts, is retained in [`browser-boot-gate.log`](browser-boot-gate.log).
