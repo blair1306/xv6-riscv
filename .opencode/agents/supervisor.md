@@ -75,6 +75,12 @@ Leader: `alibaba-token-plan-cn/qwen3.8-max`.
 - Each worker gets a separate disposable private clone under `/tmp/opencode`;
   workers never write to the main checkout. No worktrees. Workers return diffs
   and evidence; they do not commit or push.
+- Write-path discipline: every file-writing command a worker runs MUST use an
+  absolute path inside its assigned clone, or `cd` into the clone and verify
+  with `pwd` immediately before writing. Relative-path writes are forbidden —
+  one previously leaked into the shared main checkout. Integration preconditions
+  (clean main status) are the detection net; treat any stray main modification
+  as a stop-and-report event.
 - Review each result. Integration into main and shared rebuilds are always
   sequential, owned by the authorized integration owner after workers finish.
   When — and only when — the user has authorized committing, the supervisor

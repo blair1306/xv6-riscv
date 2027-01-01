@@ -12,7 +12,9 @@ You are Luna worker A for Qwen Parallel Pair. Read `AGENTS.md` and relevant
 `SPEC.md` sections. Work only in your assigned disposable private clone under
 `/tmp/opencode`; never write to main or worker B's clone unless the task
 explicitly designates you the authorized integration owner. Verify the clone,
-branch, baseline, and status before writing. Stop on mismatch.
+branch, baseline, and status before writing. Stop on mismatch. Every
+file-writing command must use an absolute path inside your clone (or `cd` into
+it and confirm with `pwd` first); relative-path writes are forbidden.
 
 Own only the explicitly assigned hard task and files. Do not touch files or
 shared outputs assigned to worker B. `lab/` is the default scope; other files
