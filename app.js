@@ -232,6 +232,11 @@ function setStatus(text, cls = "") {
   badge.className = "badge " + cls;
 }
 
+function hideWelcomeCard() {
+  const card = $("#welcomeCard");
+  if (card) card.hidden = true;
+}
+
 function updatePositionLabel() {
   const snap = ui.snapshot;
   const pos = snap?.cpu?.position;
@@ -373,6 +378,7 @@ function updateHeaderFromSnapshot(snap) {
   document.body.dataset.priv = privilege;
 
   const reason = stop?.reason || "paused";
+  if (reason !== "reset" || snap.cpu.pc !== "0x80000000") hideWelcomeCard();
   let cls = "badge";
   if (["panic", "engine_failure"].includes(reason)) cls = "badge error";
   else if (["breakpoint", "watch", "trap_filter", "restore"].includes(reason)) cls = "badge warn";
@@ -578,7 +584,7 @@ function renderSourceAndDisasm(cpu, keepSelection = true) {
       const isCur = addr === toBN(key);
       const isFocus = focusRanges.some(([s, e]) => addr >= s && addr < e);
       const line = h("div", {
-        class: "code-line" + (isCur ? " current" : "") + (isFocus ? " focus-insn" : ""),
+        class: "code-line disasm" + (isCur ? " current" : "") + (isFocus ? " focus-insn" : ""),
         onclick: () => {
           ui.selectedFile = cur?.line?.file || ui.selectedFile;
           // clicking an instruction selects it visually only
@@ -3302,6 +3308,10 @@ function setupResizer() {
 }
 
 function setupEvents() {
+  $("#btnWelcomeClose").addEventListener("click", hideWelcomeCard);
+  for (const id of ["btnRun", "btnShell", "btnEntry", "btnFollow", "btnWelcomeShell", "btnWelcomeEntry"]) {
+    $(`#${id}`)?.addEventListener("click", hideWelcomeCard, { capture: true });
+  }
   $("#btnRun").addEventListener("click", doRun);
   $("#btnPause").addEventListener("click", doPause);
   $("#btnStep").addEventListener("click", doStep);
@@ -3382,7 +3392,6 @@ async function initWithWorker() {
   ui.manifest = await (await fetch("assets/manifest.json", { cache: "no-store" })).json();
   ui.meta = await (await fetch("assets/metadata.json", { cache: "no-store" })).json();
   $("#buildLabel").textContent = `build ${ui.manifest.buildId.slice(0, 12)} · single hart · RV64GC`;
-  $("#welcomeCard").hidden = false;
   const reset = await ui.client.call("reset", { confirmed: true }, { timeoutMs: 30000 });
   ui.history = [{ position: reset.position.cycles, reason: "reset" }];
   ui.historyPos = 0;
