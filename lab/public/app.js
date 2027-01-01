@@ -3825,6 +3825,19 @@ function courseChapterByNumber(number) { return BOOK_CHAPTERS.find((chapter) => 
 function courseLesson() { return lessonById(LIVE_WALKTHROUGH.lessonId); }
 function courseStep() { return LIVE_WALKTHROUGH.steps[ui.courseStepIndex]; }
 
+function focusCourseQuestion() {
+  const main = $("#main");
+  const heading = $("#courseLesson .course-step h2");
+  if (!heading) return;
+  heading.tabIndex = -1;
+  heading.focus({ preventScroll: true });
+  const mainRect = main.getBoundingClientRect();
+  const headingRect = heading.getBoundingClientRect();
+  const margin = 16;
+  if (headingRect.top < mainRect.top + margin) main.scrollTop -= mainRect.top + margin - headingRect.top;
+  else if (headingRect.bottom > mainRect.bottom - margin) main.scrollTop += headingRect.bottom - (mainRect.bottom - margin);
+}
+
 function courseLink(link, label = link.title) {
   return h("a", { class: "course-link", href: link.url, target: "_blank", rel: "noopener noreferrer", text: label });
 }
@@ -3923,7 +3936,7 @@ function renderCourseStep(article) {
     article.append(controls);
   }
   if (st.done && ui.courseStepIndex < LIVE_WALKTHROUGH.steps.length - 1) {
-    article.append(h("button", { class: "btn primary course-next-button", text: "Next question", onclick: () => { ui.courseStepIndex++; ui.courseUiVersion++; renderCourse({ focus: true }); $("#main").scrollTop = 0; } }));
+    article.append(h("button", { class: "btn primary course-next-button", text: "Next question", onclick: () => { ui.courseStepIndex++; ui.courseUiVersion++; renderCourse(); focusCourseQuestion(); } }));
   }
   if (ui.lastVerifiedStop?.lessonId === lesson.id) {
     const lastStepState = lessonStateFor(lesson.id, ui.lastVerifiedStop.stepId);

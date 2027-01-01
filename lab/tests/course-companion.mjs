@@ -168,10 +168,17 @@ try {
   ];
   for (const item of expected) {
     const before = await page.evaluate(() => window.__workerCalls);
+    await page.locator("#main").evaluate((main) => { main.scrollTop = main.scrollHeight; });
     await page.locator("#courseLesson").getByRole("button", { name: "Next question" }).click();
     assert.equal(await page.evaluate(() => window.__workerCalls), before, "step selection must not make worker requests");
     assert.match(await page.locator("#courseHeading").innerText(), /Chapter 4/);
-    assert.equal(await page.evaluate(() => document.activeElement.id), "courseHeading");
+    assert.equal(await page.evaluate(() => document.activeElement.matches("#courseLesson .course-step h2")), true, "Next focuses the newly selected question heading");
+    const questionVisibility = await page.evaluate(() => {
+      const main = document.querySelector("#main").getBoundingClientRect();
+      const heading = document.querySelector("#courseLesson .course-step h2").getBoundingClientRect();
+      return { top: heading.top - main.top, bottom: main.bottom - heading.bottom, mainHeight: main.height };
+    });
+    assert(questionVisibility.top >= 0 && questionVisibility.bottom >= 0, `new question heading should be visible in the Course scroller: ${JSON.stringify(questionVisibility)}`);
     assert.match(await page.locator("#courseLesson").innerText(), new RegExp(item.next.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
     assert.equal(await page.locator("#courseLesson .course-step-nav").count(), 0);
     await page.locator("#courseLesson .course-action-controls button").click();
@@ -234,6 +241,22 @@ try {
   assert(geometry.mainScrollHeight > geometry.mainClientHeight || geometry.documentScrollHeight > geometry.viewportHeight, `mobile content is not reachable: ${JSON.stringify(geometry)}`);
   assert.equal(await mobile.locator("#courseChapters .chapter-link").count(), 9);
   assert(geometry.activeChapterVisible, `selected compact chapter button should be fully visible: ${JSON.stringify(geometry)}`);
+  await mobile.locator("#courseLesson .course-goal").waitFor({ state: "visible" });
+  await mobile.locator("#courseChapters .chapter-link").nth(4).tap();
+  await mobile.getByRole("button", { name: "Begin at question 1" }).tap();
+  await mobile.locator("#courseLesson .course-action-controls button").tap();
+  await mobile.waitForFunction(() => document.querySelector("#courseLesson")?.innerText.includes("Next question"), null, { timeout });
+  const mobileCalls = await mobile.evaluate(() => window.__workerCalls);
+  await mobile.locator("#main").evaluate((main) => { main.scrollTop = main.scrollHeight; });
+  await mobile.locator("#courseLesson").getByRole("button", { name: "Next question" }).tap();
+  assert.equal(await mobile.evaluate(() => window.__workerCalls), mobileCalls, "mobile question navigation must not make worker requests");
+  assert.equal(await mobile.evaluate(() => document.activeElement.matches("#courseLesson .course-step h2")), true, "mobile Next focuses the question heading");
+  const mobileQuestionVisibility = await mobile.evaluate(() => {
+    const main = document.querySelector("#main").getBoundingClientRect();
+    const heading = document.querySelector("#courseLesson .course-step h2").getBoundingClientRect();
+    return { top: heading.top - main.top, bottom: main.bottom - heading.bottom, mainHeight: main.height };
+  });
+  assert(mobileQuestionVisibility.top >= 0 && mobileQuestionVisibility.bottom >= 0, `mobile question heading should be visible: ${JSON.stringify(mobileQuestionVisibility)}`);
   console.log(JSON.stringify({ result: "PASS course-companion", browser: browser.version(), buildId: manifest.buildId, nativeBoot: manifest.nativeBoot.passed, walkthrough: "real guest B1, B2, B3a, B3b predicates", noRpcSelections: true, toolbarObservationRefresh: true, runAndCrashGuards: true, reset: "real guest reset to entry; progress cleared", workerLoss: "onerror recovery UI + clean restart", mobile: { ...geometry, layoutButton } }, null, 2));
 } finally {
   await browser?.close();
