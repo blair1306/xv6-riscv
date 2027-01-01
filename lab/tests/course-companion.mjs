@@ -94,7 +94,7 @@ try {
   assert.equal(await page.evaluate(() => window.__workerCalls), initialCourseCalls, "chapter navigation must not make worker requests");
   await page.locator("#courseChapters .chapter-link").nth(4).click();
   assert.match(await page.locator("#courseHeading").innerText(), /Chapter 4: Traps and system calls/);
-  assert.match(await page.locator("#courseLesson").innerText(), /only this chapter has a live walkthrough/i);
+  assert.match(await page.locator("#courseLesson").innerText(), /each question reuses an existing bounded guest action/i);
   await page.getByRole("button", { name: "Begin at question 1" }).click();
   assert.match(await page.locator("#courseLesson").innerText(), /which process is poised to print/i);
   assert.equal(await page.getByRole("button", { name: /Continue walkthrough/ }).count(), 0, "an open walkthrough has no redundant restart-to-question-1 button");
@@ -117,6 +117,7 @@ try {
   // Start the first existing B1 action, navigate while it is pending, and
   // return. No second guest action may be started and navigation cannot jump.
   await page.evaluate(() => { window.__holdWorkerType = "reset"; });
+  await page.once("dialog", (dialog) => dialog.accept());
   await page.locator("#courseLesson .course-action-controls button").click();
   await page.waitForFunction(() => window.__heldWorkerMessage?.message?.type === "reset", null, { timeout: 10_000 });
   const duringCalls = await page.evaluate(() => window.__workerCalls);
@@ -226,6 +227,7 @@ try {
   assert.deepEqual(pageErrors, [], `browser page errors: ${pageErrors.join("; ")}`);
 
   const mobile = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  mobile.on("dialog", (dialog) => dialog.accept());
   await mobile.goto(base, { waitUntil: "load" });
   await mobile.waitForFunction(() => document.querySelector("#statusBadge")?.innerText !== "starting", null, { timeout });
   await mobile.locator("#btnLayout").tap();

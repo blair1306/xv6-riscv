@@ -30,9 +30,8 @@ export const OFFICIAL_LABS = [
   { id: "thread", title: "Multithreading", chapter: 7, url: "https://pdos.csail.mit.edu/6.S081/2020/labs/thread.html", topic: "Build a user-level thread package." },
 ];
 
-export const LIVE_WALKTHROUGH = {
-  lessonId: "B",
-  steps: [
+export const COURSE_WALKTHROUGHS = {
+  4: { title: "Live walkthrough · system calls and traps", lessonId: "B", steps: [
     {
       stepId: "B1", chapter: 4, title: "The shell starts a separate echo program",
       question: "After you ask the shell to run `echo hello`, which process is poised to print the word?",
@@ -61,5 +60,120 @@ export const LIVE_WALKTHROUGH = {
       meaning: "The trampoline saves user registers in a trapframe (a memory record used to resume the process). `usertrap` records the ecall address in `trapframe.epc` and adds 4, so a later return resumes after the 32-bit ecall. These are observed guest stops, not a guessed trace.",
       rawLabel: "Raw trapframe and stop evidence",
     },
-  ],
+  ] },
+  1: {
+    title: "Programs use the operating-system interface", lessonId: "A",
+    steps: [{
+      stepId: "A6", title: "init opens the console and starts the shell",
+      question: "Which observed system calls and output establish that init started the shell?",
+      action: "Run the real guest to its UART shell prompt and inspect the recorded calls.",
+      meaning: "The predicate checks guest UART output and observed open, fork, and exec. This is one interface example, not complete coverage of processes, files, or pipes.",
+      rawLabel: "Raw syscalls, process, and UART evidence",
+    }],
+  },
+  2: {
+    title: "A system call crosses a protection boundary", lessonId: "B",
+    steps: [
+      {
+        stepId: "B1", title: "The shell starts a separate echo process",
+        question: "Which process runs the requested program, distinct from the shell that accepted your command?",
+        action: "Submit `echo hello` and stop at the real echo program entry.",
+        meaning: "Observed child identity distinguishes execution from command input. This is a live example, not coverage of every protection mechanism.",
+        rawLabel: "Raw process and stop evidence",
+      },
+      {
+        stepId: "B2", title: "The program prepares a kernel request",
+        question: "What request does echo place in syscall registers, and where are its five bytes?",
+        action: "Stop at the real write ecall and inspect registers and user memory.",
+        meaning: "Registers and bytes are read at a real guest stop before the kernel handles the request.",
+        rawLabel: "Raw registers, address, and memory evidence",
+      },
+    ],
+  },
+  3: {
+    title: "Translate a lazy user address", lessonId: "C",
+    steps: [
+      {
+        stepId: "C1", title: "A reserved page faults before it is mapped",
+        question: "At the verified store, what are the fault cause, address, process, and prior PTE?",
+        action: "Verify the native fixture, then run real usertests lazy_alloc to its first store fault.",
+        meaning: "The predicate checks a digest-verified native fixture and read-only pre-fault walk. Inspection does not allocate the page; this is not coverage of all page-table behavior.",
+        rawLabel: "Raw fault and page-walk evidence",
+      },
+      {
+        stepId: "C2", title: "The mapping is installed and the store is retried",
+        question: "What changed in the mapping, and did the same process retry the original instruction?",
+        action: "Continue through vmfault, inspect the mapping, and retire the original store.",
+        meaning: "The predicate requires matching process, PC, registers, a valid mapping, and a retired retry.",
+        rawLabel: "Raw mapping and retry evidence",
+      },
+    ],
+  },
+  5: {
+    title: "Follow a received byte into the console driver", lessonId: "F5",
+    steps: [
+      {
+        stepId: "F51", title: "A fresh newline reaches the UART interrupt handler",
+        question: "What fresh guest evidence ties the newline to a supervisor external interrupt and uartintr?",
+        action: "Queue one newline at the shell and stop at the real UART receive handler.",
+        meaning: "A new UART_RX event with byte 10 and an observed supervisor external interrupt (cause 9) establish this receive path. No claim is made about timer interrupts, polling, or E1000.",
+        rawLabel: "Raw UART receive and trap evidence",
+      },
+      {
+        stepId: "F52", title: "The UART handler passes the byte to console input",
+        question: "What byte does the live call into consoleintr receive?",
+        action: "Continue from the UART handler to the real console input handler.",
+        meaning: "The observed consoleintr argument is newline (10) at this stop. This walkthrough does not claim complete device-driver coverage.",
+        rawLabel: "Raw console handler evidence",
+      },
+    ],
+  },
+  6: {
+    title: "Observe the ticks lock around a critical section", lessonId: "F6",
+    steps: [
+      {
+        stepId: "F61", title: "Acquire tickslock before updating ticks",
+        question: "How does the observed lock field change across acquire, and does ticks increment while held?",
+        action: "Confirm a clean guest boot, then resolve clockintr stops from this build's source, symbols, and disassembly.",
+        meaning: "Read-only physical-memory samples show the lock transition 0→1→1 and ticks increasing by one while held. This is a single-hart observation, not lock contention or multicore behavior.",
+        rawLabel: "Raw disassembly-bound lock and tick samples",
+      },
+      {
+        stepId: "F62", title: "Release tickslock after the update",
+        question: "After the same clockintr critical section, is tickslock unlocked without another tick increment?",
+        action: "Continue to the resolved return from release and re-inspect the fields.",
+        meaning: "The final observed lock value is 0 and the tick count is unchanged from the held sample. No claim about competing harts is made.",
+        rawLabel: "Raw release and final field samples",
+      },
+    ],
+  },
+  7: {
+    title: "Observe processes while the shell waits", lessonId: "D",
+    steps: [{
+      stepId: "D1", title: "Trace a real pipe command",
+      question: "Which processes, pipe endpoints, and blocking-path stops are observed during `echo hello | wc`?",
+      action: "Run the real pipeline and inspect its observed process and syscall sequence.",
+      meaning: "The predicate accepts legal process order and does not infer missing blocking events. This does not cover locks or all scheduling behavior.",
+      rawLabel: "Raw process, syscall, pipe, and blocking evidence",
+    }],
+  },
+  8: {
+    title: "Follow a file through the redo log", lessonId: "E",
+    steps: [
+      {
+        stepId: "E1", title: "Observe completed log commits",
+        question: "How do log data, nonempty header, home installation, and clearing relate for observed writes?",
+        action: "Run `echo hello > note` and capture bounded completed commit evidence.",
+        meaning: "The predicate distinguishes cached, logged, and durable bytes. The command may span transactions; no single-transaction claim is made.",
+        rawLabel: "Raw transaction and block evidence",
+      },
+      {
+        stepId: "E2", title: "Check recovery on disposable branches",
+        question: "Do before-commit and after-commit branches recover the observed transaction differently?",
+        action: "Reboot real guest disk branches and read back the file.",
+        meaning: "The predicate verifies real recovery and cat output. This is bounded evidence, not a complete filesystem audit.",
+        rawLabel: "Raw recovery branch evidence",
+      },
+    ],
+  },
 };

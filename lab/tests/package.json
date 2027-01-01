@@ -8,7 +8,8 @@
     "test:lazy-alloc-guided": "node lazy-alloc-guided.mjs",
     "test:processes-guided": "node processes-guided.mjs",
     "test:filesystem-guided": "node filesystem-guided.mjs",
-    "test:course-companion": "node course-companion.mjs"
+    "test:course-companion": "node course-companion.mjs",
+    "test:course-chapters": "node course-chapters.mjs"
   },
   "devDependencies": {
     "playwright-core": "1.58.2"

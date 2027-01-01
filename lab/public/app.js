@@ -1,6 +1,6 @@
 import { TerminalText } from "./terminal.js";
 import { LESSONS } from "./lessons.js";
-import { COURSE_EDITION, BOOK_CHAPTERS, OFFICIAL_LABS, LIVE_WALKTHROUGH } from "./course.js";
+import { COURSE_EDITION, BOOK_CHAPTERS, OFFICIAL_LABS, COURSE_WALKTHROUGHS } from "./course.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -235,8 +235,8 @@ const ui = {
   lessonId: null,
   layoutMode: "explorer",
   courseChapter: "start",
-  courseStepIndex: 0,
-  courseWalkthroughActive: false,
+  courseStepIndices: {},
+  courseWalkthroughActive: {},
   courseUiVersion: 0,
   lessonActionInFlight: null,
   lessonState: {},
@@ -1687,7 +1687,7 @@ async function doResetFromUI(quiet = false, context = null) {
   if (!quiet && ui.snapshot && ui.snapshot.cpu.position.cycles !== "0x0" && !confirm("Reset to _entry, restore the pristine disk, and clear history?")) return;
   if (context) assertLessonActionCurrent(context);
   invalidateLessonProgress(context);
-  if (ui.courseWalkthroughActive) ui.courseStepIndex = 0;
+  ui.courseStepIndices = {};
   const client = ui.client;
   setRunning(false);
   clearCpuChangeBaseline();
@@ -2103,8 +2103,11 @@ async function ensureAtShellPrompt(context = null) {
   const snap = await ui.client.call("inspect", { kind: "snapshot", eventLimit: 1 });
   const out = await ui.client.call("inspect", { kind: "output" });
   const text = new TextDecoder().decode(hexToBytes(out.bytesHex));
-  if (text.includes("$ ") && snap.cpu.stop?.reason !== "reset") return true;
-  // Explicitly boot to shell as part of this bounded action.
+  // Only a prompt at the very end of current output is accepted; a prompt
+  // earlier in the transcript may belong to a finished shell session.
+  if (text.endsWith("$ ") && snap.cpu.stop?.reason !== "reset") return true;
+  // A route may need a pristine shell. Never silently discard a live guest.
+  if (!confirm("This action needs a shell prompt. Restart the guest and discard its current state/history?")) throw new Error("Restart cancelled; guest state was preserved.");
   if (context) assertLessonActionCurrent(context);
   invalidateLessonProgress(context);
   const client = ui.client;
@@ -2165,6 +2168,217 @@ async function setBreakpointsAndRun(addresses, runOpts = {}) {
   return await ui.client.call("run", { budget: runOpts.budget ?? 900000000n, ...runOpts }, { timeoutMs: 180000 });
 }
 
+async function withTemporaryBreakpoints(context, addresses, action) {
+  assertLessonActionCurrent(context);
+  const client = context.client;
+  const generation = context.generation;
+  const listed = await client.call("breakpoint", { action: "list" });
+  const before = new Set((listed.breakpoints || []).map((bp) => "0x" + toBN(bp.addr).toString(16)));
+  const added = [];
+  try {
+    for (const addr of [...new Set(addresses.map((value) => "0x" + toBN(value).toString(16)))]) {
+      assertLessonActionCurrent(context);
+      if (before.has(addr)) continue;
+      await client.call("breakpoint", { action: "set", addr, image: "kernel" });
+      added.push(addr);
+    }
+    assertLessonActionCurrent(context);
+    return await action();
+  } finally {
+    // A reset may invalidate the lesson epoch while this cleanup is pending;
+    // still remove our own breakpoints if this is the same live worker.
+    if (client === ui.client && client.generation === generation) {
+      const cleanupErrors = [];
+      for (const addr of added) {
+        try { await client.call("breakpoint", { action: "remove", addr }); }
+        catch (error) { cleanupErrors.push(`${addr}: ${error.message}`); }
+      }
+      if (cleanupErrors.length) throw new Error(`Temporary breakpoint cleanup failed (${cleanupErrors.join("; ")}).`);
+    }
+  }
+}
+
+function courseKernelSymbol(name) {
+  const symbol = ui.meta?.kernel?.symbols?.[name];
+  if (!symbol?.addr) throw new Error(`Matching kernel metadata is missing symbol ${name}.`);
+  return { ...symbol, address: toBN(symbol.addr), end: toBN(symbol.addr) + BigInt(symbol.size || 0) };
+}
+
+function resolveClockintrStops() {
+  const kernel = ui.meta?.kernel;
+  const clock = courseKernelSymbol("clockintr");
+  const ticks = courseKernelSymbol("ticks");
+  const lock = courseKernelSymbol("tickslock");
+  const source = String(ui.meta?.sources?.["kernel/trap.c"] || "").split(/\r?\n/);
+  const inside = kernel.line_ranges.filter((range) => range.file === "kernel/trap.c" && toBN(range.start) >= clock.address && toBN(range.start) < clock.end);
+  const exactLine = (text) => {
+    const line = source.findIndex((item) => item.trim() === text) + 1;
+    if (!line || !inside.some((range) => range.line === line)) throw new Error(`clockintr source/line metadata did not bind ${text}`);
+    return line;
+  };
+  const instructions = (line) => {
+    const ranges = inside.filter((range) => range.line === line);
+    return Object.entries(kernel.disasm || {}).map(([addr, words]) => ({ address: toBN(addr), words, text: String(words?.[1] || "") }))
+      .filter((item) => ranges.some((range) => item.address >= toBN(range.start) && item.address < toBN(range.end)))
+      .sort((a, b) => a.address < b.address ? -1 : a.address > b.address ? 1 : 0);
+  };
+  const insnLength = (item) => {
+    const encoded = String(item.words?.[0] || "");
+    if (encoded.length !== 4 && encoded.length !== 8) throw new Error(`unknown instruction encoding length at 0x${item.address.toString(16)}`);
+    return encoded.length === 4 ? 2n : 4n;
+  };
+  const acquireLine = exactLine("acquire(&tickslock);");
+  const ticksLine = exactLine("ticks++;");
+  const releaseLine = exactLine("release(&tickslock);");
+  const acquireCall = instructions(acquireLine).find((item) => /^jal\s/.test(item.text) && item.text.includes("<acquire>"));
+  const releaseCall = instructions(releaseLine).find((item) => /^jal\s/.test(item.text) && item.text.includes("<release>"));
+  const ticksInstructions = instructions(ticksLine);
+  const ticksPointerResolved = ticksInstructions.some((item) => item.text.includes(`<${ticks.name}>`) || item.text.toLowerCase().includes(`0x${ticks.address.toString(16)}`));
+  const tickStores = ticksInstructions.filter((item) => /^sw\s/.test(item.text));
+  const tickStore = tickStores.length === 1 && ticksPointerResolved ? tickStores[0] : null;
+  if (!acquireCall || !releaseCall || !tickStore) throw new Error("clockintr acquire, ticks pointer/store, or release call was not resolved in matching DWARF line ranges and disassembly");
+  const stops = {
+    beforeAcquire: acquireCall.address,
+    afterAcquire: acquireCall.address + insnLength(acquireCall),
+    afterStore: tickStore.address + insnLength(tickStore),
+    afterRelease: releaseCall.address + insnLength(releaseCall),
+  };
+  for (const [label, address] of Object.entries(stops)) {
+    if (address < clock.address || address >= clock.end || !kernel.disasm?.["0x" + address.toString(16)]) throw new Error(`resolved ${label} is outside clockintr disassembly`);
+  }
+  const spinlock = kernel.structs?.spinlock;
+  const lockedMember = spinlock?.members?.find((member) => member.name === "locked");
+  if (!lockedMember || Number(lockedMember.size) !== 4) throw new Error("target DWARF metadata is missing the 32-bit spinlock.locked layout");
+  return { stops, clock, ticks, lock, lockedOffset: BigInt(lockedMember.offset), lines: { acquireLine, ticksLine, releaseLine }, encodings: { acquire: acquireCall.text, store: tickStore.text, release: releaseCall.text } };
+}
+
+async function readCoursePhysicalU32(context, address) {
+  assertLessonActionCurrent(context);
+  const result = await context.client.call("inspect", { kind: "memory", memKind: "physical", pa: "0x" + toBN(address).toString(16), length: 4 });
+  assertLessonActionCurrent(context);
+  if (!result.available || !/^[0-9a-f]{8}$/i.test(result.bytesHex || "")) throw new Error(`Read-only physical memory sample unavailable at 0x${toBN(address).toString(16)}`);
+  const hex = result.bytesHex;
+  return Number.parseInt(hex.slice(6, 8) + hex.slice(4, 6) + hex.slice(2, 4) + hex.slice(0, 2), 16);
+}
+
+async function runToCourseBreakpoint(context, expectedAddress, budget = 200000000n) {
+  assertLessonActionCurrent(context);
+  const stop = await context.client.call("run", { budget }, { timeoutMs: 180000 });
+  assertLessonActionCurrent(context);
+  const cpu = await context.client.call("inspect", { kind: "cpu" });
+  assertLessonActionCurrent(context);
+  const pc = toBN(cpu.pc);
+  if (stop.reason !== "breakpoint" || pc !== expectedAddress) throw new Error(`Expected verified temporary stop at 0x${expectedAddress.toString(16)}; observed ${stop.reason} at 0x${pc.toString(16)}. Restart explicitly if prerequisites diverged.`);
+  return { stop, cpu };
+}
+
+async function resetCourseGuestToShell(context, confirmationText) {
+  const client = context.client;
+  const listed = await client.call("breakpoint", { action: "list" });
+  assertLessonActionCurrent(context);
+  const savedBreakpoints = listed.breakpoints || [];
+  if (savedBreakpoints.some((bp) => bp.enabled === false)) throw new Error("Cannot safely preserve a disabled user breakpoint across a clean boot; enable/remove it first.");
+  if (!confirm(`${confirmationText} Reset the guest, disk, and retained history? Existing breakpoints will be restored.`)) throw new Error("Clean boot cancelled; guest state was preserved.");
+  await doResetFromUI(true, context);
+  const generation = context.generation;
+  let bootError = null;
+  try {
+    const boot = await client.call("boot", { mode: "shell", budget: 800000000n }, { timeoutMs: 180000 });
+    assertLessonActionCurrent(context);
+    if (!boot.promptSeen) bootError = new Error("Clean boot did not reach the shell prompt; existing breakpoints were restored.");
+  } catch (error) {
+    bootError = error;
+  } finally {
+    // Restore only into the same still-valid guest; a worker replacement or
+    // subsequent reset owns its own breakpoint state.
+    if (client === ui.client && client.generation === generation) {
+      for (const bp of savedBreakpoints) {
+        const source = /^(.+):(\d+)$/.exec(bp.source || "");
+        await client.call("breakpoint", { action: "set", addr: bp.addr, image: bp.image || undefined, ...(source ? { file: source[1], line: Number(source[2]) } : {}) });
+      }
+      const restored = await client.call("breakpoint", { action: "list" });
+      const normalize = (bp) => ({ addr: "0x" + toBN(bp.addr).toString(16), image: bp.image || null, source: bp.source || null, enabled: bp.enabled !== false });
+      const expected = savedBreakpoints.map(normalize).sort((a, b) => a.addr.localeCompare(b.addr));
+      const actual = (restored.breakpoints || []).map(normalize).sort((a, b) => a.addr.localeCompare(b.addr));
+      if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error("Pre-existing breakpoints were not restored with matching address, image, source, and enabled state.");
+    }
+  }
+  if (bootError) throw bootError;
+  assertLessonActionCurrent(context);
+  await syncOutputFromWorker();
+  await refreshSnapshot();
+}
+
+async function observeF51(context, store, id) {
+  await resetCourseGuestToShell(context, "Chapter 5 needs a clean boot to the shell before capturing fresh UART input.");
+  const uart = courseKernelSymbol("uartintr");
+  const eventResult = await context.client.call("inspect", { kind: "events", limit: 1 });
+  assertLessonActionCurrent(context);
+  const cursor = eventResult.retainedRange?.lastSeq ?? eventResult.events?.at(-1)?.seq ?? "0x0";
+  await withTemporaryBreakpoints(context, [uart.address], async () => {
+    if (ui.snapshot?.checkpoints?.browsing) {
+      if (!confirm("Queue this newline from history and branch, abandoning the old future?")) throw new Error("Branch cancelled; guest state was preserved.");
+      await context.client.call("branch", {});
+    }
+    const queued = await context.client.call("input", { text: "\n" });
+    assertLessonActionCurrent(context);
+    const { stop, cpu } = await runToCourseBreakpoint(context, uart.address);
+    const fresh = await context.client.call("inspect", { kind: "events", sinceSeq: cursor, limit: 2000 });
+    assertLessonActionCurrent(context);
+    const events = (fresh.events || []).filter((event) => toBN(event.seq || "0x0") > toBN(cursor));
+    const rx = events.find((event) => event.kind === "uart_rx" && Number(event.byte) === 10);
+    const scause = cpu.csrs?.scause;
+    store[id] = { cursor, queued, stop, uartPc: cpu.pc, scause: { raw: scause?.raw, name: scause?.name, interrupt: scause?.interrupt, code: scause?.code }, rx, events: events.map((event) => ({ seq: event.seq, kind: event.kind, byte: event.byte, before: event.before, after: event.after, cause: event.code ?? event.cause })) , position: cpu.position.cycles };
+  });
+}
+
+async function observeF52(context, store, id) {
+  const prior = store["F5.F51"];
+  if (!prior?.rx || prior.scause?.code !== 9 || toBN(prior.uartPc) !== courseKernelSymbol("uartintr").address) throw new Error("Chapter 5 question 1 live UART evidence is missing; restart the route.");
+  const cpuBefore = await context.client.call("inspect", { kind: "cpu" });
+  assertLessonActionCurrent(context);
+  if (toBN(cpuBefore.pc) !== toBN(prior.uartPc) || cpuBefore.position.cycles !== prior.position) throw new Error("Guest moved since the verified F51 uartintr stop; restart Chapter 5 to capture a fresh newline.");
+  const consoleintr = courseKernelSymbol("consoleintr");
+  await withTemporaryBreakpoints(context, [consoleintr.address], async () => {
+    const { stop, cpu } = await runToCourseBreakpoint(context, consoleintr.address);
+    const a0 = toBN(cpu.registers.find((register) => register.abi === "a0")?.value || "0x0");
+    store[id] = { stop, pc: cpu.pc, a0: "0x" + a0.toString(16), a0Decimal: Number(a0), scause: cpu.csrs?.scause, position: cpu.position.cycles };
+  });
+}
+
+async function observeF61(context, store, id) {
+  await resetCourseGuestToShell(context, "Chapter 6 needs a clean boot to the shell for a fresh single-hart lock observation.");
+  const resolved = resolveClockintrStops();
+  const addresses = [resolved.stops.beforeAcquire, resolved.stops.afterAcquire, resolved.stops.afterStore];
+  const samples = {};
+  await withTemporaryBreakpoints(context, addresses, async () => {
+    for (const label of ["beforeAcquire", "afterAcquire", "afterStore"]) {
+      const target = resolved.stops[label];
+      const { stop, cpu } = await runToCourseBreakpoint(context, target);
+      const ticks = await readCoursePhysicalU32(context, resolved.ticks.address);
+      const locked = await readCoursePhysicalU32(context, resolved.lock.address + resolved.lockedOffset);
+      samples[label] = { pc: cpu.pc, position: cpu.position.cycles, stop: stop.reason, ticks, locked };
+    }
+  });
+  store[id] = { resolved: { clockintr: "0x" + resolved.clock.address.toString(16), ticks: "0x" + resolved.ticks.address.toString(16), tickslock: "0x" + resolved.lock.address.toString(16), lockedOffset: "0x" + resolved.lockedOffset.toString(16), lines: resolved.lines, disassembly: resolved.encodings, stops: Object.fromEntries(Object.entries(resolved.stops).map(([name, addr]) => [name, "0x" + addr.toString(16)])) }, samples };
+}
+
+async function observeF62(context, store, id) {
+  const critical = store["F6.F61"];
+  if (!critical?.samples?.afterStore || !critical.resolved?.stops?.afterRelease) throw new Error("Chapter 6 acquire/store evidence is missing; restart the route.");
+  const expectedStart = toBN(critical.samples.afterStore.pc);
+  const cpuBefore = await context.client.call("inspect", { kind: "cpu" });
+  assertLessonActionCurrent(context);
+  if (toBN(cpuBefore.pc) !== expectedStart || cpuBefore.position.cycles !== critical.samples.afterStore.position) throw new Error("Guest moved since the verified after-store stop; explicitly restart Chapter 6.");
+  const target = toBN(critical.resolved.stops.afterRelease);
+  await withTemporaryBreakpoints(context, [target], async () => {
+    const { stop, cpu } = await runToCourseBreakpoint(context, target);
+    const ticks = await readCoursePhysicalU32(context, toBN(critical.resolved.ticks));
+    const locked = await readCoursePhysicalU32(context, toBN(critical.resolved.tickslock) + toBN(critical.resolved.lockedOffset));
+    store[id] = { pc: cpu.pc, position: cpu.position.cycles, stop: stop.reason, ticks, locked };
+  });
+}
+
 async function runLessonAction(lesson, step, action, context) {
   assertLessonActionCurrent(context);
   const id = `${lesson.id}.${step.id}`;
@@ -2181,6 +2395,26 @@ async function runLessonAction(lesson, step, action, context) {
 }
 
 const actionHandlers = {
+  async observeF51({ store, id, context }) {
+    await observeF51(context, store, id);
+    await refreshSnapshot();
+    return { toast: "Observed fresh UART input at uartintr" };
+  },
+  async observeF52({ store, id, context }) {
+    await observeF52(context, store, id);
+    await refreshSnapshot();
+    return { toast: "Observed the received byte at consoleintr" };
+  },
+  async observeF61({ store, id, context }) {
+    await observeF61(context, store, id);
+    await refreshSnapshot();
+    return { toast: "Observed tickslock across acquire and tick update" };
+  },
+  async observeF62({ store, id, context }) {
+    await observeF62(context, store, id);
+    await refreshSnapshot();
+    return { toast: "Observed tickslock released after the same update" };
+  },
   async resetEntry({ context }) {
     await doResetFromUI(true, context);
     return { toast: "Paused at _entry" };
@@ -3194,6 +3428,52 @@ async function evaluateLessonPredicate(lesson, step) {
 }
 
 const lessonPredicates = {
+  async "F51"({ cpu, store, met }) {
+    const evidence = store["F5.F51"] || {};
+    const uartintr = courseKernelSymbol("uartintr");
+    const freshRx = evidence.rx && toBN(evidence.rx.seq) > toBN(evidence.cursor) && evidence.rx.kind === "uart_rx" && Number(evidence.rx.byte) === 10;
+    const current = toBN(cpu.pc) === uartintr.address && cpu.position.cycles === evidence.position;
+    const interrupt = evidence.scause?.interrupt === true && Number(evidence.scause?.code) === 9;
+    return met(Boolean(freshRx && current && interrupt),
+      "Expected a fresh UART_RX byte 10 after the captured event cursor and a live uartintr stop with supervisor external interrupt cause 9.",
+      { cursor: evidence.cursor || null, freshRx: evidence.rx || null, uartintr: evidence.uartPc || null, scause: evidence.scause || null, currentStop: cpu.pc, currentPosition: cpu.position.cycles, matched: { freshRx: !!freshRx, interrupt, current } });
+  },
+  async "F52"({ cpu, store, met }) {
+    const evidence = store["F5.F52"] || {};
+    const consoleintr = courseKernelSymbol("consoleintr");
+    const a0 = toBN(evidence.a0 || "0x0");
+    const current = toBN(cpu.pc) === consoleintr.address && cpu.position.cycles === evidence.position;
+    return met(current && a0 === 10n,
+      "Expected a current consoleintr stop with a0=10 (the queued newline).",
+      { consoleintr: evidence.pc || null, a0: evidence.a0 || null, a0Decimal: evidence.a0Decimal ?? null, currentStop: cpu.pc, currentPosition: cpu.position.cycles, matched: current && a0 === 10n });
+  },
+  async "F61"({ cpu, store, met }) {
+    const evidence = store["F6.F61"] || {};
+    const samples = evidence.samples || {};
+    const resolved = evidence.resolved || {};
+    const before = samples.beforeAcquire, acquired = samples.afterAcquire, stored = samples.afterStore;
+    const pcOk = before && acquired && stored && [before.pc, acquired.pc, stored.pc].every((pc) => pc) &&
+      toBN(before.pc) === toBN(resolved.stops?.beforeAcquire || "0x0") &&
+      toBN(acquired.pc) === toBN(resolved.stops?.afterAcquire || "0x0") &&
+      toBN(stored.pc) === toBN(resolved.stops?.afterStore || "0x0");
+    const valuesOk = before?.locked === 0 && acquired?.locked === 1 && stored?.locked === 1 &&
+      acquired?.ticks === before?.ticks && stored?.ticks === acquired?.ticks + 1;
+    const current = stored && toBN(cpu.pc) === toBN(stored.pc) && cpu.position.cycles === stored.position;
+    return met(Boolean(pcOk && valuesOk && current),
+      "Expected DWARF/disassembly-resolved clockintr stops to show locked 0→1→1 and ticks increasing by one while held, at the current after-store stop.",
+      { resolved, samples, currentStop: cpu.pc, currentPosition: cpu.position.cycles, matched: { pcOk: !!pcOk, valuesOk: !!valuesOk, current: !!current }, noContentionClaim: true });
+  },
+  async "F62"({ cpu, store, met }) {
+    const held = store["F6.F61"] || {};
+    const evidence = store["F6.F62"] || {};
+    const afterStore = held.samples?.afterStore;
+    const releaseAddress = held.resolved?.stops?.afterRelease;
+    const current = evidence.pc && toBN(cpu.pc) === toBN(evidence.pc) && cpu.position.cycles === evidence.position;
+    const ok = afterStore && releaseAddress && toBN(evidence.pc || "0x0") === toBN(releaseAddress) && evidence.locked === 0 && evidence.ticks === afterStore.ticks && current;
+    return met(Boolean(ok),
+      "Expected the same critical section to return from release with locked=0, ticks unchanged, and the current stop at the resolved after-release boundary.",
+      { beforeReleaseSample: afterStore || null, afterReleaseSample: evidence, resolvedAfterRelease: releaseAddress || null, currentStop: cpu.pc, currentPosition: cpu.position.cycles, matched: !!ok, noContentionClaim: true });
+  },
   async "A1"({ cpu, store, met }) {
     const rec = store["A.A1"] || {};
     const entryOk = rec.entry?.pc === "0x80000000" && rec.entry?.privilege === "M" && rec.entry?.satp?.raw === "0x0" && rec.entry?.satp?.mode === "Bare";
@@ -3822,8 +4102,10 @@ function setLayoutMode(mode, { focus = true } = {}) {
 }
 
 function courseChapterByNumber(number) { return BOOK_CHAPTERS.find((chapter) => chapter.number === number); }
-function courseLesson() { return lessonById(LIVE_WALKTHROUGH.lessonId); }
-function courseStep() { return LIVE_WALKTHROUGH.steps[ui.courseStepIndex]; }
+function courseWalkthrough() { return COURSE_WALKTHROUGHS[ui.courseChapter]; }
+function courseLesson() { return lessonById(courseWalkthrough()?.lessonId); }
+function courseStepIndex() { return ui.courseStepIndices[ui.courseChapter] || 0; }
+function courseStep() { return courseWalkthrough()?.steps[courseStepIndex()]; }
 
 function focusCourseQuestion() {
   const main = $("#main");
@@ -3859,12 +4141,12 @@ function renderCourse({ focus = false } = {}) {
   if (ui.lessonActionInFlight) article.append(h("p", { class: "callout warn", role: "status", text: "A bounded live guest action is still running. You can browse chapters; another guest action is locked until it finishes or you reset the guest." }));
 
   if (ui.courseChapter === "start") {
-    article.append(h("p", { class: "course-lead", text: "Use the official chapter index to read the book in order. One short live walkthrough follows a real xv6 system call; the rest of the book and lab links are reading references, not live features." }));
+    article.append(h("p", { class: "course-lead", text: "Use the chapter index to read the book in order. All eight chapters have bounded, chapter-specific live routes backed by existing or newly resolved real-guest predicates; the routes explicitly limit claims to the observed evidence." }));
     article.append(h("p", { text: `${COURSE_EDITION.book}. The chapter list and lab names below are from this specific MIT offering and book edition.` }));
     article.append(courseLink({ url: COURSE_EDITION.courseUrl, title: "Official course home" }, "Official MIT 6.S081 Fall 2020 course site"), courseLink({ url: COURSE_EDITION.bookUrl, title: "Official xv6 book" }, "Official xv6 RISC-V rev. 1 book PDF (August 31, 2020)"));
-    article.append(h("h2", { text: "Live walkthrough: a write system call" }), h("p", { text: "Learning goal: see a user program ask the kernel to write `hello`, then watch the CPU crosses the trap boundary and xv6 saves the return point." }));
-    article.append(h("p", { class: "callout note", text: "This live route uses four existing, predicate-checked Investigation B actions (B1, B2, B3a, B3b). It stops after observing usertrap's saved return address. The later kernel output path and replay steps are not presented as live course support here." }));
-    article.append(h("button", { class: "btn primary", text: "Open Chapter 4 live walkthrough", onclick: () => { selectCourseChapter(4, { focus: false }); ui.courseWalkthroughActive = true; ui.courseStepIndex = 0; renderCourse({ focus: true }); } }));
+    article.append(h("h2", { text: "Live walkthroughs" }), h("p", { text: "Routes are chapter-specific and use only recorded evidence from the real guest." }));
+    article.append(h("p", { class: "callout note", text: "Chapter 4 uses four existing predicate-checked Investigation B actions (B1, B2, B3a, B3b), stopping after usertrap's saved return address. Later kernel output and replay steps are not presented as supported Course Companion steps." }));
+    article.append(h("button", { class: "btn primary", text: "Open Chapter 4 live walkthrough", onclick: () => { selectCourseChapter(4, { focus: false }); ui.courseWalkthroughActive[4] = true; ui.courseStepIndices[4] = 0; renderCourse({ focus: true }); } }));
     renderOfficialLabIndex(article);
     if (focus) $("#courseHeading").focus({ preventScroll: true });
     return;
@@ -3875,11 +4157,12 @@ function renderCourse({ focus = false } = {}) {
   article.append(h("p", { class: "course-goal", text: `Reading goal: ${chapter.goal}` }));
   article.append(courseLink({ url: COURSE_EDITION.bookUrl, title: "Official book PDF" }, `Read Chapter ${chapter.number} · book pages ${chapter.pages}`));
   const related = OFFICIAL_LABS.filter((lab) => lab.chapter === chapter.number);
-  if (chapter.number === 4) {
-    const walkthrough = h("section", { class: "course-walkthrough" }, h("h2", { text: "Live walkthrough · system calls and traps" }), h("p", { text: "Only this chapter has a live walkthrough. Each question reuses an existing guest action and its live-evidence predicate; opening a question does not run the guest." }));
-    if (!ui.courseWalkthroughActive) walkthrough.append(h("button", { class: "btn primary", text: "Begin at question 1", onclick: () => { ui.courseWalkthroughActive = true; ui.courseStepIndex = 0; ui.courseUiVersion++; renderCourse({ focus: true }); } }));
+  const walkthroughConfig = COURSE_WALKTHROUGHS[chapter.number];
+  if (walkthroughConfig) {
+    const walkthrough = h("section", { class: "course-walkthrough" }, h("h2", { text: walkthroughConfig.title }), h("p", { text: "Each question reuses an existing bounded guest action and its live-evidence predicate. Opening or selecting a question never advances the guest; evidence is kept separate by its underlying investigation." }));
+    if (!ui.courseWalkthroughActive[chapter.number]) walkthrough.append(h("button", { class: "btn primary", text: "Begin at question 1", onclick: () => { ui.courseWalkthroughActive[chapter.number] = true; ui.courseStepIndices[chapter.number] = 0; ui.courseUiVersion++; renderCourse({ focus: true }); } }));
     article.append(walkthrough);
-    if (ui.courseWalkthroughActive) renderCourseStep(article);
+    if (ui.courseWalkthroughActive[chapter.number]) renderCourseStep(article);
   } else {
     article.append(h("p", { class: "callout warn", text: "Reading and official assignment links only. This chapter has no live walkthrough or verified progress in this companion." }));
   }
@@ -3911,6 +4194,7 @@ function renderOfficialLabIndex(root) {
 }
 
 function renderCourseStep(article) {
+  const walkthrough = courseWalkthrough();
   const lesson = courseLesson();
   const config = courseStep();
   const step = lesson?.steps.find((candidate) => candidate.id === config.stepId);
@@ -3920,12 +4204,12 @@ function renderCourseStep(article) {
   const evidencePosition = st.evidence?.position;
   const stillAtEvidence = Boolean(st.done && evidencePosition && livePosition === evidencePosition && !ui.running && !ui.client?.crashed);
   article.append(h("section", { class: "course-step" },
-    h("p", { class: "course-step-count", text: `Question ${ui.courseStepIndex + 1} of ${LIVE_WALKTHROUGH.steps.length}` }),
+    h("p", { class: "course-step-count", text: `Question ${courseStepIndex() + 1} of ${walkthrough.steps.length}` }),
     h("h2", { text: config.title }),
     h("p", { class: "course-question", text: config.question }),
     h("p", { class: "course-action", text: `Action: ${config.action}` }),
     st.done ? h("div", { class: `course-observation${stillAtEvidence ? " current" : " historical"}` }, h("h3", { "data-course-observation-status": "true", text: courseObservationStatus(st, evidencePosition) }), h("p", { text: courseObservation(config, st) })) : null,
-    st.done ? h("details", { class: "course-raw" }, h("summary", { text: config.rawLabel }), h("pre", { class: "hexdump", text: JSON.stringify(st.evidence, null, 2) })) : null,
+    st.evidence ? h("details", { class: "course-raw" }, h("summary", { text: st.done ? config.rawLabel : "Predicate evidence (unmet)" }), h("pre", { class: "hexdump", text: JSON.stringify(st.evidence, null, 2) })) : null,
     h("p", { class: "course-interpretation" }, h("strong", { text: "Interpretation · " }), document.createTextNode(config.meaning)),
   ));
   if (step.source) article.append(h("button", { class: "link course-source-link", text: `Open source ${step.source.file}:${step.source.line} in Explorer`, onclick: () => { setLayoutMode("explorer"); openSource(step.source.file, step.source.line); } }));
@@ -3934,14 +4218,15 @@ function renderCourseStep(article) {
     const controls = h("div", { class: "course-action-controls" });
     for (const action of actions) controls.append(h("button", { class: "btn primary", "data-course-action": "true", disabled: !canRunCourseAction(), text: "Run live action", "aria-label": `Run live action: ${config.action}`, onclick: () => runCourseLessonAction(lesson, step, action) }));
     article.append(controls);
+    if (st.message) article.append(h("p", { class: "callout warn course-predicate-message", role: "status", text: st.message }));
   }
-  if (st.done && ui.courseStepIndex < LIVE_WALKTHROUGH.steps.length - 1) {
-    article.append(h("button", { class: "btn primary course-next-button", text: "Next question", onclick: () => { ui.courseStepIndex++; ui.courseUiVersion++; renderCourse(); focusCourseQuestion(); } }));
+  if (st.done && courseStepIndex() < walkthrough.steps.length - 1) {
+    article.append(h("button", { class: "btn primary course-next-button", text: "Next question", onclick: () => { ui.courseStepIndices[ui.courseChapter] = courseStepIndex() + 1; ui.courseUiVersion++; renderCourse(); focusCourseQuestion(); } }));
   }
   if (ui.lastVerifiedStop?.lessonId === lesson.id) {
     const lastStepState = lessonStateFor(lesson.id, ui.lastVerifiedStop.stepId);
     const moved = ui.running || ui.client?.crashed || ui.snapshot?.cpu?.position?.cycles !== ui.lastVerifiedStop.position || ui.snapshot?.cpu?.position?.cycles !== lastStepState.evidence?.position;
-    const lastConfig = LIVE_WALKTHROUGH.steps.find((item) => item.stepId === ui.lastVerifiedStop.stepId);
+    const lastConfig = Object.values(COURSE_WALKTHROUGHS).flatMap((route) => route.steps).find((item) => item.stepId === ui.lastVerifiedStop.stepId);
     article.append(h("section", { class: `course-stop ${moved ? "historical" : "current"}` },
       h("h3", { "data-course-stop-status": "true", text: ui.running ? "Guest is running since the last verified stop" : ui.client?.crashed ? "Worker unavailable since the last verified stop" : moved ? "Guest moved since the last verified stop" : "Latest verified guest stop" }),
       h("p", { "data-course-stop-summary": "true", text: `${lastConfig?.title || "Walkthrough step"}: ${ui.lastVerifiedStop.position}. ${moved ? "This evidence is historical; switching views does not rewind the guest." : "This is the current live stop."}` }),
@@ -3950,11 +4235,15 @@ function renderCourseStep(article) {
       moved ? h("button", { class: "btn", text: "Restart walkthrough from shell…", disabled: Boolean(ui.lessonActionInFlight), onclick: () => restartCourseWalkthrough() }) : null,
     ));
   }
-  if (ui.courseStepIndex === LIVE_WALKTHROUGH.steps.length - 1) article.append(h("p", { class: "course-end-note", text: "The live walkthrough ends here. Investigation B's later UART-write tracing and rewind/replay are not offered as supported Course Companion steps." }));
+  if (courseStepIndex() === walkthrough.steps.length - 1) article.append(h("p", { class: "course-end-note", text: ui.courseChapter === 4 ? "The live walkthrough ends here. Investigation B's later UART-write tracing and rewind/replay are not offered as supported Course Companion steps." : "The walkthrough ends at this verified predicate; further investigation topics are not implied." }));
 }
 
 function courseObservation(config, st) {
   const evidence = st.evidence || {};
+  if (config.stepId === "F51" && evidence.freshRx) return `Fresh UART_RX event ${evidence.freshRx.seq} carried byte ${evidence.freshRx.byte}; uartintr was observed at ${evidence.uartintr} with supervisor external interrupt cause ${evidence.scause?.code}.`;
+  if (config.stepId === "F52") return `consoleintr was observed at ${evidence.consoleintr} with a0=${evidence.a0} (${evidence.a0Decimal}).`;
+  if (config.stepId === "F61" && evidence.samples) return `Read-only samples: locked ${evidence.samples.beforeAcquire?.locked}→${evidence.samples.afterAcquire?.locked}→${evidence.samples.afterStore?.locked}; ticks ${evidence.samples.beforeAcquire?.ticks}→${evidence.samples.afterAcquire?.ticks}→${evidence.samples.afterStore?.ticks}.`;
+  if (config.stepId === "F62" && evidence.afterReleaseSample) return `At ${evidence.afterReleaseSample.pc}: locked=${evidence.afterReleaseSample.locked}, ticks=${evidence.afterReleaseSample.ticks}; the preceding held sample had ticks=${evidence.beforeReleaseSample?.ticks}.`;
   if (config.stepId === "B1" && evidence.current) {
     const process = evidence.current;
     const shellPid = evidence.shellPid;
@@ -3982,7 +4271,7 @@ function updateCourseObservationStatus() {
   if (ui.layoutMode !== "course") return;
   const heading = $("#courseLesson [data-course-observation-status]");
   if (!heading) return;
-  const state = lessonStateFor("B", courseStep()?.stepId);
+  const state = lessonStateFor(courseWalkthrough()?.lessonId, courseStep()?.stepId);
   const status = courseObservationStatus(state);
   heading.textContent = status;
   const observation = heading.closest(".course-observation");
@@ -3995,7 +4284,7 @@ function updateCourseObservationStatus() {
     const heading = stop.querySelector("[data-course-stop-status]");
     const summary = stop.querySelector("[data-course-stop-summary]");
     if (heading) heading.textContent = ui.running ? "Guest is running since the last verified stop" : ui.client?.crashed ? "Worker unavailable since the last verified stop" : moved ? "Guest moved since the last verified stop" : "Latest verified guest stop";
-    const lastConfig = LIVE_WALKTHROUGH.steps.find((item) => item.stepId === ui.lastVerifiedStop.stepId);
+    const lastConfig = Object.values(COURSE_WALKTHROUGHS).flatMap((route) => route.steps).find((item) => item.stepId === ui.lastVerifiedStop.stepId);
     if (summary) summary.textContent = `${lastConfig?.title || "Walkthrough step"}: ${ui.lastVerifiedStop.position}. ${moved ? "This evidence is historical; switching views does not rewind the guest." : "This is the current live stop."}`;
     stop.classList.toggle("current", !moved);
     stop.classList.toggle("historical", moved);
@@ -4012,7 +4301,7 @@ async function runCourseLessonAction(lesson, step, action) {
   const token = Symbol(`${lesson.id}.${step.id}`);
   const viewVersion = ui.courseUiVersion;
   const expectedChapter = ui.courseChapter;
-  const expectedStepIndex = ui.courseStepIndex;
+  const expectedStepIndex = courseStepIndex();
   ui.lessonActionInFlight = token;
   updateLessonActionControls();
   if (ui.layoutMode === "course" && viewVersion === ui.courseUiVersion) renderCourse({ focus: false });
@@ -4028,7 +4317,7 @@ async function runCourseLessonAction(lesson, step, action) {
   } finally {
     if (ui.lessonActionInFlight === token) ui.lessonActionInFlight = null;
     updateLessonActionControls();
-    if (ui.layoutMode === "course" && expectedChapter === ui.courseChapter && expectedStepIndex === ui.courseStepIndex) renderCourse({ focus: false });
+    if (ui.layoutMode === "course" && expectedChapter === ui.courseChapter && expectedStepIndex === courseStepIndex()) renderCourse({ focus: false });
     else if (ui.layoutMode === "explorer" && ui.inspectorTab === "guided") renderGuided($("#inspectorBody"));
   }
 }
@@ -4045,9 +4334,9 @@ function updateLessonActionControls() {
 async function restartCourseWalkthrough() {
   if (ui.lessonActionInFlight) return;
   if (!confirm("Restart from a clean guest and run to the shell? This clears guest history and all walkthrough evidence.")) return;
-  ui.courseChapter = 4;
-  ui.courseWalkthroughActive = true;
-  ui.courseStepIndex = 0;
+  const chapter = ui.courseChapter;
+  ui.courseWalkthroughActive[chapter] = true;
+  ui.courseStepIndices[chapter] = 0;
   ui.courseUiVersion++;
   await doRunToShell();
   if (ui.layoutMode === "course") renderCourse({ focus: true });
@@ -4153,7 +4442,7 @@ async function restartWorker() {
   setTransportReady(false);
   clearCpuChangeBaseline();
   invalidateLessonProgress();
-  if (ui.courseWalkthroughActive) ui.courseStepIndex = 0;
+  ui.courseStepIndices = {};
   if (ui.running) { try { await ui.client.call("pause", {}, { timeoutMs: 5000 }); } catch {} }
   ui.client.terminate();
   ui.client = new WorkerClient();
