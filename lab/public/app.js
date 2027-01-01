@@ -1,5 +1,6 @@
 import { TerminalText } from "./terminal.js";
 import { LESSONS } from "./lessons.js";
+import { COURSE_EDITION, BOOK_CHAPTERS, OFFICIAL_LABS, LIVE_WALKTHROUGH } from "./course.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -232,6 +233,12 @@ const ui = {
   eventsResult: null,
   checkpoints: null,
   lessonId: null,
+  layoutMode: "explorer",
+  courseChapter: "start",
+  courseStepIndex: 0,
+  courseWalkthroughActive: false,
+  courseUiVersion: 0,
+  lessonActionInFlight: null,
   lessonState: {},
   lessonEvidence: {},
   lessonEpoch: 0,
@@ -369,6 +376,7 @@ async function refreshSnapshot({ preserveSourceSelection = true, refreshInspecto
   ui.queuedBytesLocal = null;
   ui.workerGeneration = ui.client.generation;
   updateHeaderFromSnapshot(snap);
+  updateCourseObservationStatus();
   renderCpu(snap.cpu);
   renderSourceAndDisasm(snap.cpu);
   if (ui.inspectorTab === "memory" && ui.walk && refreshInspector) {
@@ -1642,6 +1650,13 @@ async function callMaybeBranch(type, args, promptText) {
 
 // ------------------------------------------------------------------ transport actions
 
+function refreshCourseAfterGuestAction() {
+  if (ui.layoutMode !== "course") return;
+  const restoreCourseFocus = $("#courseView")?.contains(document.activeElement);
+  renderCourse({ focus: false });
+  if (restoreCourseFocus) $("#courseHeading")?.focus({ preventScroll: true });
+}
+
 function setRunning(running) {
   ui.running = running;
   $("#btnRun").disabled = running || !ui.initReady;
@@ -1653,6 +1668,8 @@ function setRunning(running) {
   $("#btnShell").disabled = running;
   updatePositionLabel();
   if (!running && ui.snapshot) updateHeaderFromSnapshot(ui.snapshot);
+  updateLessonActionControls();
+  updateCourseObservationStatus();
 }
 
 function setTransportReady(ready) {
@@ -1663,12 +1680,14 @@ function setTransportReady(ready) {
   }
   const submit = $('#terminalForm button[type="submit"]');
   if (submit) submit.disabled = !ready;
+  updateLessonActionControls();
 }
 
 async function doResetFromUI(quiet = false, context = null) {
   if (!quiet && ui.snapshot && ui.snapshot.cpu.position.cycles !== "0x0" && !confirm("Reset to _entry, restore the pristine disk, and clear history?")) return;
   if (context) assertLessonActionCurrent(context);
   invalidateLessonProgress(context);
+  if (ui.courseWalkthroughActive) ui.courseStepIndex = 0;
   const client = ui.client;
   setRunning(false);
   clearCpuChangeBaseline();
@@ -1687,9 +1706,11 @@ async function doResetFromUI(quiet = false, context = null) {
   setRunning(false);
   updateQueuedLabel();
   if (!quiet) toast("Reset: paused at _entry, pristine disk restored, history cleared");
+  if (ui.layoutMode === "course") renderCourse({ focus: false });
 }
 
 async function doBootEntry() {
+  if (ui.lessonActionInFlight) return;
   await ui.initPromise;
   if (!ui.initReady) return;
   await doResetFromUI(true);
@@ -1697,6 +1718,7 @@ async function doBootEntry() {
 }
 
 async function doRunToShell() {
+  if (ui.lessonActionInFlight) return;
   setWorkbenchPane("terminal", { expandTerminal: true });
   await ui.initPromise;
   if (!ui.initReady || ui.running) return;
@@ -1718,10 +1740,13 @@ async function doRunToShell() {
   } catch (e) {
     setRunning(false);
     toast(`Boot failed: ${e.message}`, 7000);
+  } finally {
+    refreshCourseAfterGuestAction();
   }
 }
 
 async function doRun() {
+  if (ui.lessonActionInFlight) return;
   if (ui.running) return;
   setRunning(true);
   setStatus("running", "accent");
@@ -1745,6 +1770,8 @@ async function doRun() {
   } catch (e) {
     setRunning(false);
     toast(`Run failed: ${e.message}`, 6000);
+  } finally {
+    refreshCourseAfterGuestAction();
   }
 }
 
@@ -1760,6 +1787,7 @@ async function doPause() {
 }
 
 async function doStep() {
+  if (ui.lessonActionInFlight) return;
   if (ui.running) return;
   try {
     const res = await callMaybeBranch("step", { count: 1 }, "Step from this history position?");
@@ -1769,9 +1797,11 @@ async function doStep() {
     ui.historyPos = ui.history.length - 1;
     await syncOutputFromWorker();
   } catch (e) { toast(`Step failed: ${e.message}`, 6000); }
+  finally { refreshCourseAfterGuestAction(); }
 }
 
 async function doNext() {
+  if (ui.lessonActionInFlight) return;
   if (ui.running) return;
   try {
     const res = await callMaybeBranch("next", { budget: 5000000n }, "Continue from this history position?");
@@ -1782,6 +1812,7 @@ async function doNext() {
 }
 
 async function doBack() {
+  if (ui.lessonActionInFlight) return;
   if (ui.running) return;
   try {
     const cur = ui.snapshot?.cpu?.position?.cycles;
@@ -1837,7 +1868,7 @@ function setupTerminal() {
   });
   form.addEventListener("submit", async (ev) => {
     ev.preventDefault();
-    if (!ui.initReady) return;
+    if (!ui.initReady || ui.lessonActionInFlight) return;
     const raw = input.value;
     if (!raw.length) return;
     const text = raw + "\n";
@@ -2002,31 +2033,32 @@ function renderGuided(body) {
     box.append(h("h4", { text: `${idx + 1}. ${step.title} ${st.done ? "✓ verified" : ""}` }));
     const question = h("p", {}); question.append(glossaryFragment(step.question)); box.append(question);
     if (step.source) {
-      box.append(h("p", {}, h("button", { class: "link", text: `source: ${step.source.file}:${step.source.line}`, "data-source-file": step.source.file, "data-source-line": String(step.source.line), onclick: () => openSource(step.source.file, step.source.line) })));
+      box.append(h("p", {}, h("button", { class: "link", text: `source: ${step.source.file}:${step.source.line}`, "data-source-file": step.source.file, "data-source-line": String(step.source.line), onclick: () => { setLayoutMode("explorer"); openSource(step.source.file, step.source.line); } })));
     }
     const actions = h("div", { class: "lesson-actions" });
     for (const action of step.actions || []) {
-      const btn = h("button", { class: "btn small", text: action.label, onclick: async () => {
+      const btn = h("button", { class: "btn small", "data-guided-action": "true", disabled: Boolean(ui.lessonActionInFlight), text: action.label, onclick: async () => {
+        if (ui.lessonActionInFlight) return;
         ui.lessonState[lesson.id].activeIndex = idx;
         const context = { client: ui.client, generation: ui.client.generation, epoch: ui.lessonEpoch, lessonId: lesson.id };
-        btn.disabled = true;
+        const token = Symbol(`${lesson.id}.${step.id}`);
+        ui.lessonActionInFlight = token;
+        updateLessonActionControls();
         try {
-          const res = await runLessonAction(lesson, step, action, context);
+          const actionResult = await runLessonAction(lesson, step, action, context);
           assertLessonActionCurrent(context);
-          await checkAndRenderLessonStep(lesson, step, body, context);
+          const current = await verifyLessonStep(lesson, step, context);
           assertLessonActionCurrent(context);
-          const current = lessonStateFor(lesson.id, step.id);
-          if (current.done) {
-            if (res?.toast) toast(res.toast, 4000);
-          } else {
-            toast(`Unmet condition: ${current.message || "the action did not satisfy this step's evidence predicate"}`, 6000);
-          }
-        } catch (e) {
-          if (context.client === ui.client && context.epoch === ui.lessonEpoch && context.generation === ui.client.generation) {
-            toast(`Action failed: ${e.message}`, 6000);
-          }
+          if (current.done) { if (actionResult?.toast) toast(actionResult.toast, 4000); }
+          else toast(`Unmet condition: ${current.message || "the action did not satisfy this step's evidence predicate"}`, 6000);
+        } catch (error) {
+          if (context.client === ui.client && context.epoch === ui.lessonEpoch && context.generation === ui.client?.generation) toast(`Action failed: ${error.message}`, 6000);
+        } finally {
+          if (ui.lessonActionInFlight === token) ui.lessonActionInFlight = null;
+          updateLessonActionControls();
+          if (ui.layoutMode === "explorer" && ui.inspectorTab === "guided") renderGuided($("#inspectorBody"));
+          else if (ui.layoutMode === "course") renderCourse({ focus: false });
         }
-        finally { btn.disabled = false; }
       }});
       actions.append(btn);
     }
@@ -2046,7 +2078,7 @@ function renderGuided(body) {
   body.replaceChildren(wrap);
 }
 
-async function checkAndRenderLessonStep(lesson, step, body, context) {
+async function verifyLessonStep(lesson, step, context) {
   assertLessonActionCurrent(context);
   const st = lessonStateFor(lesson.id, step.id);
   let res = await evaluateLessonPredicate(lesson, step);
@@ -2060,12 +2092,11 @@ async function checkAndRenderLessonStep(lesson, step, body, context) {
   st.evidence = res.evidence || null;
   st.message = res.met ? "Predicate met by live recorded evidence. " + (res.message || "") : "Unmet predicate: " + (res.message || "required evidence is not present at the current stop. Explore or restart the bounded action.");
   if (st.done) {
-    ui.lastVerifiedStop = { position: res.evidence.position, generation: context.generation, epoch: context.epoch };
-    // Mark previous/next active index.
+    ui.lastVerifiedStop = { position: res.evidence.position, generation: context.generation, epoch: context.epoch, lessonId: lesson.id, stepId: step.id };
     const idx = lesson.steps.indexOf(step);
     ui.lessonState[lesson.id].activeIndex = Math.min(lesson.steps.length - 1, idx + 1);
   }
-  renderGuided(body);
+  return st;
 }
 
 async function ensureAtShellPrompt(context = null) {
@@ -3231,12 +3262,13 @@ const lessonPredicates = {
   async "B1"({ snap, cpu, out, store, met }) {
     const cur = snap.processes.active.find((p) => p.ownedByHart0);
     const ev = store["B.b1"] || {};
-    const shellPid = ev.shellPid;
+    const shellPid = store.shellPid ?? ev.shellPid;
     const echoed = out.includes("echo hello");
     const noHelloLineYet = !/\nhello\r?\n/.test(out);
-    return met(cur?.name === "echo" && cur?.state === "RUNNING" && cur?.pid !== shellPid && echoed && noHelloLineYet,
+    const hasShellPid = shellPid !== null && shellPid !== undefined;
+    return met(cur?.name === "echo" && cur?.state === "RUNNING" && hasShellPid && cur?.pid !== shellPid && echoed && noHelloLineYet,
       "Expected child process named echo (not shell pid) stopped at echo entry, with shell input echo present and output hello not yet written.",
-      { current: cur || null, shellPid, echoed, noHelloLineYet });
+      { current: cur || null, shellPid, hasShellPid, echoed, noHelloLineYet });
   },
   async "B2"({ cpu, snap, events, met }) {
     const regs = Object.fromEntries(cpu.registers.map((r) => [r.abi, r.value]));
@@ -3768,7 +3800,249 @@ function handleCommandPaletteKeydown(ev) {
   return true;
 }
 
+function setLayoutMode(mode, { focus = true } = {}) {
+  ui.layoutMode = mode;
+  ui.courseUiVersion++;
+  const course = mode === "course";
+  const main = $("#main");
+  main.dataset.layout = course ? "course" : "explorer";
+  $("#courseView").hidden = !course;
+  $("#mobilePaneSwitcher").hidden = course;
+  $(".left-workspace").hidden = course;
+  $("#rightWorkspace").hidden = course;
+  const toggle = $("#btnLayout");
+  toggle.setAttribute("aria-pressed", String(course));
+  toggle.setAttribute("aria-label", course ? "Switch to Explorer layout" : "Switch to Course Companion layout");
+  toggle.textContent = course ? "Explorer" : "Course Companion";
+  if (course) {
+    renderCourse({ focus: false });
+    main.scrollTop = 0;
+    if (focus) $("#courseHeading").focus({ preventScroll: true });
+  } else if (focus) toggle.focus({ preventScroll: true });
+}
+
+function courseChapterByNumber(number) { return BOOK_CHAPTERS.find((chapter) => chapter.number === number); }
+function courseLesson() { return lessonById(LIVE_WALKTHROUGH.lessonId); }
+function courseStep() { return LIVE_WALKTHROUGH.steps[ui.courseStepIndex]; }
+
+function courseLink(link, label = link.title) {
+  return h("a", { class: "course-link", href: link.url, target: "_blank", rel: "noopener noreferrer", text: label });
+}
+
+function renderCourse({ focus = false } = {}) {
+  const nav = $("#courseChapters"), article = $("#courseLesson");
+  const previousRailScrollLeft = nav.querySelector("#chapterRail")?.scrollLeft || 0;
+  nav.replaceChildren(h("h2", { text: "Book chapters" }));
+  const rail = h("div", { id: "chapterRail", class: "course-chapter-rail" });
+  rail.append(h("button", { class: `chapter-link${ui.courseChapter === "start" ? " active" : ""}`, "aria-current": ui.courseChapter === "start" ? "page" : undefined, text: "Course overview", onclick: () => selectCourseChapter("start") }));
+  for (const chapter of BOOK_CHAPTERS) {
+    rail.append(h("button", { class: `chapter-link${ui.courseChapter === chapter.number ? " active" : ""}`, "aria-current": ui.courseChapter === chapter.number ? "page" : undefined, text: `${chapter.number}. ${chapter.title}`, onclick: () => selectCourseChapter(chapter.number) }));
+  }
+  nav.append(rail);
+  rail.scrollLeft = previousRailScrollLeft;
+  article.replaceChildren();
+  article.append(h("p", { class: "eyebrow", text: COURSE_EDITION.name }), h("h2", { id: "courseHeading", tabindex: "-1", text: ui.courseChapter === "start" ? "Course Companion" : `Chapter ${ui.courseChapter}: ${courseChapterByNumber(ui.courseChapter)?.title || ""}` }));
+  if (ui.client?.crashed) article.append(h("p", { class: "callout error", role: "alert", text: "The guest worker is unavailable. Its previous state was lost; use the visible Explorer recovery control to restart from a clean image." }));
+  if (ui.lessonActionInFlight) article.append(h("p", { class: "callout warn", role: "status", text: "A bounded live guest action is still running. You can browse chapters; another guest action is locked until it finishes or you reset the guest." }));
+
+  if (ui.courseChapter === "start") {
+    article.append(h("p", { class: "course-lead", text: "Use the official chapter index to read the book in order. One short live walkthrough follows a real xv6 system call; the rest of the book and lab links are reading references, not live features." }));
+    article.append(h("p", { text: `${COURSE_EDITION.book}. The chapter list and lab names below are from this specific MIT offering and book edition.` }));
+    article.append(courseLink({ url: COURSE_EDITION.courseUrl, title: "Official course home" }, "Official MIT 6.S081 Fall 2020 course site"), courseLink({ url: COURSE_EDITION.bookUrl, title: "Official xv6 book" }, "Official xv6 RISC-V rev. 1 book PDF (August 31, 2020)"));
+    article.append(h("h2", { text: "Live walkthrough: a write system call" }), h("p", { text: "Learning goal: see a user program ask the kernel to write `hello`, then watch the CPU crosses the trap boundary and xv6 saves the return point." }));
+    article.append(h("p", { class: "callout note", text: "This live route uses four existing, predicate-checked Investigation B actions (B1, B2, B3a, B3b). It stops after observing usertrap's saved return address. The later kernel output path and replay steps are not presented as live course support here." }));
+    article.append(h("button", { class: "btn primary", text: "Open Chapter 4 live walkthrough", onclick: () => { selectCourseChapter(4, { focus: false }); ui.courseWalkthroughActive = true; ui.courseStepIndex = 0; renderCourse({ focus: true }); } }));
+    renderOfficialLabIndex(article);
+    if (focus) $("#courseHeading").focus({ preventScroll: true });
+    return;
+  }
+
+  const chapter = courseChapterByNumber(ui.courseChapter);
+  if (!chapter) return;
+  article.append(h("p", { class: "course-goal", text: `Reading goal: ${chapter.goal}` }));
+  article.append(courseLink({ url: COURSE_EDITION.bookUrl, title: "Official book PDF" }, `Read Chapter ${chapter.number} · book pages ${chapter.pages}`));
+  const related = OFFICIAL_LABS.filter((lab) => lab.chapter === chapter.number);
+  if (chapter.number === 4) {
+    const walkthrough = h("section", { class: "course-walkthrough" }, h("h2", { text: "Live walkthrough · system calls and traps" }), h("p", { text: "Only this chapter has a live walkthrough. Each question reuses an existing guest action and its live-evidence predicate; opening a question does not run the guest." }));
+    if (!ui.courseWalkthroughActive) walkthrough.append(h("button", { class: "btn primary", text: "Begin at question 1", onclick: () => { ui.courseWalkthroughActive = true; ui.courseStepIndex = 0; ui.courseUiVersion++; renderCourse({ focus: true }); } }));
+    article.append(walkthrough);
+    if (ui.courseWalkthroughActive) renderCourseStep(article);
+  } else {
+    article.append(h("p", { class: "callout warn", text: "Reading and official assignment links only. This chapter has no live walkthrough or verified progress in this companion." }));
+  }
+  if (related.length) {
+    const section = h("section", { class: "course-assignments" });
+    section.append(h("h2", { text: "Official assignment links · separate from the walkthrough" }), h("p", { text: `These are assignments from ${COURSE_EDITION.name}; this companion does not implement them.` }));
+    for (const lab of related) section.append(h("div", { class: "course-assignment" }, courseLink(lab, `MIT Lab: ${lab.title}`), h("p", { text: lab.topic })));
+    article.append(section);
+  }
+  if (focus) $("#courseHeading").focus({ preventScroll: true });
+}
+
+function selectCourseChapter(number, { focus = true } = {}) {
+  ui.courseChapter = number;
+  ui.courseUiVersion++;
+  renderCourse({ focus });
+  if (focus) $("#main").scrollTop = 0;
+  if (innerWidth <= 760) $("#courseChapters .chapter-link.active")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+}
+
+function renderOfficialLabIndex(root) {
+  const section = h("section", { class: "course-assignments" });
+  section.append(h("h2", { text: "Official assignment directory" }), h("p", { text: "Each link opens the specific Fall 2020 MIT lab. Links are not claims of live support." }));
+  for (const lab of OFFICIAL_LABS) {
+    const chapter = courseChapterByNumber(lab.chapter);
+    section.append(h("div", { class: "course-assignment" }, courseLink(lab, `Lab: ${lab.title} · related to Chapter ${lab.chapter} (${chapter.title})`), h("p", { text: lab.topic })));
+  }
+  root.append(section);
+}
+
+function renderCourseStep(article) {
+  const lesson = courseLesson();
+  const config = courseStep();
+  const step = lesson?.steps.find((candidate) => candidate.id === config.stepId);
+  if (!lesson || !step || !config) return;
+  const st = lessonStateFor(lesson.id, step.id);
+  const livePosition = ui.snapshot?.cpu?.position?.cycles;
+  const evidencePosition = st.evidence?.position;
+  const stillAtEvidence = Boolean(st.done && evidencePosition && livePosition === evidencePosition && !ui.running && !ui.client?.crashed);
+  article.append(h("section", { class: "course-step" },
+    h("p", { class: "course-step-count", text: `Question ${ui.courseStepIndex + 1} of ${LIVE_WALKTHROUGH.steps.length}` }),
+    h("h2", { text: config.title }),
+    h("p", { class: "course-question", text: config.question }),
+    h("p", { class: "course-action", text: `Action: ${config.action}` }),
+    st.done ? h("div", { class: `course-observation${stillAtEvidence ? " current" : " historical"}` }, h("h3", { "data-course-observation-status": "true", text: courseObservationStatus(st, evidencePosition) }), h("p", { text: courseObservation(config, st) })) : null,
+    st.done ? h("details", { class: "course-raw" }, h("summary", { text: config.rawLabel }), h("pre", { class: "hexdump", text: JSON.stringify(st.evidence, null, 2) })) : null,
+    h("p", { class: "course-interpretation" }, h("strong", { text: "Interpretation · " }), document.createTextNode(config.meaning)),
+  ));
+  if (step.source) article.append(h("button", { class: "link course-source-link", text: `Open source ${step.source.file}:${step.source.line} in Explorer`, onclick: () => { setLayoutMode("explorer"); openSource(step.source.file, step.source.line); } }));
+  const actions = step.actions || [];
+  if (!st.done) {
+    const controls = h("div", { class: "course-action-controls" });
+    for (const action of actions) controls.append(h("button", { class: "btn primary", "data-course-action": "true", disabled: !canRunCourseAction(), text: "Run live action", "aria-label": `Run live action: ${config.action}`, onclick: () => runCourseLessonAction(lesson, step, action) }));
+    article.append(controls);
+  }
+  if (st.done && ui.courseStepIndex < LIVE_WALKTHROUGH.steps.length - 1) {
+    article.append(h("button", { class: "btn primary course-next-button", text: "Next question", onclick: () => { ui.courseStepIndex++; ui.courseUiVersion++; renderCourse({ focus: true }); $("#main").scrollTop = 0; } }));
+  }
+  if (ui.lastVerifiedStop?.lessonId === lesson.id) {
+    const lastStepState = lessonStateFor(lesson.id, ui.lastVerifiedStop.stepId);
+    const moved = ui.running || ui.client?.crashed || ui.snapshot?.cpu?.position?.cycles !== ui.lastVerifiedStop.position || ui.snapshot?.cpu?.position?.cycles !== lastStepState.evidence?.position;
+    const lastConfig = LIVE_WALKTHROUGH.steps.find((item) => item.stepId === ui.lastVerifiedStop.stepId);
+    article.append(h("section", { class: `course-stop ${moved ? "historical" : "current"}` },
+      h("h3", { "data-course-stop-status": "true", text: ui.running ? "Guest is running since the last verified stop" : ui.client?.crashed ? "Worker unavailable since the last verified stop" : moved ? "Guest moved since the last verified stop" : "Latest verified guest stop" }),
+      h("p", { "data-course-stop-summary": "true", text: `${lastConfig?.title || "Walkthrough step"}: ${ui.lastVerifiedStop.position}. ${moved ? "This evidence is historical; switching views does not rewind the guest." : "This is the current live stop."}` }),
+      moved ? h("p", { text: "To repeat from known prerequisites, explicitly restart the guest at the shell. This resets guest state and clears walkthrough evidence; no checkpoint restore is offered here." }) : null,
+      h("button", { class: "btn", text: "Explore in Explorer", onclick: () => setLayoutMode("explorer") }),
+      moved ? h("button", { class: "btn", text: "Restart walkthrough from shell…", disabled: Boolean(ui.lessonActionInFlight), onclick: () => restartCourseWalkthrough() }) : null,
+    ));
+  }
+  if (ui.courseStepIndex === LIVE_WALKTHROUGH.steps.length - 1) article.append(h("p", { class: "course-end-note", text: "The live walkthrough ends here. Investigation B's later UART-write tracing and rewind/replay are not offered as supported Course Companion steps." }));
+}
+
+function courseObservation(config, st) {
+  const evidence = st.evidence || {};
+  if (config.stepId === "B1" && evidence.current) {
+    const process = evidence.current;
+    const shellPid = evidence.shellPid;
+    const distinction = shellPid === null || shellPid === undefined ? "The shell PID was not observed, so its distinction is not claimed." : `distinct from observed shell PID ${shellPid}`;
+    return `Observed echo child PID ${process.pid}, ${distinction}, stopped at the echo program's entry. The typed command is present in shell input; the separate hello output line has not been written yet.`;
+  }
+  if (config.stepId === "B2" && evidence.registers) {
+    const r = evidence.registers;
+    return `At the real write ecall: a7=${r.a7} (SYS_write 16), a0=${r.a0} (terminal), a2=${r.a2} bytes, and a1=${r.a1}. The read-only user-memory inspection found bytes ${evidence.memoryHex} ("hello").`;
+  }
+  if (config.stepId === "B3a") return `At the trap entry, privilege is ${evidence.privilege}, scause is ${evidence.scause?.code ?? evidence.scause}, sepc is ${evidence.sepc}, and execution is at ${evidence.pc}.`;
+  if (config.stepId === "B3b") return `At usertrap, scause is ${evidence.scause?.code ?? evidence.scause}; trapframe.epc is ${evidence.trapframeEpc}, four bytes after the original ecall at ${evidence.ecallPc}.`;
+  return st.message.replace(/^Predicate met by live recorded evidence\.\s*/, "");
+}
+
+function courseObservationStatus(st, evidencePosition = st.evidence?.position) {
+  if (ui.client?.crashed) return "Observation retained; worker unavailable";
+  if (ui.running) return "Previously observed; guest is running";
+  return evidencePosition && ui.snapshot?.cpu?.position?.cycles === evidencePosition
+    ? "Observed at the current guest stop"
+    : "Previously observed live; guest has moved";
+}
+
+function updateCourseObservationStatus() {
+  if (ui.layoutMode !== "course") return;
+  const heading = $("#courseLesson [data-course-observation-status]");
+  if (!heading) return;
+  const state = lessonStateFor("B", courseStep()?.stepId);
+  const status = courseObservationStatus(state);
+  heading.textContent = status;
+  const observation = heading.closest(".course-observation");
+  observation?.classList.toggle("current", status === "Observed at the current guest stop");
+  observation?.classList.toggle("historical", status !== "Observed at the current guest stop");
+  const stop = $("#courseLesson .course-stop");
+  if (stop && ui.lastVerifiedStop) {
+    const lastState = lessonStateFor(ui.lastVerifiedStop.lessonId, ui.lastVerifiedStop.stepId);
+    const moved = ui.running || ui.client?.crashed || ui.snapshot?.cpu?.position?.cycles !== ui.lastVerifiedStop.position || ui.snapshot?.cpu?.position?.cycles !== lastState.evidence?.position;
+    const heading = stop.querySelector("[data-course-stop-status]");
+    const summary = stop.querySelector("[data-course-stop-summary]");
+    if (heading) heading.textContent = ui.running ? "Guest is running since the last verified stop" : ui.client?.crashed ? "Worker unavailable since the last verified stop" : moved ? "Guest moved since the last verified stop" : "Latest verified guest stop";
+    const lastConfig = LIVE_WALKTHROUGH.steps.find((item) => item.stepId === ui.lastVerifiedStop.stepId);
+    if (summary) summary.textContent = `${lastConfig?.title || "Walkthrough step"}: ${ui.lastVerifiedStop.position}. ${moved ? "This evidence is historical; switching views does not rewind the guest." : "This is the current live stop."}`;
+    stop.classList.toggle("current", !moved);
+    stop.classList.toggle("historical", moved);
+  }
+}
+
+function canRunCourseAction() {
+  return Boolean(ui.client && ui.initReady && !ui.client.crashed && !ui.running && !ui.lessonActionInFlight);
+}
+
+async function runCourseLessonAction(lesson, step, action) {
+  if (!canRunCourseAction()) return;
+  const context = { client: ui.client, generation: ui.client.generation, epoch: ui.lessonEpoch, lessonId: lesson.id };
+  const token = Symbol(`${lesson.id}.${step.id}`);
+  const viewVersion = ui.courseUiVersion;
+  const expectedChapter = ui.courseChapter;
+  const expectedStepIndex = ui.courseStepIndex;
+  ui.lessonActionInFlight = token;
+  updateLessonActionControls();
+  if (ui.layoutMode === "course" && viewVersion === ui.courseUiVersion) renderCourse({ focus: false });
+  try {
+    await runLessonAction(lesson, step, action, context);
+    assertLessonActionCurrent(context);
+    const state = await verifyLessonStep(lesson, step, context);
+    assertLessonActionCurrent(context);
+    if (state.done) toast("Live evidence matched this question. Review the observation, then choose Next question.");
+    else toast(`Condition not verified: ${state.message}`, 6000);
+  } catch (error) {
+    if (context.client === ui.client && context.epoch === ui.lessonEpoch && context.generation === ui.client?.generation) toast(`Live action failed: ${error.message || error}`, 6000);
+  } finally {
+    if (ui.lessonActionInFlight === token) ui.lessonActionInFlight = null;
+    updateLessonActionControls();
+    if (ui.layoutMode === "course" && expectedChapter === ui.courseChapter && expectedStepIndex === ui.courseStepIndex) renderCourse({ focus: false });
+    else if (ui.layoutMode === "explorer" && ui.inspectorTab === "guided") renderGuided($("#inspectorBody"));
+  }
+}
+
+function updateLessonActionControls() {
+  const busy = Boolean(ui.lessonActionInFlight);
+  for (const button of $$('[data-course-action]')) button.disabled = !canRunCourseAction();
+  for (const button of $$('[data-guided-action]')) button.disabled = busy || !ui.initReady || ui.running || !ui.client || ui.client.crashed;
+  const input = $("#terminalInput"), submit = $('#terminalForm button[type="submit"]');
+  if (input) input.disabled = busy || !ui.initReady;
+  if (submit) submit.disabled = busy || !ui.initReady;
+}
+
+async function restartCourseWalkthrough() {
+  if (ui.lessonActionInFlight) return;
+  if (!confirm("Restart from a clean guest and run to the shell? This clears guest history and all walkthrough evidence.")) return;
+  ui.courseChapter = 4;
+  ui.courseWalkthroughActive = true;
+  ui.courseStepIndex = 0;
+  ui.courseUiVersion++;
+  await doRunToShell();
+  if (ui.layoutMode === "course") renderCourse({ focus: true });
+}
+
 function setupEvents() {
+  $("#btnLayout").addEventListener("click", () => setLayoutMode(ui.layoutMode === "explorer" ? "course" : "explorer"));
+  $("#btnExplorer").addEventListener("click", () => setLayoutMode("explorer"));
   $("#btnWelcomeClose").addEventListener("click", hideWelcomeCard);
   for (const id of ["btnRun", "btnShell", "btnEntry", "btnFollow", "btnWelcomeShell", "btnWelcomeEntry"]) {
     $(`#${id}`)?.addEventListener("click", hideWelcomeCard, { capture: true });
@@ -3866,6 +4140,7 @@ async function restartWorker() {
   setTransportReady(false);
   clearCpuChangeBaseline();
   invalidateLessonProgress();
+  if (ui.courseWalkthroughActive) ui.courseStepIndex = 0;
   if (ui.running) { try { await ui.client.call("pause", {}, { timeoutMs: 5000 }); } catch {} }
   ui.client.terminate();
   ui.client = new WorkerClient();
@@ -3877,6 +4152,7 @@ async function restartWorker() {
     setTransportReady(true);
     setRunning(false);
     toast("Worker restarted from clean image; previous state was lost");
+    if (ui.layoutMode === "course") renderCourse({ focus: false });
   } catch (e) {
     showCrash(`restart failed: ${e.message}`);
   }
@@ -3896,6 +4172,7 @@ function showCrash(msg) {
   b.hidden = false;
   $("#crashMessage").textContent = ` ${msg} — visible loss-of-state: the previous machine was terminated. Restart from the clean image below.`;
   setStatus("worker unavailable", "error");
+  if (ui.layoutMode === "course") renderCourse({ focus: false });
 }
 
 async function initWithWorker() {

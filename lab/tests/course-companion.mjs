@@ -1,0 +1,242 @@
+#!/usr/bin/env node
+// Focused, real-guest test for the Course Companion. No screenshot or evidence
+// artifacts are written; requires the built public/assets and pinned Playwright.
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { readFile } from "node:fs/promises";
+import { extname, resolve, sep } from "node:path";
+import { chromium } from "playwright-core";
+
+const root = resolve(new URL("../public", import.meta.url).pathname);
+const manifest = JSON.parse(await readFile(resolve(root, "assets/manifest.json"), "utf8"));
+assert.equal(manifest.nativeBoot?.passed, true, "native QEMU boot gate must pass");
+const mime = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".wasm": "application/wasm", ".json": "application/json", ".img": "application/octet-stream", ".bin": "application/octet-stream", ".webmanifest": "application/manifest+json" };
+let server, browser;
+server = createServer(async (req, res) => {
+  try {
+    const path = decodeURIComponent(new URL(req.url, "http://local").pathname);
+    const file = resolve(root, `.${path === "/" ? "/index.html" : path}`);
+    assert(file === root || file.startsWith(root + sep), "request escaped static root");
+    res.writeHead(200, { "content-type": mime[extname(file)] || "application/octet-stream", "cache-control": "no-store" });
+    res.end(await readFile(file));
+  } catch { res.writeHead(404); res.end("not found"); }
+});
+await new Promise((ok, fail) => server.listen(0, "127.0.0.1", ok).once("error", fail));
+const base = `http://127.0.0.1:${server.address().port}/`;
+const timeout = Number(process.env.COURSE_TEST_TIMEOUT_MS || 180_000);
+try {
+  browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || "/usr/bin/google-chrome", headless: true, args: ["--no-sandbox"] });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  const pageErrors = [];
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+  await page.addInitScript(() => {
+    window.__workerCalls = 0;
+    window.__workers = [];
+    window.__holdWorkerType = null;
+    window.__heldWorkerMessage = null;
+    const RealWorker = window.Worker;
+    window.Worker = class extends RealWorker {
+      constructor(...args) { super(...args); window.__workers.push(this); }
+      postMessage(message, ...rest) {
+        window.__workerCalls++;
+        if (window.__holdWorkerType === message?.type && !window.__heldWorkerMessage) {
+          const worker = this;
+          window.__heldWorkerMessage = { message, release: () => Reflect.apply(RealWorker.prototype.postMessage, worker, [message, ...rest]) };
+          return;
+        }
+        return super.postMessage(message, ...rest);
+      }
+    };
+  });
+  await page.goto(base, { waitUntil: "load" });
+  await page.waitForFunction(() => document.querySelector("#statusBadge")?.innerText !== "starting", null, { timeout });
+  assert.equal(await page.locator(".skip-link").getAttribute("href"), "#main");
+  assert.equal(await page.locator("#main").getAttribute("tabindex"), "-1");
+  assert.match(await (await page.request.get(new URL("sw.js", base).href)).text(), /"course\.js"/, "new module must be included in the service-worker shell cache");
+  assert.equal(await page.locator("#btnLayout").getAttribute("aria-label"), "Switch to Course Companion layout");
+
+  // Keep a recognizable Explorer state, and prove selection itself has no RPC.
+  await page.locator('[data-inspector="processes"]').click();
+  const explorerInspector = await page.locator("[data-inspector].active").getAttribute("data-inspector");
+  const welcomeWasHidden = await page.locator("#welcomeCard").evaluate((card) => card.hidden);
+  await page.locator("#btnLayout").click();
+  assert.equal(await page.locator("#welcomeCard").evaluate((card) => card.hidden), welcomeWasHidden, "layout switch must not overwrite welcome dismissal state");
+  assert.equal(await page.locator("#courseHeading").innerText(), "Course Companion");
+  assert.equal(await page.evaluate(() => document.activeElement.id), "courseHeading");
+  const desktopScroll = await page.evaluate(() => {
+    const main = document.querySelector("#main");
+    return { clientHeight: main.clientHeight, scrollHeight: main.scrollHeight, overflowY: getComputedStyle(main).overflowY };
+  });
+  assert(desktopScroll.scrollHeight > desktopScroll.clientHeight, `desktop course should own a reachable scroll area: ${JSON.stringify(desktopScroll)}`);
+  assert.match(desktopScroll.overflowY, /auto|scroll/);
+  await page.locator("#main").evaluate((main) => { main.scrollTop = main.scrollHeight; });
+  await page.locator(".course-assignments a").last().waitFor({ state: "visible" });
+  await page.locator("#main").evaluate((main) => { main.scrollTop = 0; });
+  await page.locator("#btnTheme").click();
+  assert.equal(await page.locator("html").getAttribute("data-theme"), "dark");
+  await page.locator("#btnTheme").click();
+  await page.locator("#btnLayout").click();
+  await page.locator("#btnWelcomeClose").click();
+  assert.equal(await page.locator("#welcomeCard").evaluate((card) => card.hidden), true);
+  await page.locator("#btnLayout").click();
+  await page.locator("#btnLayout").click();
+  await page.locator("#btnLayout").click();
+  assert.equal(await page.locator("#welcomeCard").evaluate((card) => card.hidden), true, "dismissed welcome remains dismissed across layouts");
+  const initialCourseCalls = await page.evaluate(() => window.__workerCalls);
+  assert.equal(await page.locator("#courseChapters .chapter-link").count(), 9, "overview plus all eight book chapters");
+  assert.equal(await page.locator("#courseChapters .chapter-link").nth(8).innerText(), "8. File system");
+  const links = await page.locator(".course-assignment a").evaluateAll((nodes) => nodes.map((a) => a.href));
+  assert.equal(new Set(links).size, 9, "each official assignment link is distinct");
+  for (const label of ["System calls", "Page tables", "Traps", "Copy-on-write fork", "Locks", "Network driver", "File system", "mmap", "Multithreading"]) {
+    assert(links.some((url) => url.endsWith(`/labs/${({ "System calls":"syscall", "Page tables":"pgtbl", "Traps":"traps", "Copy-on-write fork":"cow", "Locks":"lock", "Network driver":"net", "File system":"fs", mmap:"mmap", Multithreading:"thread" })[label]}.html`)), `missing exact official lab URL for ${label}`);
+  }
+  for (let i = 1; i <= 8; i++) await page.locator("#courseChapters .chapter-link").nth(i).click();
+  assert.equal(await page.evaluate(() => window.__workerCalls), initialCourseCalls, "chapter navigation must not make worker requests");
+  await page.locator("#courseChapters .chapter-link").nth(4).click();
+  assert.match(await page.locator("#courseHeading").innerText(), /Chapter 4: Traps and system calls/);
+  assert.match(await page.locator("#courseLesson").innerText(), /only this chapter has a live walkthrough/i);
+  await page.getByRole("button", { name: "Begin at question 1" }).click();
+  assert.match(await page.locator("#courseLesson").innerText(), /which process is poised to print/i);
+  assert.equal(await page.getByRole("button", { name: /Continue walkthrough/ }).count(), 0, "an open walkthrough has no redundant restart-to-question-1 button");
+  assert.equal(await page.evaluate(() => window.__workerCalls), initialCourseCalls, "opening and selecting a question must not make worker requests");
+  assert.equal(await page.locator("#courseLesson .course-action-controls").count(), 1);
+  assert.equal(await page.locator("#courseLesson .course-step-nav").count(), 0, "no Next before observed predicate");
+
+  // A held toolbar Run and a crashed worker both disable a ready Course action.
+  await page.evaluate(() => { window.__holdWorkerType = "run"; });
+  await page.locator("#btnRun").click();
+  await page.waitForFunction(() => window.__heldWorkerMessage?.message?.type === "run", null, { timeout: 10_000 });
+  assert.equal(await page.locator("#courseLesson .course-action-controls button").isDisabled(), true, "Course actions stay disabled while toolbar Run is active");
+  await page.evaluate(() => window.__workers.at(-1).onerror?.({ message: "test worker failure path" }));
+  await page.locator("#crashBanner").waitFor({ state: "visible", timeout: 5_000 });
+  assert.equal(await page.locator("#courseLesson .course-action-controls button").isDisabled(), true, "Course actions stay disabled after worker failure");
+  await page.evaluate(() => { window.__heldWorkerMessage = null; window.__holdWorkerType = null; });
+  await page.locator("#btnRestartWorker").click();
+  await page.waitForFunction(() => /paused at entry/i.test(document.querySelector("#statusBadge")?.innerText || "") && document.querySelector("#crashBanner")?.hidden && !document.querySelector("#courseLesson .course-action-controls button")?.disabled, null, { timeout });
+
+  // Start the first existing B1 action, navigate while it is pending, and
+  // return. No second guest action may be started and navigation cannot jump.
+  await page.evaluate(() => { window.__holdWorkerType = "reset"; });
+  await page.locator("#courseLesson .course-action-controls button").click();
+  await page.waitForFunction(() => window.__heldWorkerMessage?.message?.type === "reset", null, { timeout: 10_000 });
+  const duringCalls = await page.evaluate(() => window.__workerCalls);
+  await page.locator("#courseChapters .chapter-link").nth(5).click();
+  await page.locator("#courseChapters .chapter-link").nth(4).click();
+  assert.equal(await page.evaluate(() => window.__workerCalls), duringCalls, "chapter selection during a held guest request must not make RPCs");
+  assert.equal(await page.locator("#courseLesson .course-action-controls button").isDisabled(), true, "no overlapping live action is enabled");
+  await page.evaluate(() => { const held = window.__heldWorkerMessage; window.__heldWorkerMessage = null; window.__holdWorkerType = null; held.release(); });
+  assert.equal(await page.locator("#courseHeading").innerText(), "Chapter 4: Traps and system calls");
+  await page.waitForFunction(() => document.querySelector("#courseLesson")?.innerText.includes("Next question"), null, { timeout });
+  assert.match(await page.locator(".course-observation").innerText(), /echo child PID \d+, distinct from observed shell PID \d+/i);
+  assert.match(await page.locator("#courseLesson").innerText(), /Observed at the current guest stop/);
+
+  // Exact worker stop, terminal, and Explorer inspector survive view switches.
+  const beforeSwitch = await page.evaluate(() => ({ position: document.querySelector("#positionLabel").innerText, terminal: document.querySelector("#terminal").textContent, calls: window.__workerCalls }));
+  await page.locator("#courseLesson").getByRole("button", { name: "Explore in Explorer" }).click();
+  assert.equal(await page.locator("#btnLayout").getAttribute("aria-label"), "Switch to Course Companion layout");
+  assert.equal(await page.locator("[data-inspector].active").getAttribute("data-inspector"), explorerInspector, "Explore must not select a different inspector");
+  await page.locator("#sourceView").evaluate((view) => { view.scrollTop = Math.min(120, view.scrollHeight); });
+  const afterExplorer = await page.evaluate(() => ({ position: document.querySelector("#positionLabel").innerText, terminal: document.querySelector("#terminal").textContent, calls: window.__workerCalls, sourceScroll: document.querySelector("#sourceView").scrollTop }));
+  assert.deepEqual({ position: afterExplorer.position, terminal: afterExplorer.terminal, calls: afterExplorer.calls }, beforeSwitch, "switching layouts must preserve exact guest stop, output, and RPC count");
+  await page.locator("#btnLayout").click();
+  assert.equal(await page.evaluate(() => window.__workerCalls), beforeSwitch.calls, "returning to Course must not call the worker");
+  await page.locator("#btnLayout").click();
+  assert.equal(await page.locator("#sourceView").evaluate((view) => view.scrollTop), afterExplorer.sourceScroll, "Explorer source scroll survives layout switches");
+  assert.equal(await page.locator("[data-inspector].active").getAttribute("data-inspector"), explorerInspector);
+  await page.locator("#btnLayout").click();
+  assert.match(await page.locator("#courseLesson").innerText(), /Next question/);
+
+  // Moving the real guest makes the old evidence historical. Course offers a
+  // clearly named reset-to-shell rerun, not a hidden or unreliable seek.
+  const beforeMove = await page.locator("#positionLabel").innerText();
+  await page.locator("#btnStep").click();
+  await page.waitForFunction((old) => document.querySelector("#positionLabel")?.innerText !== old, beforeMove, { timeout: 10_000 });
+  assert.match(await page.locator("#courseLesson").innerText(), /Previously observed live; guest has moved/, "toolbar Step immediately refreshes the visible observation to historical");
+  await page.once("dialog", (dialog) => dialog.accept());
+  await page.locator("#courseLesson").getByRole("button", { name: /Restart walkthrough from shell/ }).click();
+  await page.waitForFunction(() => (document.querySelector("#terminal")?.innerText || "").includes("init: starting sh") && /\$ $/.test(document.querySelector("#terminal")?.innerText || "") && document.querySelector("#statusBadge")?.innerText !== "running to shell", null, { timeout });
+  assert.match(await page.locator("#courseLesson").innerText(), /Question 1 of 4/);
+  assert.doesNotMatch(await page.locator("#courseLesson").innerText(), /Observed at the current guest stop/);
+  await page.locator("#courseLesson .course-action-controls button").click();
+  await page.waitForFunction(() => document.querySelector("#courseLesson")?.innerText.includes("Next question"), null, { timeout });
+
+  // B2 -> B3a -> B3b are sequenced manually; no auto-jump and each action's
+  // existing Investigation B predicate must pass against the real guest.
+  const expected = [
+    { id: "B2", next: "What does echo ask the kernel to write, and where does it keep those bytes?", evidence: /a7=0x10 \(SYS_write 16\).*a0=0x1.*a2=0x5.*hello/i },
+    { id: "B3a", next: "What changes when the CPU executes the system-call instruction?", evidence: /privilege is S, scause is 8, sepc is 0x/i },
+  ];
+  for (const item of expected) {
+    const before = await page.evaluate(() => window.__workerCalls);
+    await page.locator("#courseLesson").getByRole("button", { name: "Next question" }).click();
+    assert.equal(await page.evaluate(() => window.__workerCalls), before, "step selection must not make worker requests");
+    assert.match(await page.locator("#courseHeading").innerText(), /Chapter 4/);
+    assert.equal(await page.evaluate(() => document.activeElement.id), "courseHeading");
+    assert.match(await page.locator("#courseLesson").innerText(), new RegExp(item.next.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.equal(await page.locator("#courseLesson .course-step-nav").count(), 0);
+    await page.locator("#courseLesson .course-action-controls button").click();
+    await page.waitForFunction(() => document.querySelector("#courseLesson")?.innerText.includes("Next question"), null, { timeout });
+    assert.match(await page.locator(".course-observation").innerText(), item.evidence);
+    assert.equal(await page.locator("#courseLesson details.course-raw").count(), 1, "raw evidence is optional/collapsible");
+  }
+  const beforeB3b = await page.evaluate(() => window.__workerCalls);
+  await page.locator("#courseLesson").getByRole("button", { name: "Next question" }).click();
+  assert.equal(await page.evaluate(() => window.__workerCalls), beforeB3b, "selecting dependent B3b is navigation only");
+  await page.locator("#courseLesson .course-action-controls button").click();
+  await page.waitForFunction(() => !document.querySelector("#courseLesson .course-action-controls"), null, { timeout });
+  assert.match(await page.locator(".course-observation").innerText(), /trapframe\.epc is 0x.*four bytes after the original ecall/i);
+  assert.match(await page.locator("#courseLesson").innerText(), /The live walkthrough ends here/);
+  assert.equal(await page.locator("#courseLesson .course-action-controls button").count(), 0, "B4/B5 are not offered as live course steps");
+  const sourceStop = await page.evaluate(() => ({ position: document.querySelector("#positionLabel").innerText, calls: window.__workerCalls }));
+  await page.locator("#courseLesson").getByRole("button", { name: /Open source .* in Explorer/ }).click();
+  assert.equal(await page.locator('#sourceView .selected-source[data-source-line="62"]').count(), 1, "source link intentionally selects the requested line in Explorer");
+  assert.equal(await page.evaluate(() => document.querySelector("#positionLabel").innerText), sourceStop.position, "opening source in Explorer must not move the guest");
+  assert.equal(await page.evaluate(() => window.__workerCalls), sourceStop.calls, "opening source in Explorer must not make a worker request");
+  await page.locator("#btnLayout").click();
+  assert.equal(await page.evaluate(() => window.__workerCalls), sourceStop.calls);
+
+  // While toolbar Run is in flight, the existing observation must not claim
+  // that its stop is current and a Course action must be unavailable.
+  await page.evaluate(() => { window.__holdWorkerType = "run"; });
+  await page.locator("#btnRun").click();
+  await page.waitForFunction(() => window.__heldWorkerMessage?.message?.type === "run", null, { timeout: 10_000 });
+  assert.match(await page.locator(".course-observation").innerText(), /guest is running/i);
+  assert.match(await page.locator(".course-stop").innerText(), /Guest is running since the last verified stop/);
+  assert.doesNotMatch(await page.locator(".course-stop").innerText(), /current live stop/i);
+  await page.evaluate(() => window.__workers.at(-1).onerror?.({ message: "test worker failure path" }));
+  await page.locator("#crashBanner").waitFor({ state: "visible", timeout: 5_000 });
+  assert.match(await page.locator(".course-observation").innerText(), /worker unavailable/i);
+  await page.evaluate(() => { window.__heldWorkerMessage = null; window.__holdWorkerType = null; });
+  await page.locator("#btnRestartWorker").click();
+  await page.waitForFunction(() => /paused at entry/i.test(document.querySelector("#statusBadge")?.innerText || "") && document.querySelector("#crashBanner")?.hidden, null, { timeout });
+  assert.match(await page.locator("#courseLesson").innerText(), /Question 1 of 4/);
+
+  // Explicit reset clears stale lesson evidence and returns a real guest to _entry.
+  await page.locator("#btnReset").click();
+  await page.waitForFunction(() => /paused at entry/i.test(document.querySelector("#statusBadge")?.innerText || ""), null, { timeout });
+  await page.waitForFunction(() => document.querySelector("#courseLesson")?.innerText.includes("Question 1 of 4"), null, { timeout });
+  assert.doesNotMatch(await page.locator("#courseLesson").innerText(), /Observed at the current guest stop/);
+  assert.deepEqual(pageErrors, [], `browser page errors: ${pageErrors.join("; ")}`);
+
+  const mobile = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  await mobile.goto(base, { waitUntil: "load" });
+  await mobile.waitForFunction(() => document.querySelector("#statusBadge")?.innerText !== "starting", null, { timeout });
+  await mobile.locator("#btnLayout").tap();
+  const layoutButton = await mobile.locator("#btnLayout").evaluate((button) => ({ width: button.getBoundingClientRect().width, clientWidth: button.clientWidth, scrollWidth: button.scrollWidth }));
+  assert(layoutButton.width >= 128 && layoutButton.scrollWidth <= layoutButton.clientWidth, `Course/Explorer switch label should fit on 390px: ${JSON.stringify(layoutButton)}`);
+  await mobile.locator("#courseChapters .chapter-link").nth(4).tap();
+  const geometry = await mobile.evaluate(() => {
+    const rail = document.querySelector("#chapterRail").getBoundingClientRect();
+    const active = document.querySelector("#chapterRail .active").getBoundingClientRect();
+    return { width: innerWidth, scrollWidth: document.documentElement.scrollWidth, courseWidth: document.querySelector("#courseView").getBoundingClientRect().width, mainScrollHeight: document.querySelector("#main").scrollHeight, mainClientHeight: document.querySelector("#main").clientHeight, documentScrollHeight: document.documentElement.scrollHeight, viewportHeight: innerHeight, activeChapterVisible: active.left >= rail.left - 1 && active.right <= rail.right + 1 };
+  });
+  assert(geometry.scrollWidth <= geometry.width, `mobile page overflow: ${JSON.stringify(geometry)}`);
+  assert(geometry.mainScrollHeight > geometry.mainClientHeight || geometry.documentScrollHeight > geometry.viewportHeight, `mobile content is not reachable: ${JSON.stringify(geometry)}`);
+  assert.equal(await mobile.locator("#courseChapters .chapter-link").count(), 9);
+  assert(geometry.activeChapterVisible, `selected compact chapter button should be fully visible: ${JSON.stringify(geometry)}`);
+  console.log(JSON.stringify({ result: "PASS course-companion", browser: browser.version(), buildId: manifest.buildId, nativeBoot: manifest.nativeBoot.passed, walkthrough: "real guest B1, B2, B3a, B3b predicates", noRpcSelections: true, toolbarObservationRefresh: true, runAndCrashGuards: true, reset: "real guest reset to entry; progress cleared", workerLoss: "onerror recovery UI + clean restart", mobile: { ...geometry, layoutButton } }, null, 2));
+} finally {
+  await browser?.close();
+  server.closeAllConnections();
+  await new Promise((ok) => server.close(ok));
+}

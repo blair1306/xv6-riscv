@@ -8,6 +8,7 @@ const SHELL = [
   "styles.css",
   "terminal.js",
   "lessons.js",
+  "course.js",
   "manifest.webmanifest",
   "worker/worker.js",
 ];

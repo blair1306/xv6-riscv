@@ -281,3 +281,26 @@ findings JSON when any check fails. The capturing worker then visually inspects
 every screenshot (overlap, clipping, misalignment, floating overlays, unreadable
 text, dead affordances) and reports findings; geometry and vision layers are
 complementary. Run at every UI integration; findings feed the bug queue.
+
+## Course Companion (focused real-guest check)
+
+From `lab/tests`, build the current bundle and run the Course Companion check:
+
+```sh
+cd ../..
+python3 lab/build.py
+cd lab/tests
+npm ci
+npm run test:course-companion
+```
+
+The test launches the built browser worker and real xv6 guest, checks the
+Fall 2020 official chapter/assignment links, and executes each of the four
+Course Companion live predicates (Investigation B1, B2, B3a, B3b). It verifies
+that chapter/question/view selection sends no worker RPCs; holds a real worker
+request to exercise navigation while an action is in flight; checks the exact
+guest stop, terminal output, and Explorer inspector survive view switches;
+checks source-link behavior, desktop scroll reachability, compact mobile
+navigation, dark mode, explicit reset, and the worker-error recovery path. It
+writes no screenshots or generated evidence files. B4/B5 are intentionally not
+shown as live Course Companion steps and are not covered by this test.
