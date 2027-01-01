@@ -48,7 +48,7 @@
     </div>
   </section>
 
-  <main id="main">
+  <main id="main" data-mobile-pane="source" data-detail-mode="inspector">
     <section id="crashBanner" class="banner error" hidden role="alert">
       <strong>Worker unavailable.</strong>
       <span id="crashMessage"></span>
@@ -69,7 +69,14 @@
       <p class="muted small">Opening a lesson or switching panes never advances the guest. Observable states are separated from read-only interpretations.</p>
     </section>
 
-    <section class="workbench" aria-label="Source and CPU workbench">
+    <nav id="mobilePaneSwitcher" class="mobile-pane-switcher" aria-label="Workbench pane">
+      <button type="button" class="tab active" aria-pressed="true" data-pane="source">Source</button>
+      <button type="button" class="tab" aria-pressed="false" data-pane="cpu">CPU</button>
+      <button type="button" class="tab" aria-pressed="false" data-pane="inspector">Inspector</button>
+      <button type="button" class="tab" aria-pressed="false" data-pane="terminal">Terminal</button>
+    </nav>
+    <div class="left-workspace">
+    <section class="workbench" aria-label="Source workbench">
       <div class="pane source-pane">
         <div class="pane-header">
           <div class="tabs" role="tablist" aria-label="Source view">
@@ -82,25 +89,36 @@
         <div id="disasmView" class="code-view" tabindex="0" aria-label="Disassembly" hidden></div>
       </div>
 
-      <div class="pane cpu-pane">
-        <div class="pane-header">
-          <h2>CPU state</h2>
-          <span class="badge" id="privBadge">—</span>
-        </div>
-        <div id="cpuSummary" class="cpu-summary"></div>
-        <div class="subtabs" role="tablist" aria-label="CPU details">
-          <button class="tab active" data-cpu-tab="registers">Registers</button>
-          <button class="tab" data-cpu-tab="csrs">CSRs</button>
-          <button class="tab" data-cpu-tab="trapframe">Trapframe</button>
-          <button class="tab" data-cpu-tab="decode">Instruction</button>
-        </div>
-        <div id="cpuDetail" class="scroll-panel"></div>
-      </div>
     </section>
 
-    <div id="resizer" class="resizer" role="separator" aria-label="Resize inspector" aria-orientation="horizontal" tabindex="0"></div>
+    <section class="terminal-panel card" aria-label="Guest terminal" data-terminal-collapsed="true">
+      <div class="terminal-bar">
+        <h2>Terminal</h2>
+        <span class="muted small" id="terminalStatus" aria-live="polite">No output yet</span>
+        <button id="terminalToggle" class="btn small terminal-toggle" type="button" aria-controls="terminal" aria-expanded="false">Show output</button>
+        <form id="terminalForm" class="terminal-form">
+          <label for="terminalInput" class="sr-only">Guest input</label>
+          <input id="terminalInput" type="text" autocomplete="off" spellcheck="false" placeholder="Type a shell command; Send queues bytes at the current virtual boundary (paused typing does not resume execution)">
+          <button class="btn primary" type="submit">Send</button>
+        </form>
+      </div>
+      <pre id="terminal" class="terminal" tabindex="0" aria-label="Serial terminal output"></pre>
+      <div class="terminal-status muted small" id="queuedLabel"></div>
+    </section>
+    </div>
 
-    <section class="inspector card" aria-label="Inspector">
+    <section id="rightWorkspace" class="right-workspace card" aria-label="CPU and inspector details">
+      <div class="cpu-summary-wrap">
+        <div class="pane-header">
+          <h2>CPU state</h2>
+        </div>
+        <div id="cpuSummary" class="cpu-summary"></div>
+      </div>
+      <div class="detail-mode-tabs tabs" role="group" aria-label="Detail view">
+        <button id="detailInspector" type="button" class="tab active" aria-pressed="true">Inspector</button>
+        <button id="detailCpu" type="button" class="tab" aria-pressed="false">CPU details</button>
+      </div>
+    <section id="inspectorPanel" class="inspector" aria-label="Inspector">
       <div class="inspector-tabs tabs" role="tablist" aria-label="Inspector sections">
         <button class="tab active" data-inspector="overview">Overview</button>
         <button class="tab" data-inspector="memory">Memory &amp; Sv39</button>
@@ -113,19 +131,15 @@
       </div>
       <div id="inspectorBody" class="inspector-body"></div>
     </section>
-
-    <section class="terminal-panel card" aria-label="Guest terminal">
-      <div class="pane-header">
-        <h2>Terminal</h2>
-        <span class="muted small" id="terminalStatus">raw UART bytes rendered as inert text</span>
-      </div>
-      <pre id="terminal" class="terminal" tabindex="0" aria-label="Serial terminal output"></pre>
-      <form id="terminalForm" class="terminal-form">
-        <label for="terminalInput" class="sr-only">Guest input</label>
-        <input id="terminalInput" type="text" autocomplete="off" spellcheck="false" placeholder="Type a shell command; Send queues bytes at the current virtual boundary (paused typing does not resume execution)">
-        <button class="btn primary" type="submit">Send</button>
-      </form>
-      <div class="terminal-status muted small" id="queuedLabel"></div>
+      <section id="cpuDetailPanel" class="pane cpu-pane" aria-label="CPU details">
+        <div class="subtabs" role="tablist" aria-label="CPU detail type">
+          <button class="tab active" data-cpu-tab="registers">Registers</button>
+          <button class="tab" data-cpu-tab="csrs">CSRs</button>
+          <button class="tab" data-cpu-tab="trapframe">Trapframe</button>
+          <button class="tab" data-cpu-tab="decode">Instruction</button>
+        </div>
+        <div id="cpuDetail" class="scroll-panel"></div>
+      </section>
     </section>
   </main>
 

@@ -76,8 +76,8 @@ async function capture(page, state, theme, { desktop = true, transportFired = fa
       }
       return { index, text: (line.innerText || "").trim().slice(0, 160), rect: box(line), children, intersections };
     });
-    const resizer = document.querySelector("#resizer"), resizerRect = box(resizer);
     const inspectorBodyRect = box(body), mainRect = box(main);
+    const workspaces = { left: box(document.querySelector(".left-workspace")), right: box(document.querySelector(".right-workspace")), terminal: box(document.querySelector(".terminal-panel")) };
     const rightColumnRect = (() => {
       const cpu = box(document.querySelector(".cpu-pane"));
       if (!cpu || !inspectorRect) return mainRect;
@@ -86,6 +86,7 @@ async function capture(page, state, theme, { desktop = true, transportFired = fa
     const panes = [...document.querySelectorAll(".pane, .inspector, .terminal-panel")].map(el => ({ selector: el.className, rect: box(el), scrollHeight: el.scrollHeight, clientHeight: el.clientHeight, overflowY: getComputedStyle(el).overflowY, scrollable: el.scrollHeight > el.clientHeight + 1 }));
     const internalScroll = [...document.querySelectorAll("#inspectorBody, #terminal")].map(el => ({ selector: el.id ? `#${el.id}` : el.className, rect: box(el), scrollHeight: el.scrollHeight, clientHeight: el.clientHeight, overflowY: getComputedStyle(el).overflowY, scrollable: el.scrollHeight > el.clientHeight + 1 }));
     const transport = [...document.querySelectorAll(".transport button")].map(el => ({ id: el.id, label: (el.innerText || "").trim(), visible: visible(el), disabled: el.disabled, rect: box(el) }));
+    const mobileButtons = [...document.querySelectorAll("#mobilePaneSwitcher [data-pane]")].map(el => ({ pane: el.dataset.pane, pressed: el.getAttribute("aria-pressed"), rect: box(el) }));
     const active = document.activeElement;
     const activeStyle = active ? getComputedStyle(active) : null;
     const focus = active ? { tag: active.tagName, id: active.id || "", className: active.className || "", outlineStyle: activeStyle.outlineStyle, outlineWidth: activeStyle.outlineWidth, outlineColor: activeStyle.outlineColor, boxShadow: activeStyle.boxShadow, rect: box(active) } : null;
@@ -94,7 +95,10 @@ async function capture(page, state, theme, { desktop = true, transportFired = fa
       main: mainRect,
       welcome: { visible: Boolean(welcomeRect), rect: welcomeRect, intersections: welcomeIntersections, transportFired },
       codeLines,
-      resizer: { visible: visible(resizer), rect: resizerRect, inspectorRect, expectedTop: inspectorRect && resizerRect ? inspectorRect.top - resizerRect.height : null, deltaPx: inspectorRect && resizerRect ? resizerRect.top - resizerRect.height - resizerRect.top : null },
+      workspaces,
+      detailMode: main?.dataset.detailMode || "",
+      mobilePane: main?.dataset.mobilePane || "",
+      mobileButtons,
       inspectorBody: { rect: inspectorBodyRect, rightColumnRect, heightRatio: rightColumnRect?.height ? inspectorBodyRect.height / rightColumnRect.height : null },
       panes,
       internalScroll,
@@ -114,14 +118,25 @@ async function capture(page, state, theme, { desktop = true, transportFired = fa
   const welcomeCollision = measured.welcome.intersections.filter(item => item.intersects);
   const welcomePass = !measured.welcome.visible || (!transportFired && state === "s1-entry-paused") || (!transportFired && welcomeCollision.length === 0);
   add(key, "G4-welcome-overlay-after-transport", welcomePass, { welcome: measured.welcome.rect, intersections: measured.welcome.intersections, transportFired });
-  const resizerApplicable = desktop && measured.resizer.visible && measured.inspectorBody.rect;
-  const resizerDelta = measured.resizer.inspectorRect && measured.resizer.rect ? measured.resizer.inspectorRect.top - measured.resizer.rect.height - measured.resizer.rect.top : null;
-  add(key, "G5-resizer-boundary-alignment", !desktop || !resizerApplicable || Math.abs(resizerDelta) <= 2, { resizer: measured.resizer.rect, inspector: measured.resizer.inspectorRect, expectedTop: measured.resizer.expectedTop, deltaPx: resizerDelta, tolerancePx: 2, applicable: Boolean(resizerApplicable) });
+  const { left, right, terminal } = measured.workspaces;
+  const columnsValid = !desktop || Boolean(left && right && left.right <= right.left + 1 && right.height >= left.height - 1);
+  add(key, "G5-desktop-workspace-columns", columnsValid, { left, right, expected: "non-overlapping source and full-height detail columns" });
+  const terminalContained = !desktop || Boolean(terminal && left && terminal.left >= left.left - 1 && terminal.right <= left.right + 1 && terminal.bottom <= left.bottom + 1);
+  add(key, "G6-terminal-contained-in-source-column", terminalContained, { terminal, left });
   const bodyRatio = measured.inspectorBody.heightRatio;
-  add(key, "G6-inspector-body-floor", !desktop || bodyRatio === null || bodyRatio >= 0.30, { inspectorBody: measured.inspectorBody.rect, rightColumn: measured.inspectorBody.rightColumnRect, ratio: bodyRatio, minimumRatio: 0.30 });
+  add(key, "G7-inspector-body-floor", !desktop || bodyRatio === null || bodyRatio >= 0.30, { inspectorBody: measured.inspectorBody.rect, rightColumn: measured.inspectorBody.rightColumnRect, ratio: bodyRatio, minimumRatio: 0.30 });
   const internalScroll = measured.internalScroll;
   const scrollPass = internalScroll.every(p => p.overflowY === "auto" || p.overflowY === "scroll");
-  add(key, "G7-contained-pane-scroll", scrollPass, { panes: measured.panes, requiredInternalScroll: internalScroll });
+  add(key, "G8-contained-pane-scroll", scrollPass, { panes: measured.panes, requiredInternalScroll: internalScroll });
+  if (!desktop) {
+    const selectedVisible = measured.panes.filter(p => p.rect && p.rect.width > 0 && p.rect.height > 0 && /source-pane|cpu-pane|inspector|terminal-panel/.test(p.selector));
+    const selectedName = measured.mobilePane;
+    const oneSelected = ["source", "cpu", "inspector", "terminal"].includes(selectedName) &&
+      measured.mobileButtons.filter(button => button.pressed === "true").length === 1 &&
+      measured.mobileButtons.find(button => button.pane === selectedName)?.pressed === "true" &&
+      selectedVisible.length <= 2;
+    add(key, "G9-mobile-selected-pane", oneSelected, { selectedName, selectedVisible, buttons: measured.mobileButtons });
+  }
   if (desktop) {
     const outside = measured.transport.filter(b => !b.visible || !b.rect || b.rect.left < 0 || b.rect.top < 0 || b.rect.right > measured.viewport.width || b.rect.bottom > measured.viewport.height);
     const focusPass = Boolean(measured.focus && ((measured.focus.outlineStyle !== "none" && parseFloat(measured.focus.outlineWidth) > 0) || measured.focus.boxShadow !== "none"));
@@ -160,6 +175,7 @@ try {
 
   await page.locator("#btnWelcomeShell").click();
   await waitForShell(page);
+  await page.locator("#terminalToggle").click();
   await tabFocusCheck(page);
   await capture(page, "s2-shell", "light", { transportFired: true });
   await setTheme(page, "dark");

@@ -213,11 +213,15 @@ seeks are covered by `seek-rollback.mjs`; this runner intentionally omits them.
 
 Run `node browser-experience.mjs` for keyboard desktop, touch layout, themes,
 zoom-layout stress, reduced motion, and offline reload checks in real Chromium.
-The keyboard scenario records the actual focus path; touch/theme/zoom/motion and
+The keyboard-only scenario records focus traversal and asserts the real xv6
+shell prompt, queued `echo hello`, and executed echo without pointer/focus fallbacks.
+Touch/theme/zoom/motion and
 offline scenarios retain computed styles, layout, cache evidence, and screenshots.
-Headless Playwright cannot set browser-chrome zoom, so CSS zoom plus device scale
-is reported honestly and true zoom remains NOT-COVERED. The current runner records
-UI boot-generation failures as SPEC-GAP findings rather than hiding them.
+Headless Playwright cannot set browser-chrome zoom; CSS 200% zoom plus 2× device
+scale is reported as layout emulation, and an attempted Ctrl+Plus probe is only called
+actual browser zoom if devicePixelRatio changes. True 200% zoom remains
+NOT-COVERED without a headed browser environment. Non-keyboard UI/guest boot
+findings remain explicitly reported as SPEC-GAP outcomes.
 Offline coverage waits for the versioned service-worker cache, then reloads and
 boots with the network disabled before confirming online reload recovery.
 For the complementary manual checklist, see [`manual-walkthrough.md`](manual-walkthrough.md).
@@ -269,9 +273,10 @@ Run `node lab/tests/ui-layout-checks.mjs` after a build. It captures 24 canonica
 states (entry, shell, disassembly, every inspector tab, lesson B, mobile; light
 and dark) into untracked `lab/tests/shots/`, asserts geometry invariants
 (no horizontal overflow, desktop single-viewport, code-column text-range
-non-intersection, welcome-overlay dismissal after transport actions, resizer
-boundary tracking within 2px, inspector body ≥30% of its column, contained pane
-scrolling, transport visibility, Tab focus ring), and exits nonzero with a
+non-intersection, welcome-overlay dismissal after transport actions, non-overlap
+and full-height desktop workspaces, terminal containment in the source column,
+inspector body ≥30% of its column, contained pane scrolling, mobile selected-pane
+and pressed state, transport visibility, Tab focus ring), and exits nonzero with a
 findings JSON when any check fails. The capturing worker then visually inspects
 every screenshot (overlap, clipping, misalignment, floating overlays, unreadable
 text, dead affordances) and reports findings; geometry and vision layers are

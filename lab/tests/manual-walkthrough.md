@@ -29,10 +29,10 @@ Setup: desktop browser window 1440×900 (or responsive emulation), keyboard only
 |---|---|---|---|
 | 1.1 Load | Open the served `lab/public/` URL. | Page title `xv6 Internals Lab`. Skip link `Skip to workbench` is first focusable control. Welcome card shows `Follow a live xv6 system call`, buttons `Follow a system call`, `Run to shell`, `Boot from entry`. Terminal placeholder says "Type a shell command; Send queues bytes at the current virtual boundary (paused typing does not resume execution)". | _Not run._ |
 | 1.2 Build identity | Read top bar build label and open Inspector tab `Overview`. | Top bar shows `build <id12> · single hart · RV64GC`. Overview shows manifest build ID/schema/source revision. Build ID matches `assets/manifest.json`. | _Not run._ |
-| 1.3 Keyboard focus | Press `Tab` from page start through transport and into main content. | Visible focus ring appears (`:focus-visible` outline). Focus reaches transport buttons `Run`, `Pause`, `Step`, `Back`, `Next line`, `Reset`, `Boot from entry`, `Run to shell`, theme button, inspector tabs, terminal input, `Send`. No invisible focus. | _Not run._ |
+| 1.3 Keyboard focus | Press `Tab` from page start through transport and into main content. | Visible focus ring appears (`:focus-visible` outline). Focus reaches transport buttons `Run`, `Pause`, `Step`, `Back`, `Next line`, `Reset`, `Boot from entry`, `Run to shell`, theme button, detail controls, and the collapsed Terminal's `Show output` toggle. Open Terminal with that toggle (or press `/`); its input and `Send` become reachable. No invisible focus. | _Not run._ |
 | 1.4 No accidental guest advance | With focus on a non-terminal control, switch Inspector tabs (`Overview`, `Memory & Sv39`, `Processes`, `Traps & calls`, `Files & devices`, `Timeline`, `Guided investigations`, `Share`) and Source/Disassembly tabs. | Pane/tab selection changes only; guest position/status does not advance (no new run). Opening guided lesson does not execute guest. | _Not run._ |
-| 1.5a Terminal output focus | Tab to `Serial terminal output` (`#terminal`). With the guest paused and `Guest input` empty, press `r`, `s`, `p`, `,`, `n`. | Focus remains on the output; global shortcuts do **not** trigger Run/Step/Pause/Back/Next; the guest position does not change; nothing is inserted into `Guest input` (the output is inert/non-editable). | _Not run._ |
-| 1.5b Terminal input focus | Tab/click into `Guest input`; type `echo hello` plus `r`, `s`, `p`, `,`, `n` without submitting. | Characters enter the input field as literal text; global shortcuts do **not** trigger Run/Step/Pause/Back/Next while focus is in `#terminalForm`/input. | _Not run._ |
+| 1.5a Terminal output focus | Open Terminal with `Show output`, then tab to `Serial terminal output` (`#terminal`). With the guest paused and `Guest input` empty, press `r`, `s`, `p`, `,`, `n`. | Focus remains on the output; global shortcuts do **not** trigger Run/Step/Pause/Back/Next; the guest position does not change; nothing is inserted into `Guest input` (the output is inert/non-editable). | _Not run._ |
+| 1.5b Terminal input focus | Press `/` from a non-input control or activate `Show output`; tab/click into `Guest input`; type `echo hello` plus `r`, `s`, `p`, `,`, `n`, `/` without submitting. | Characters enter the input field as literal text, including `/`; global shortcuts do **not** trigger Run/Step/Pause/Back/Next while focus is in `#terminalForm`/input. | _Not run._ |
 | 1.6 Transport shortcuts | Move focus to a non-input element (e.g. `Skip to workbench` target/main area), then press `s` (Step), `p` (Pause when running), `r` (Run), `,` (Back), `n` (Next line) as applicable. | Shortcuts invoke corresponding actions only when focus is not in text/input controls. Status/position updates after action. | _Not run._ |
 
 ## 2) 390×844 touch
@@ -41,14 +41,15 @@ Setup: mobile emulation 390×844 (or real touch device), touch primary input.
 
 | Step | Action | Expected observable result | Measured result |
 |---|---|---|---|
-| 2.1 Layout | Load app at 390×844. | Layout stacks (single-column workbench). Transport remains visible/usable (horizontally scrollable row). Inspector/terminal remain reachable. No clipped controls that prevent core tasks. | _Not run._ |
-| 2.2 Touch targets | Tap transport controls, inspector tabs, and welcome buttons. | Buttons/tabs have >=44px touch target (CSS media rule for <=900px). Taps activate intended control without needing precision hover. | _Not run._ |
-| 2.3 Terminal send (paused) | Tap terminal input, enter `echo hello`, tap `Send` while guest is paused/not running. | Toast/status indicates bytes queued at recorded boundary; execution does **not** resume. `queuedLabel` shows queued byte count and "guest is paused; press Run to execute". | _Not run._ |
-| 2.4 Pane switching no advance | Tap Source/Disassembly tabs and inspector tabs. | View switches; guest does not advance. | _Not run._ |
+| 2.1 Layout | Load app at 390×844. | A compact brand/status header and horizontally scrollable transport row remain usable. The pane selector exposes Source, CPU, Inspector, and Terminal; selecting one shows its dedicated mobile pane. No clipped controls prevent core tasks. | _Not run._ |
+| 2.2 Touch targets | Tap transport controls, mobile pane buttons, inspector sections, and welcome buttons. | Buttons have >=44px touch targets. Taps activate intended controls without precision hover. | _Not run._ |
+| 2.3 Terminal send (paused) | Select the mobile `Terminal` pane, tap terminal input, enter `echo hello`, tap `Send` while guest is paused/not running. | Terminal opens in its dedicated pane. Toast/status indicates bytes queued at the recorded boundary; execution does **not** resume. `queuedLabel` shows queued byte count and "guest is paused; press Run to execute". | _Not run._ |
+| 2.4 Pane switching continuity | Record guest position and terminal output, then select Source, CPU, Inspector, and Terminal. Optionally cross the 900px breakpoint and return. | Views switch without guest advance or worker command; position, serial output, and any unsent input draft remain intact. | _Not run._ |
+| 2.5 On-screen keyboard | On a real mobile device, focus Guest input so the OS keyboard opens; also check a short viewport such as 390×600. | The input and Send remain reachable above/with the on-screen keyboard; the page can scroll without horizontal overflow. Browser emulation does not fully model the native keyboard/visual viewport, so record that limitation. | _Not run._ |
 
 ## 3) Zoom
 
-Setup: desktop browser; test 200% browser zoom (and 400% if available).
+Setup: desktop browser; test 200% browser zoom (and 400% if available). CSS zoom/device-scale emulation is a layout stress probe, not actual browser-chrome zoom.
 
 | Step | Action | Expected observable result | Measured result |
 |---|---|---|---|
@@ -120,6 +121,7 @@ Prereq: same build assets present; first online load completed.
 
 - No browser/manual execution was performed for this checklist. All "Measured result" fields are intentionally left unfilled.
 - No screenshots/DOM capture were produced.
+- Automated headless CSS 200% zoom plus 2× device-scale checks are not proof of browser-chrome zoom. Real mobile on-screen-keyboard/visual-viewport behavior likewise needs a device or suitable interactive browser.
 - The environment used for this report cannot prove real touch, real reduced-motion OS setting, or real offline browser behavior; those require interactive browser execution.
 - Service-worker behavior depends on serving over HTTP(S)/localhost and a secure context; file:// URLs are not valid evidence.
 - `Run to shell` and guided actions depend on built `lab/public/assets/*` matching the manifest; if assets are missing/stale, mark Blocked.

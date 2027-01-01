@@ -114,6 +114,7 @@ try {
     await page.locator("#btnPause").click();
     await page.waitForFunction(() => !document.querySelector("#btnRun")?.disabled, null, { timeout: timeoutMs });
   }
+  await page.locator("#detailCpu").click();
   await page.locator('[data-cpu-tab="registers"]').click();
   const cpuLegend = page.locator('#cpuDetail .changed-legend');
   assert.match(await cpuLegend.textContent(), /saved process values remain/,
@@ -124,6 +125,7 @@ try {
   assert.doesNotMatch(await cpuDiff.textContent(), /ctx\.|tf\./,
     "CPU-only comparison must not include saved process state");
   if (process.env.CPU_DIFF_SCREENSHOT) await cpuDiff.screenshot({ path: resolve(process.env.CPU_DIFF_SCREENSHOT) });
+  await page.locator("#detailInspector").click();
   await page.locator('[data-inspector="timeline"]').click();
   await page.waitForFunction(() => document.querySelector("#inspectorBody h3")?.textContent.includes("Shared timeline"), null, { timeout: timeoutMs });
 
@@ -269,6 +271,23 @@ try {
   assert.equal(cancelled.output, beforeCancel.output, "preserved rollback must not change terminal output");
   assert.match(cancelled.status, /seek cancelled.*state preserved/i);
   assert.match(cancelled.toast, /previous stop was preserved/i);
+  // Pane navigation is presentation-only: verify the new responsive selector leaves
+  // the real guest cursor and worker request stream untouched.
+  await page.setViewportSize({ width: 390, height: 844 });
+  const beforePaneSwitch = await page.evaluate(() => ({
+    position: document.querySelector("#positionLabel")?.textContent,
+    requests: window.__seekUiTrace.requests.length,
+  }));
+  for (const pane of ["source", "cpu", "inspector", "terminal"]) {
+    await page.locator(`#mobilePaneSwitcher [data-pane="${pane}"]`).click();
+    assert.equal(await page.locator("#main").getAttribute("data-mobile-pane"), pane);
+  }
+  const afterPaneSwitch = await page.evaluate(() => ({
+    position: document.querySelector("#positionLabel")?.textContent,
+    requests: window.__seekUiTrace.requests.length,
+  }));
+  assert.equal(afterPaneSwitch.position, beforePaneSwitch.position, "mobile pane changes must preserve actual guest position");
+  assert.equal(afterPaneSwitch.requests, beforePaneSwitch.requests, "mobile pane changes must not issue guest worker commands");
   const summary = {
     buildId: manifest.buildId, engineApiVersion: manifest.engineApiVersion,
     sourceRevision: manifest.sourceRevision, workerSourceSha256: sha256(workerSource), workerPublishedSha256: sha256(workerPublished),
@@ -276,7 +295,7 @@ try {
     workerHello: helloEvidence.result,
     nativeBoot: manifest.nativeBoot, nativeFixture: manifest.nativeFixture,
     currentPosition, successfulTarget, successful,
-    beforeCancel, cancelled,
+    beforeCancel, cancelled, beforePaneSwitch, afterPaneSwitch,
     workerErrors: await page.evaluate(() => window.__seekUiTrace.errors),
   };
   console.log("PASS actual workbench seek UI against private normal API-2 guest");
