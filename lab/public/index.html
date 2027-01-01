@@ -17,21 +17,35 @@
       <span class="muted small" id="buildLabel">loading build…</span>
     </div>
     <nav class="transport" aria-label="Execution transport">
-      <button id="btnRun" class="btn primary" title="Run (not while typing in terminal)">Run</button>
-      <button id="btnPause" class="btn" title="Pause">Pause</button>
-      <button id="btnStep" class="btn" title="Step one instruction attempt or interrupt entry">Step</button>
-      <button id="btnBack" class="btn" title="Step backward through history">Back</button>
-      <button id="btnNext" class="btn" title="Next source line or event">Next line</button>
-      <button id="btnReset" class="btn danger" title="Reset to _entry with pristine disk">Reset</button>
-      <button id="btnEntry" class="btn">Boot from entry</button>
-      <button id="btnShell" class="btn primary">Run to shell</button>
+      <button id="btnRun" class="btn primary" title="Run (Space)">Run</button>
+      <button id="btnPause" class="btn" title="Pause (Space)">Pause</button>
+      <button id="btnStep" class="btn" title="Step one instruction attempt or interrupt entry (S)">Step</button>
+      <button id="btnBack" class="btn" title="Step backward through history (B)">Back</button>
+      <button id="btnNext" class="btn" title="Next source line or event (N)">Next line</button>
+      <button id="btnReset" class="btn danger" title="Reset to _entry with pristine disk (R)">Reset</button>
+      <button id="btnEntry" class="btn" title="Boot from entry (E)">Boot from entry</button>
+      <button id="btnShell" class="btn primary" title="Run to shell (G)">Run to shell</button>
     </nav>
     <div class="statusline">
       <span id="statusBadge" class="badge" role="status" aria-live="polite">starting</span>
       <span class="muted small" id="positionLabel">position —</span>
       <button id="btnTheme" class="btn small" aria-label="Toggle dark mode">Dark</button>
+      <button id="btnHelp" class="btn small" aria-label="Keyboard shortcuts help" title="Keyboard shortcuts (?)">?</button>
     </div>
   </header>
+  <section id="shortcutHelp" class="shortcut-help" role="dialog" aria-modal="true" aria-labelledby="shortcutHelpTitle" hidden>
+    <div class="shortcut-card">
+      <button id="btnShortcutClose" class="btn small shortcut-close" aria-label="Close keyboard shortcuts">×</button>
+      <h2 id="shortcutHelpTitle">Keyboard shortcuts</h2>
+      <ul>
+        <li><kbd>Space</kbd> Run / Pause</li><li><kbd>S</kbd> Step</li><li><kbd>B</kbd> Back</li>
+        <li><kbd>N</kbd> Next line</li><li><kbd>R</kbd> Reset</li><li><kbd>E</kbd> Boot from entry</li>
+        <li><kbd>G</kbd> Run to shell</li><li><kbd>T</kbd> Toggle theme</li><li><kbd>/</kbd> Focus terminal</li>
+        <li><kbd>?</kbd> Toggle this help</li><li><kbd>Esc</kbd> Close help</li>
+        <li><kbd>1–8</kbd> Overview, Memory, Processes, Traps, Files, Timeline, Guided, Share</li>
+      </ul>
+    </div>
+  </section>
 
   <main id="main">
     <section id="crashBanner" class="banner error" hidden role="alert">
