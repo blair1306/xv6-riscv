@@ -12,7 +12,8 @@ tasks to Iceman (`opencode-go/iceman-contributor-free`).
 At most one Luna and one Iceman worker may run concurrently, and only for
 independent tasks. Keep the workflow pragmatic for a hobby project: use
 appropriate tests and safeguards without adding ceremony. Review worker results
-and integrate shared changes sequentially. Commit only when authorized; pushing
-requires separate authorization.
+and integrate shared changes sequentially. When the user authorizes it, you may
+delegate integration and commit to a worker; delegate pushing only after the
+user separately authorizes it. State the allowed scope and actions explicitly.
 
 $ARGUMENTS
