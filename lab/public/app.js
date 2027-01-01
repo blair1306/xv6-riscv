@@ -229,6 +229,8 @@ const ui = {
   walkResult: null,
   memoryRenderSeq: 0,
   memoryRequestSeq: 0,
+  trapsRenderSeq: 0,
+  trapsFaultRequestSeq: 0,
   memResult: null,
   memKind: "physical",
   memAddr: "0x80000000",
@@ -932,11 +934,46 @@ function walkRequest(st) {
   return { ...common, root: explicitSatp || (toBN(value) >> 60n) === 8n ? { satp: value, label: "explicit satp" } : { pagetable: value, label: "explicit root PA" } };
 }
 
+function currentObservedUmodeFault(snapshot) {
+  const fault = snapshot?.cpu?.csrs;
+  const stop = snapshot?.cpu?.stop;
+  return snapshot?.events?.events?.find((event) =>
+    event.kind === "trap" && !event.interrupt &&
+    event.after === snapshot?.position?.cycles &&
+    stop?.reason === "trap_filter" &&
+    event.cause === fault?.scause?.raw && event.tval === fault?.stval?.raw &&
+    [12, 13, 15].includes(event.code) && event.fromPriv === 0) || null;
+}
+
+async function inspectObservedFault(snapshot, event, client = ui.client) {
+  const current = snapshot?.cpu?.currentProcess;
+  if (!current || current.index === undefined) throw new Error("No current process is verified for this fault.");
+  const slot = snapshot.processes?.slots?.[current.index];
+  if (!slot?.used || Number(slot.pid) !== current.pid || !slot.pagetable)
+    throw new Error("The current process slot or saved page-table root did not validate.");
+  const context = {
+    kind: "current-observed-fault", eventSeq: event.seq, stopPosition: snapshot.position.cycles,
+    cause: event.cause, stval: event.tval, fromPriv: "U", processIndex: current.index,
+    processPid: Number(slot.pid), savedRoot: slot.pagetable,
+  };
+  const st = {
+    kind: "walk", rootKind: "process", procIndex: current.index, va: event.tval,
+    access: event.code === 12 ? "exec" : (event.code === 15 ? "write" : "read"),
+    priv: "U", faultContext: context,
+  };
+  const result = await client.call("inspect", {
+    kind: "walk", va: st.va, access: st.access, priv: st.priv,
+    rootKind: "process", procIndex: st.procIndex,
+  });
+  context.walkPosition = context.stopPosition;
+  return { st, result };
+}
+
 function switchInspector(tab) {
   ui.inspectorTab = tab;
   setWorkbenchPane("inspector");
   for (const b of $$("[data-inspector]")) b.classList.toggle("active", b.dataset.inspector === tab);
-  renderInspector();
+  return renderInspector();
 }
 
 async function renderInspector() {
@@ -965,6 +1002,31 @@ function renderOverview(body) {
   const cur = cpu.currentProcess;
   const wrap = h("div", {});
   wrap.append(
+    h("h3", { text: "A practical first route" }),
+    h("p", { class: "note", text: "Chapter 4’s live walkthrough follows a real system call through the saved user trapframe; it ends there, not at syscall return. Investigation B (Guided) continues the hello-byte journey. Open Memory to walk a virtual address, or Processes to compare retained scheduler samples. These links only change panes." }),
+    h("div", { class: "field", "aria-label": "Suggested starting points" },
+      h("button", { class: "btn small", text: "Open Course Companion Chapter 4", onclick: () => {
+        setLayoutMode("course", { focus: false });
+        selectCourseChapter(4, { focus: true });
+      } }),
+      h("button", { class: "btn small", text: "Open Memory & Sv39", onclick: async () => {
+        setLayoutMode("explorer", { focus: false });
+        const client = ui.client, worker = ui.client?.worker, generation = ui.client?.generation;
+        await switchInspector("memory");
+        if (ui.layoutMode === "explorer" && ui.inspectorTab === "memory" &&
+            document.querySelector("main")?.dataset.mobilePane === "inspector" &&
+            ui.client === client && ui.client?.worker === worker && ui.client?.generation === generation)
+          $("#inspectorHeading")?.focus({ preventScroll: true });
+      } }),
+      h("button", { class: "btn small", text: "Open Processes", onclick: async () => {
+        setLayoutMode("explorer", { focus: false });
+        const client = ui.client, worker = ui.client?.worker, generation = ui.client?.generation;
+        await switchInspector("processes");
+        if (ui.layoutMode === "explorer" && ui.inspectorTab === "processes" &&
+            document.querySelector("main")?.dataset.mobilePane === "inspector" &&
+            ui.client === client && ui.client?.worker === worker && ui.client?.generation === generation)
+          $("#inspectorHeading")?.focus({ preventScroll: true });
+      } })),
     h("div", { class: "callout label-observed" },
       h("strong", { text: "Observed stop: " }),
       `${stopReasonLabel(cpu.stop?.reason)} at ${cpu.pc} (${cpu.privilege}) · build ${ui.manifest.buildId.slice(0, 16)}`),
@@ -1047,7 +1109,8 @@ async function renderMemory(body) {
     ui.snapshot === renderSnapshot && ui.snapshot?.position?.cycles === renderPosition &&
     ui.inspectorTab === "memory" && ui.layoutMode === "explorer";
   const wrap = h("div", {});
-  wrap.append(h("h3", { text: "Physical memory & Sv39 translation" }));
+  wrap.append(h("h3", { id: "inspectorHeading", tabindex: "-1", text: "Physical memory & Sv39 translation" }));
+  wrap.append(h("p", { class: "note", text: "Choose a page-table root, virtual address, access, and effective privilege, then Walk. A process’s saved root is not necessarily the currently active satp root. Use Current PC or SP as a starting address; a walk is inspection, not execution." }));
   const walkNote = h("p", { class: "note label-readonly" }); walkNote.append(glossaryFragment("The Sv39 walk below is a read-only software walk; it is not an observed hardware translation and never sets A/D bits. Observed page faults appear in the timeline with scause/stval evidence.")); wrap.append(walkNote);
   const rootSel = h("select", {},
     h("option", { value: "active", text: "active satp", selected: (ui.walk?.rootKind || "active") === "active" ? true : undefined }),
@@ -1082,35 +1145,16 @@ async function renderMemory(body) {
       await renderMemory(body);
     } catch (e) { if (stillOwned() && requestSeq === ui.memoryRequestSeq) toast(`Walk failed: ${e.message}`, 5000); }
   }});
-  const fault = ui.snapshot?.cpu?.csrs;
-  const stop = ui.snapshot?.cpu?.stop;
-  const faultEvent = ui.snapshot?.events?.events?.find((event) =>
-    event.kind === "trap" && !event.interrupt &&
-    event.after === ui.snapshot?.position?.cycles &&
-    stop?.reason === "trap_filter" &&
-    event.cause === fault?.scause?.raw && event.tval === fault?.stval?.raw &&
-    [12, 13, 15].includes(event.code) && event.fromPriv === 0);
-  if (stop?.reason === "trap_filter" && faultEvent && ui.snapshot?.cpu?.currentProcess?.index !== undefined) {
+  const faultEvent = currentObservedUmodeFault(ui.snapshot);
+  if (faultEvent && ui.snapshot?.cpu?.currentProcess?.index !== undefined) {
     const faultBtn = h("button", { class: "btn small", text: "Walk this observed U-mode fault", onclick: async () => {
       const requestSeq = ++ui.memoryRequestSeq;
-      const context = {
-        kind: "current-observed-fault", eventSeq: faultEvent.seq, stopPosition: ui.snapshot.position.cycles,
-        cause: faultEvent.cause, stval: faultEvent.tval, fromPriv: "U",
-        processIndex: ui.snapshot.cpu.currentProcess.index,
-      };
-      const slot = ui.snapshot.processes?.slots?.[context.processIndex];
-      if (!slot?.used || Number(slot.pid) !== ui.snapshot.cpu.currentProcess.pid || !slot.pagetable) return;
-      context.processPid = Number(slot.pid);
-      context.savedRoot = slot.pagetable;
-      const st = { kind: "walk", rootKind: "process", procIndex: context.processIndex,
-        va: context.stval, access: faultEvent.code === 12 ? "exec" : (faultEvent.code === 15 ? "write" : "read"),
-        priv: "U", faultContext: context };
+      const snapshot = ui.snapshot;
       try {
-        const res = await ui.client.call("inspect", { kind: "walk", va: st.va, access: st.access, priv: st.priv, rootKind: "process", procIndex: st.procIndex });
+        const { st, result } = await inspectObservedFault(snapshot, faultEvent);
         if (!stillOwned() || requestSeq !== ui.memoryRequestSeq) return;
-        context.walkPosition = context.stopPosition;
         ui.walk = st;
-        ui.walkResult = res;
+        ui.walkResult = result;
         await renderMemory(body);
       } catch (e) { if (stillOwned() && requestSeq === ui.memoryRequestSeq) toast(`Fault walk failed: ${e.message}`, 5000); }
     }});
@@ -1342,7 +1386,8 @@ function schedulerLaneChart() {
 function renderProcesses(body) {
   const procs = ui.snapshot.processes;
   const wrap = h("div", {});
-  wrap.append(h("h3", { text: "Scheduler lanes · observed sample stops" }));
+  wrap.append(h("h3", { id: "inspectorHeading", tabindex: "-1", text: "Scheduler lanes · observed sample stops" }));
+  wrap.append(h("p", { class: "note", text: "Use the sample picker to compare observed stops across time. A sleeping process has a wait-channel address; that address is not a measured wakeup cause. Expand a process below for its saved kernel context and user trapframe." }));
   wrap.append(schedulerLaneChart());
   wrap.append(h("p", { class: "note label-interpretation", text: "Debugger chain tracing is not enabled here. The D lesson can install function breakpoints; these lanes remain passive sample-stop observations only." }));
   wrap.append(h("h3", { text: "Process table, contexts, and trapframes" }));
@@ -1466,9 +1511,40 @@ function renderByteJourney() {
 }
 
 async function renderTraps(body) {
+  const renderToken = ++ui.trapsRenderSeq;
+  const renderSnapshot = ui.snapshot;
   const wrap = h("div", {});
   wrap.append(h("h3", { text: "Traps and system calls" }));
+  wrap.append(h("p", { class: "note", text: "ECALL rows are observed user/kernel call boundaries, not a scripted transcript. Select a call’s PC and arguments, then compare the same process across later stops; blocking and return are only established when the recording contains that evidence." }));
   const trapNote = h("p", { class: "note label-observed" }); trapNote.append(glossaryFragment("Exceptions and interrupts are separated by scause bit 63; user and kernel entries are separated by recorded privilege before/after trap. ECALL events retain the trapping instruction even though it does not retire.")); wrap.append(trapNote);
+  const faultEvent = currentObservedUmodeFault(renderSnapshot);
+  if (faultEvent) wrap.append(h("button", { class: "btn small", text: "Open matching fault walk in Memory", onclick: async () => {
+    const snapshot = renderSnapshot;
+    const client = ui.client;
+    const worker = client?.worker;
+    const generation = client?.generation;
+    const position = snapshot?.position?.cycles;
+    const requestToken = ++ui.trapsFaultRequestSeq;
+    const stillOwnsTraps = () => requestToken === ui.trapsFaultRequestSeq &&
+      renderToken === ui.trapsRenderSeq && ui.layoutMode === "explorer" &&
+      ui.inspectorTab === "traps" && ui.snapshot === snapshot &&
+      document.querySelector("main")?.dataset.mobilePane === "inspector" &&
+      ui.snapshot?.position?.cycles === position && ui.client === client &&
+      ui.client?.worker === worker && ui.client?.generation === generation;
+    try {
+      if (!stillOwnsTraps()) return;
+      const { st, result } = await inspectObservedFault(snapshot, faultEvent, client);
+      if (!stillOwnsTraps()) return;
+      ui.walk = st;
+      ui.walkResult = result;
+      await switchInspector("memory");
+      if (requestToken === ui.trapsFaultRequestSeq && ui.layoutMode === "explorer" &&
+          ui.inspectorTab === "memory" && document.querySelector("main")?.dataset.mobilePane === "inspector" &&
+          ui.snapshot === snapshot &&
+          ui.client === client && ui.client?.worker === worker && ui.client?.generation === generation)
+        $("#inspectorHeading")?.focus({ preventScroll: true });
+    } catch (e) { if (stillOwnsTraps()) toast(`Fault walk unavailable: ${e.message}`, 5000); }
+  } }));
   if (ui.byteJourney) wrap.append(renderByteJourney());
   const causeIn = h("input", { type: "text", placeholder: "cause (8, 13, 15, any)", value: ui.trapCause || "8", style: "width:180px" });
   const privSel = h("select", {}, h("option", { value: "1", text: "from U" }), h("option", { value: "2", text: "from S" }), h("option", { value: "15", text: "any" }));
@@ -1502,6 +1578,7 @@ async function renderFilesDevices(body) {
   const dev = ui.devResult.snapshot;
   const wrap = h("div", {});
   wrap.append(h("h3", { text: "Filesystem, descriptors, and devices" }));
+  wrap.append(h("p", { class: "note", text: "Begin with the current process’s descriptor chain to identify a file, pipe, or device. Inspect a disk block only after checking its range and distinguish cached, logged, and durable views; saving or booting a disk branch is an explicit state-changing action." }));
   wrap.append(h("p", { class: "note label-observed", text: "Filesystem structure is decoded from the live disposable fs.img and live kernel structures. Cached, logged, and durable bytes are shown separately; a console write does not imply a file data block write." }));
   if (fs.superblock) {
     wrap.append(h("h4", { text: "Superblock (disk block 1)" }));
@@ -1592,6 +1669,7 @@ async function renderTimeline(body) {
   const cpInfo = await ui.client.call("inspect", { kind: "checkpoints" });
   const wrap = h("div", {});
   wrap.append(h("h3", { text: "Shared timeline, history, and checkpoints" }));
+  wrap.append(h("p", { class: "note", text: "The strip and table show recorded events at trace positions. Choosing before/after or seeking restores a position; it does not merely open evidence. Confirm branch explicitly before continuing from history, because that abandons the recorded future." }));
   wrap.append(h("p", { class: "note label-observed", text: "Events carry ordered sequence numbers, before/after execution positions, and evidence. Browsing history is read-only; continuing with new input requires explicit branch confirmation." }));
   wrap.append(kvBlock({
     retainedEvents: `${evRes.retainedRange.firstSeq || "none"} .. ${evRes.retainedRange.lastSeq || "none"} (dropped before ${evRes.retainedRange.droppedBefore})`,
