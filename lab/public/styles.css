@@ -170,6 +170,18 @@ html[data-theme="light"] .terminal { background: #10151c; color: #ecf2f8; }
 .shortcut-card li { display: flex; align-items: center; gap: 9px; }
 .shortcut-card kbd { min-width: 42px; padding: 3px 7px; border: 1px solid var(--line); border-radius: 5px; background: var(--panel-2); text-align: center; font: 600 .85em var(--mono); }
 .shortcut-close { position: absolute; top: 12px; right: 12px; }
+
+.command-palette-overlay { position: fixed; inset: 0; z-index: 130; display: flex; justify-content: center; align-items: flex-start; overflow: auto; padding: clamp(12px, 8vh, 72px) 12px 12px; background: rgba(8, 13, 20, .68); }
+.command-palette-card { display: flex; flex-direction: column; width: min(620px, 100%); max-height: min(680px, calc(100dvh - 24px)); min-height: 0; padding: 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); color: var(--ink); box-shadow: 0 16px 56px rgba(0,0,0,.35); }
+.command-palette-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.command-palette-header h2 { margin: 0; font-size: 1.1rem; }
+.command-palette-input { width: 100%; min-height: 42px; padding: 8px 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+.command-palette-results { display: flex; flex-direction: column; gap: 3px; min-height: 80px; max-height: min(56dvh, 440px); margin-top: 10px; overflow-y: auto; overscroll-behavior: contain; }
+.command-palette-option { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 42px; padding: 8px 10px; border: 1px solid transparent; border-radius: 7px; cursor: pointer; }
+.command-palette-option[aria-selected="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--panel)); }
+.command-palette-option-label { min-width: 0; overflow-wrap: anywhere; font-weight: 600; }
+.command-palette-option-meta { flex: 0 0 auto; color: var(--muted); font-size: .78rem; }
+.command-palette-empty { margin: 12px 2px 2px; color: var(--muted); }
 @media (max-width: 520px) { .shortcut-card ul { grid-template-columns: 1fr; } .shortcut-help { padding: 12px; } }
 .gloss { position: relative; z-index: 0; text-decoration: underline dotted; text-underline-offset: 3px; cursor: help; }
 .gloss-tip { position: absolute; z-index: 110; left: 0; top: calc(100% + 7px); display: block; width: max-content; max-width: min(280px, calc(100vw - 32px)); padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--ink); box-shadow: 0 6px 20px rgba(0,0,0,.25); font: 500 .8rem/1.35 var(--sans); text-decoration: none; opacity: 0; visibility: hidden; pointer-events: none; }
