@@ -115,6 +115,25 @@ main { height: auto; flex: 1; min-height: 0; padding: 10px 12px; max-width: 1800
 }
 .code-line { display: grid; grid-template-columns: 3.5em 1fr; gap: 8px; white-space: pre; }
 .code-line.disasm { grid-template-columns: minmax(11ch, auto) 1fr; }
+.syntax-comment { color: var(--syntax-comment, #54745a); font-style: italic; }
+.syntax-keyword { color: var(--syntax-keyword, #8a3fa0); font-weight: 650; }
+.syntax-type { color: var(--syntax-type, #176b8c); }
+.syntax-string { color: var(--syntax-string, #a04b20); }
+.syntax-number { color: var(--syntax-number, #825b00); }
+.syntax-preprocessor { color: var(--syntax-preprocessor, #8a3fa0); font-weight: 600; }
+.syntax-mnemonic { color: var(--syntax-mnemonic, #155f9b); font-weight: 650; }
+.syntax-register { color: var(--syntax-register, #824aa0); }
+.syntax-target { color: var(--syntax-target, #08734e); }
+.syntax-directive { color: var(--syntax-mnemonic, #155f9b); font-weight: 600; }
+[data-theme="dark"] .syntax-comment { color: #91b394; }
+[data-theme="dark"] .syntax-keyword, [data-theme="dark"] .syntax-preprocessor { color: #d4a2ef; }
+[data-theme="dark"] .syntax-type { color: #83c9e5; }
+[data-theme="dark"] .syntax-string { color: #efaa7b; }
+[data-theme="dark"] .syntax-number { color: #e5c377; }
+[data-theme="dark"] .syntax-mnemonic { color: #8fcaff; }
+[data-theme="dark"] .syntax-register { color: #d5a4eb; }
+[data-theme="dark"] .syntax-target { color: #83d5ac; }
+[data-theme="dark"] .syntax-directive { color: #8fcaff; }
 .code-line .ln { color: var(--muted); text-align: right; user-select: none; }
 .code-line.current { background: var(--highlight); }
 .code-line.selected-source { box-shadow: inset 3px 0 var(--accent); }

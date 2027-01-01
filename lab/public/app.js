@@ -1,6 +1,7 @@
 import { TerminalText } from "./terminal.js";
 import { LESSONS } from "./lessons.js";
 import { COURSE_EDITION, BOOK_CHAPTERS, OFFICIAL_LABS, COURSE_WALKTHROUGHS } from "./course.js";
+import { tokenizeCWindow, tokenizeDisasm, appendTokens } from "./syntax.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -796,13 +797,19 @@ function renderSourceAndDisasm(cpu, keepSelection = true) {
     const currentLine = cur?.line?.line;
     const start = Math.max(1, (selectedLine || 1) - 160);
     const end = Math.min(lines.length, (selectedLine || 1) + 160);
+    const isCSource = /\.(?:c|h)$/i.test(selectedFile);
+    const sourceTokens = isCSource
+      ? tokenizeCWindow(lines, start - 1, end - 1)
+      : lines.slice(start - 1, end).map((text) => [{ kind: "", text }]);
     for (let i = start; i <= end; i++) {
+      const code = document.createElement("span");
+      appendTokens(code, sourceTokens[i - start]);
       const lineNode = h("div", {
         class: "code-line selectable" + (i === currentLine && currentFile ? " current" : "") + (i === selectedLine ? " selected-source" : ""),
         "data-source-line": String(i),
         onclick: () => selectSourceLine(selectedFile, i),
         title: "Click to highlight corresponding instructions without moving the execution cursor",
-      }, h("span", { class: "ln", text: i }), h("span", { text: lines[i - 1] ?? "" }));
+      }, h("span", { class: "ln", text: i }), code);
       frag.append(lineNode);
     }
     sourceView.replaceChildren(frag);
@@ -840,7 +847,7 @@ function renderSourceAndDisasm(cpu, keepSelection = true) {
           ui.sourceSelection = k;
           renderSourceAndDisasm(ui.snapshot.cpu, false);
         },
-      }, h("span", { class: "ln", text: hx(k) }), h("span", { text: `${entry[0].padEnd(10)} ${entry[1]}` }));
+      }, h("span", { class: "ln", text: hx(k) }), (() => { const code = document.createElement("span"); const raw = `${entry[0].padEnd(10)} ${entry[1]}`; appendTokens(code, tokenizeDisasm(raw)); return code; })());
       frag.append(line);
     }
     disasmView.replaceChildren(frag);
