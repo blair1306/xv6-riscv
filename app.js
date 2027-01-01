@@ -3522,6 +3522,121 @@ function toggleShortcutHelp(force) {
   else $("#btnHelp").focus();
 }
 
+let commandPalettePreviousFocus = null;
+let commandPaletteVisibleCommands = [];
+let commandPaletteActiveIndex = 0;
+const INSPECTOR_COMMANDS = [
+  ["overview", "Overview"], ["memory", "Memory & Sv39"], ["processes", "Processes"],
+  ["traps", "Traps & calls"], ["files", "Files & devices"], ["timeline", "Timeline"],
+  ["guided", "Guided investigations"], ["recipe", "Share"]
+];
+const COMMAND_PALETTE_COMMANDS = [
+  { id: "run", label: "Run", category: "Transport", shortcut: "Space", run: () => doRun() },
+  { id: "pause", label: "Pause", category: "Transport", shortcut: "Space", run: () => doPause() },
+  { id: "step", label: "Step", category: "Transport", shortcut: "S", run: () => doStep() },
+  { id: "back", label: "Back", category: "Transport", shortcut: "B", run: () => doBack() },
+  { id: "next-line", label: "Next line", category: "Transport", shortcut: "N", run: () => doNext() },
+  { id: "reset", label: "Reset", category: "Transport", shortcut: "R", run: () => doResetFromUI(false) },
+  { id: "boot-entry", label: "Boot from entry", category: "Transport", shortcut: "E", run: () => doBootEntry() },
+  { id: "run-shell", label: "Run to shell", category: "Transport", shortcut: "G", run: () => doRunToShell() },
+  ...INSPECTOR_COMMANDS.map(([id, label], i) => ({ id: `inspector-${id}`, label: `Inspector: ${label}`, category: "Navigation", shortcut: String(i + 1), run: () => switchInspector(id) })),
+  { id: "source-view", label: "Source", category: "Navigation", run: () => $("#tabSource").click() },
+  { id: "disassembly-view", label: "Disassembly", category: "Navigation", run: () => $("#tabDisasm").click() },
+  ...LESSONS.map((lesson) => ({ id: `lesson-${lesson.id.toLowerCase()}`, label: `Lesson ${lesson.id}`, category: "Lessons", run: () => { ui.lessonId = lesson.id; switchInspector("guided"); } })),
+  { id: "toggle-theme", label: "Toggle theme", category: "Appearance & help", shortcut: "T", run: () => toggleTheme() },
+  { id: "keyboard-help", label: "Keyboard shortcuts help", category: "Appearance & help", shortcut: "?", run: () => { toggleShortcutHelp(true); return "preserve-focus"; } },
+  { id: "close-palette", label: "Close palette", category: "Appearance & help", shortcut: "Esc", run: () => closeCommandPalette() }
+];
+function isPaletteSubsequence(needle, haystack) {
+  let at = 0;
+  for (const ch of haystack) if (ch === needle[at]) at++;
+  return at === needle.length;
+}
+function paletteMatches(command, query) {
+  const words = `${command.label} ${command.category} ${command.shortcut || ""}`.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  return query.trim().toLowerCase().split(/\s+/).filter(Boolean).every((token) => words.some((word) => word.includes(token) || isPaletteSubsequence(token, word)));
+}
+function renderCommandPaletteResults(preferredId = null) {
+  const list = $("#commandPaletteResults");
+  const query = $("#commandPaletteInput").value;
+  commandPaletteVisibleCommands = COMMAND_PALETTE_COMMANDS.filter((command) => paletteMatches(command, query));
+  const preservedIndex = preferredId ? commandPaletteVisibleCommands.findIndex((command) => command.id === preferredId) : -1;
+  commandPaletteActiveIndex = preservedIndex >= 0 ? preservedIndex : Math.min(commandPaletteActiveIndex, Math.max(0, commandPaletteVisibleCommands.length - 1));
+  list.replaceChildren();
+  commandPaletteVisibleCommands.forEach((command, index) => {
+    const option = h("div", { id: `command-option-${command.id}`, class: "command-palette-option", role: "option", "aria-selected": String(index === commandPaletteActiveIndex), dataset: { commandId: command.id } },
+      h("span", { class: "command-palette-option-label", text: command.label }),
+      h("span", { class: "command-palette-option-meta", text: command.shortcut ? `${command.category} · ${command.shortcut}` : command.category }));
+    option.addEventListener("click", () => activatePaletteCommand(index));
+    list.append(option);
+  });
+  const empty = $("#commandPaletteEmpty");
+  empty.hidden = commandPaletteVisibleCommands.length !== 0;
+  const active = commandPaletteVisibleCommands[commandPaletteActiveIndex];
+  for (const owner of [$("#commandPaletteInput"), list]) {
+    if (active) owner.setAttribute("aria-activedescendant", `command-option-${active.id}`);
+    else owner.removeAttribute("aria-activedescendant");
+  }
+}
+function setCommandPaletteActive(index) {
+  if (!commandPaletteVisibleCommands.length) return;
+  commandPaletteActiveIndex = (index + commandPaletteVisibleCommands.length) % commandPaletteVisibleCommands.length;
+  renderCommandPaletteResults(commandPaletteVisibleCommands[commandPaletteActiveIndex].id);
+  const active = $("#command-option-" + commandPaletteVisibleCommands[commandPaletteActiveIndex].id);
+  active?.scrollIntoView({ block: "nearest" });
+}
+function activatePaletteCommand(index = commandPaletteActiveIndex) {
+  const command = commandPaletteVisibleCommands[index];
+  if (!command) return;
+  const preserveFocus = command.run() === "preserve-focus";
+  if (!$("#commandPalette").hidden) closeCommandPalette(!preserveFocus);
+}
+function openCommandPalette() {
+  const dialog = $("#commandPalette");
+  if (!dialog.hidden) return;
+  commandPalettePreviousFocus = document.activeElement;
+  dialog.hidden = false;
+  const input = $("#commandPaletteInput");
+  input.value = "";
+  input.setAttribute("aria-expanded", "true");
+  commandPaletteActiveIndex = 0;
+  renderCommandPaletteResults();
+  input.focus();
+}
+function closeCommandPalette(restoreFocus = true) {
+  const dialog = $("#commandPalette");
+  if (dialog.hidden) return;
+  dialog.hidden = true;
+  $("#commandPaletteInput").setAttribute("aria-expanded", "false");
+  const restore = commandPalettePreviousFocus;
+  commandPalettePreviousFocus = null;
+  if (restoreFocus && restore?.isConnected) restore.focus();
+}
+function handleCommandPaletteKeydown(ev) {
+  const dialog = $("#commandPalette");
+  if (dialog.hidden) return false;
+  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === "k") { ev.preventDefault(); return true; }
+  if (ev.key === "Escape") { ev.preventDefault(); closeCommandPalette(); return true; }
+  const input = $("#commandPaletteInput");
+  const list = $("#commandPaletteResults");
+  const close = $("#commandPaletteClose");
+  if (ev.key === "Tab") {
+    const cycle = [input, list, close];
+    const at = cycle.indexOf(document.activeElement);
+    const next = (at + (ev.shiftKey ? cycle.length - 1 : 1)) % cycle.length;
+    ev.preventDefault(); cycle[next].focus(); return true;
+  }
+  if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+    ev.preventDefault();
+    const delta = ev.key === "ArrowDown" ? 1 : -1;
+    setCommandPaletteActive(commandPaletteActiveIndex + delta); return true;
+  }
+  if (ev.key === "Enter" && (document.activeElement === input || document.activeElement === list)) {
+    ev.preventDefault(); activatePaletteCommand(); return true;
+  }
+  return true;
+}
+
 function setupEvents() {
   $("#btnWelcomeClose").addEventListener("click", hideWelcomeCard);
   for (const id of ["btnRun", "btnShell", "btnEntry", "btnFollow", "btnWelcomeShell", "btnWelcomeEntry"]) {
@@ -3554,6 +3669,9 @@ function setupEvents() {
   $("#btnHelp").addEventListener("click", () => toggleShortcutHelp());
   $("#btnShortcutClose").addEventListener("click", () => toggleShortcutHelp(false));
   $("#shortcutHelp").addEventListener("click", (ev) => { if (ev.target === ev.currentTarget) toggleShortcutHelp(false); });
+  $("#commandPaletteInput").addEventListener("input", () => { commandPaletteActiveIndex = 0; renderCommandPaletteResults(); });
+  $("#commandPaletteClose").addEventListener("click", closeCommandPalette);
+  $("#commandPalette").addEventListener("click", (ev) => { if (ev.target === ev.currentTarget) closeCommandPalette(); });
   // Shortcuts yield to editable controls. While help is open only Escape is active.
   document.addEventListener("keydown", (ev) => {
     const help = $("#shortcutHelp");
@@ -3563,6 +3681,7 @@ function setupEvents() {
       if (ev.key === "Escape") { ev.preventDefault(); closePointerPopover(); }
       return;
     }
+    if (handleCommandPaletteKeydown(ev)) return;
     if (ev.key === "Escape" && t?.closest?.(".gloss")) {
       const term = t.closest(".gloss"); term.setAttribute("data-dismissed", "true"); term.blur(); ev.preventDefault(); return;
     }
@@ -3572,6 +3691,7 @@ function setupEvents() {
     const interactive = ["button", "a", "summary", "select"].includes(tag) || t?.matches?.('[role="button"], [role="tab"]');
     if ((ev.key === " " || ev.key === "Enter") && interactive) return;
     if (["input", "textarea", "select"].includes(tag) || t?.isContentEditable) return;
+    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === "k") { ev.preventDefault(); openCommandPalette(); return; }
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
     const key = ev.key.toLowerCase();
     if (ev.key === " ") { ev.preventDefault(); ui.running ? doPause() : doRun(); }

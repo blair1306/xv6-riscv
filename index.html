@@ -41,6 +41,7 @@
         <li><kbd>Space</kbd> Run / Pause</li><li><kbd>S</kbd> Step</li><li><kbd>B</kbd> Back</li>
         <li><kbd>N</kbd> Next line</li><li><kbd>R</kbd> Reset</li><li><kbd>E</kbd> Boot from entry</li>
         <li><kbd>G</kbd> Run to shell</li><li><kbd>T</kbd> Toggle theme</li><li><kbd>/</kbd> Focus terminal</li>
+        <li><kbd>Ctrl/⌘ K</kbd> Open command palette</li>
         <li><kbd>?</kbd> Toggle this help</li><li><kbd>Esc</kbd> Close help</li>
         <li><kbd>1–8</kbd> Overview, Memory, Processes, Traps, Files, Timeline, Guided, Share</li>
       </ul>
@@ -128,6 +129,18 @@
     </section>
   </main>
 
+  <section id="commandPalette" class="command-palette-overlay" role="dialog" aria-modal="true" aria-labelledby="commandPaletteTitle" hidden>
+    <div class="command-palette-card">
+      <div class="command-palette-header">
+        <h2 id="commandPaletteTitle">Command palette</h2>
+        <button id="commandPaletteClose" class="btn small" type="button" aria-label="Close command palette">×</button>
+      </div>
+      <label class="sr-only" for="commandPaletteInput">Search commands</label>
+      <input id="commandPaletteInput" class="command-palette-input" type="text" autocomplete="off" spellcheck="false" placeholder="Search commands…">
+      <div id="commandPaletteResults" class="command-palette-results" role="listbox" aria-label="Commands" tabindex="0"></div>
+      <p id="commandPaletteEmpty" class="command-palette-empty" role="status" hidden>No commands found.</p>
+    </div>
+  </section>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <script type="module" src="app.js"></script>
 </body>
