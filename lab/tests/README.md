@@ -262,3 +262,17 @@ single-build browser evidence; run twice for the requested repeatability check.
 - `--quick` runs 1 guided rep and skips `replay-full-state`, `browser-experience`, `lazy-alloc-guided`, `machine-correctness` (marked `SKIPPED-QUICK`). `machine-correctness` is `NOT-COVERED` when `gdb-multiarch` is missing; `investigation-a` is `SKIPPED-NOT-YET-LANDED` if absent.
 - PASS rule: exit 0 AND a runner-specific PASS marker in output; reported buildIds must all match manifest buildId (mismatch/no-missing-evidence-as-pass => FAIL). Per-run logs go to `/tmp/opencode/release-check-<ts>/`; the markdown table includes log paths and wall times.
 - The script restores tracked `lab/tests/` evidence files on exit (`git checkout -- lab/tests/`) and never commits/pushes.
+
+## UI layout audit (deterministic geometry + vision self-review)
+
+Run `node lab/tests/ui-layout-checks.mjs` after a build. It captures 24 canonical
+states (entry, shell, disassembly, every inspector tab, lesson B, mobile; light
+and dark) into untracked `lab/tests/shots/`, asserts geometry invariants
+(no horizontal overflow, desktop single-viewport, code-column text-range
+non-intersection, welcome-overlay dismissal after transport actions, resizer
+boundary tracking within 2px, inspector body ≥30% of its column, contained pane
+scrolling, transport visibility, Tab focus ring), and exits nonzero with a
+findings JSON when any check fails. The capturing worker then visually inspects
+every screenshot (overlap, clipping, misalignment, floating overlays, unreadable
+text, dead affordances) and reports findings; geometry and vision layers are
+complementary. Run at every UI integration; findings feed the bug queue.
