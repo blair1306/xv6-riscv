@@ -6,6 +6,9 @@ import { explainInstruction } from "./disasm-explain.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const INSPECTOR_SHORTCUT_ORDER = Object.freeze([
+  "overview", "memory", "processes", "traps", "files", "timeline", "guided", "recipe",
+]);
 
 function h(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -406,7 +409,7 @@ async function refreshSnapshot({ preserveSourceSelection = true, refreshInspecto
   updateCourseObservationStatus();
   renderCpu(snap.cpu);
   renderSourceAndDisasm(snap.cpu);
-  if (ui.inspectorTab === "memory" && ui.walk && refreshInspector) {
+  if ((ui.inspectorTab === "memory" || ui.inspectorTab === "page-tables") && ui.walk && refreshInspector) {
     const context = ui.walk.faultContext;
     const slot = context ? snap.processes?.slots?.[context.processIndex] : null;
     const sameFaultProcess = !context || (slot?.used && Number(slot.pid) === context.processPid &&
@@ -760,6 +763,7 @@ function currentImage() {
 }
 
 function openSource(file, line) {
+  setDetailFocus(false);
   ui.selectedFile = file;
   ui.selectedLine = Number(line);
   ui.sourceMode = "source";
@@ -969,11 +973,114 @@ async function inspectObservedFault(snapshot, event, client = ui.client) {
   return { st, result };
 }
 
-function switchInspector(tab) {
+async function switchInspector(tab, { focusHeading = false } = {}) {
   ui.inspectorTab = tab;
   setWorkbenchPane("inspector");
   for (const b of $$("[data-inspector]")) b.classList.toggle("active", b.dataset.inspector === tab);
-  return renderInspector();
+  const client = ui.client, worker = ui.client?.worker, generation = ui.client?.generation, snapshot = ui.snapshot;
+  await renderInspector();
+  if (focusHeading && ui.inspectorTab === tab && ui.client === client &&
+      ui.client?.worker === worker && ui.client?.generation === generation &&
+      ui.snapshot === snapshot && ui.layoutMode === "explorer")
+    $("#inspectorHeading")?.focus({ preventScroll: true });
+}
+
+function pageTableDisposition(w, level) {
+  if (!level) return w.levels?.length ? "not visited (walk stopped earlier)" : "not visited";
+  if (level.nextTable) return `pointer to next table ${level.nextTable}`;
+  if (level.leaf) {
+    if (w.superpageAlignmentFault || /misaligned superpage/i.test(level.error || "")) return "leaf encoding reached · superpage alignment fault";
+    if (w.permissionFault || /permission|U-mode|S-mode/i.test(level.error || "")) return `leaf reached · permission fault (${level.error})`;
+    if (level.error) return `leaf reached · fault (${level.error})`;
+    if (w.status === "ok") return "leaf · access permitted by read-only interpretation";
+    return "leaf reached · access not established";
+  }
+  return level.error || "invalid/stopped PTE";
+}
+
+function renderPageTablesView(w, wrap) {
+  const va = toBN(w.va);
+  const vpn = [2, 1, 0].map((level) => Number((va >> BigInt(30 - 9 * (2 - level))) & 0x1ffn));
+  const offset = va & 0xfffn;
+  const byLevel = new Map((w.levels || []).map((entry) => [entry.level, entry]));
+  const summary = h("section", { class: `sv39-final ${w.status === "ok" ? "ok" : "fault"}`, "aria-label": "Translation result" });
+  summary.append(
+    h("strong", { text: w.status === "ok" && w.pa ? `${w.va} → ${w.pa}` : `No PA · ${w.note || w.causeName || "translation unavailable"}` }),
+    h("span", { text: `Root ${w.rootPa || "unavailable"} · ${w.mode || "mode unknown"} · ${w.access || "access unknown"} · effective ${w.priv || "privilege unknown"}` }),
+  );
+  wrap.append(summary);
+  wrap.append(h("p", { class: "note label-readonly", text: "Read-only software interpretation of this selected root and VA. It does not establish that hardware used this mapping or that an access occurred." }));
+  const observedFault = ui.walk?.faultContext;
+  if (observedFault) wrap.append(h("p", { class: "callout warn label-observed", text: `Captured U-mode page-fault event ${observedFault.eventSeq} (scause ${observedFault.cause}, stval ${observedFault.stval}) at stop ${observedFault.stopPosition}. The diagram interprets a saved-root read-only walk; it does not replay the event or prove which PTE hardware used.` }));
+  else if (w.status === "fault") wrap.append(h("p", { class: "callout warn label-interpretation", text: "Hypothetical read-only interpretation only: no captured hardware fault is implied by this result." }));
+
+  const diagram = h("section", { class: "pt-diagram", "aria-label": "Page-table walk diagram" });
+  diagram.append(h("h4", { text: "Root → visited PTEs → result" }));
+  if (w.mode === "Sv39") {
+    const fields = h("div", { class: "sv39-bitfield", role: "group", "aria-label": "Sv39 virtual address fields" },
+      ...[
+        ["VPN[2]", "38:30", vpn[0], "vpn2"],
+        ["VPN[1]", "29:21", vpn[1], "vpn1"],
+        ["VPN[0]", "20:12", vpn[2], "vpn0"],
+        ["Offset", "11:0", `0x${offset.toString(16)}`, "offset"],
+      ].map(([name, range, value, cls]) => h("div", { class: `sv39-bit ${cls}`, "data-vpn-level": cls.startsWith("vpn") ? cls.slice(-1) : undefined },
+        h("strong", { text: name }), h("span", { text: `bits ${range}` }), h("code", { text: typeof value === "number" ? `index ${value}` : value }))));
+    diagram.append(fields);
+    const path = h("div", { class: "pt-level-path", "aria-label": "Root to PTE levels" });
+    path.append(h("div", { class: "pt-root", text: `${w.source || "Selected root"} · root PA ${w.rootPa || "unavailable"}` }));
+    for (const levelNo of [2, 1, 0]) {
+      const level = byLevel.get(levelNo);
+      const card = h("article", { class: `pt-level-card vpn${levelNo} ${level ? (level.error ? "fault" : "visited") : "unvisited"}`, "data-level": String(levelNo) });
+      card.append(h("h5", { text: `L${levelNo} · VPN[${levelNo}]` }));
+      card.append(h("p", { class: "pt-index-link", text: `Address field: VPN[${levelNo}] index ${vpn[2 - levelNo]}` }));
+      card.append(level
+        ? h("p", { class: "mono small", text: `PTE location ${level.pteAddr} · PPN ${level.ppn}` })
+        : h("p", { class: "mono small", text: "PTE location — (not visited)" }));
+      card.append(h("strong", { text: pageTableDisposition(w, level) }));
+      path.append(card);
+    }
+    path.append(h("div", { class: `pt-result ${w.status === "ok" ? "visited" : "fault"}`, text: w.status === "ok" && w.pa ? `Final PA ${w.pa}` : `No physical address · ${w.note || "walk did not produce a PA"}` }));
+    diagram.append(path);
+    diagram.append(h("p", { class: "note", text: "Color and field labels connect VPN[2], VPN[1], and VPN[0] to L2, L1, and L0. For an early superpage leaf, remaining lower VPN fields contribute to the page offset; unvisited cards are not invalid PTE observations." }));
+  } else {
+    const identity = w.mode === "Bare" && w.status === "ok" && w.pa
+      ? `Bare identity interpretation: VA ${w.va} → PA ${w.pa}.`
+      : `${w.mode || "Unknown mode"}: ${w.note || "no translation interpretation available."}`;
+    diagram.append(h("p", { class: `callout ${w.status === "ok" ? "ok" : "warn"}`, text: identity }));
+  }
+  wrap.append(diagram);
+  if (w.status === "ok" && w.pa) {
+    const leaf = w.levels?.find((entry) => entry.leaf);
+    if (leaf) {
+      const leafMask = (1n << BigInt(12 + 9 * leaf.level)) - 1n;
+      const computed = hx(((toBN(leaf.ppn) << 12n) & ~leafMask) | (va & leafMask));
+      wrap.append(h("div", { class: "sv39-final", "aria-label": "PTE-derived address check" },
+        h("strong", { text: `PTE-derived PA ${computed}` }),
+        h("span", { text: `Worker interpretation PA ${w.pa}` }),
+        computed === w.pa ? h("span", { class: "badge ok", text: "PTE recomputation agrees" }) : h("strong", { class: "callout error", text: "PTE-derived PA mismatch" })));
+    }
+  }
+  const evidence = h("details", { class: "sv39-raw-details" }, h("summary", { text: `Raw PTE / flags evidence (${(w.levels || []).length} visited entries)` }));
+  const flags = (level) => "VRWXUGAD".split("").map((name) => h("span", { class: `sv39-flag ${level.flags?.[name] ? "set" : "clear"}`, text: `${name} ${level.flags?.[name] ? 1 : 0}` }));
+  for (const level of (w.levels || [])) {
+    evidence.append(h("article", { class: `sv39-pte-card ${level.error ? "invalid" : ""}` },
+      h("strong", { text: `L${level.level} · PTE @ ${level.pteAddr} · ${pageTableDisposition(w, level)}` }),
+      h("code", { class: "sv39-raw", text: level.pte || "unavailable" }),
+      h("div", { class: "sv39-flags" }, ...flags(level)),
+      h("span", { class: "mono", text: `PPN ${level.ppn} · raw flags ${level.rawFlags || "unavailable"}` })));
+  }
+  wrap.append(evidence);
+  wrap.append(h("button", { class: "btn small", text: "Return to Memory & Sv39", onclick: () => switchInspector("memory") }));
+}
+
+if (new URLSearchParams(location.search).has("labUiTest")) {
+  globalThis.__XV6_LAB_UI_TEST__ = {
+    renderPageTables: (walk) => {
+      const container = h("div");
+      renderPageTablesView(walk, container);
+      return container.outerHTML;
+    },
+  };
 }
 
 async function renderInspector() {
@@ -983,7 +1090,7 @@ async function renderInspector() {
   const tab = ui.inspectorTab;
   try {
     if (tab === "overview") renderOverview(body);
-    else if (tab === "memory") await renderMemory(body);
+    else if (tab === "memory" || tab === "page-tables") await renderMemory(body);
     else if (tab === "processes") renderProcesses(body);
     else if (tab === "traps") await renderTraps(body);
     else if (tab === "files") await renderFilesDevices(body);
@@ -1107,11 +1214,19 @@ async function renderMemory(body) {
   const stillOwned = () => renderSeq === ui.memoryRenderSeq && ui.client === renderClient &&
     ui.client?.worker === renderWorker && ui.client?.generation === renderGeneration &&
     ui.snapshot === renderSnapshot && ui.snapshot?.position?.cycles === renderPosition &&
-    ui.inspectorTab === "memory" && ui.layoutMode === "explorer";
+    (ui.inspectorTab === "memory" || ui.inspectorTab === "page-tables") && ui.layoutMode === "explorer";
   const wrap = h("div", {});
-  wrap.append(h("h3", { id: "inspectorHeading", tabindex: "-1", text: "Physical memory & Sv39 translation" }));
-  wrap.append(h("p", { class: "note", text: "Choose a page-table root, virtual address, access, and effective privilege, then Walk. A process’s saved root is not necessarily the currently active satp root. Use Current PC or SP as a starting address; a walk is inspection, not execution." }));
-  const walkNote = h("p", { class: "note label-readonly" }); walkNote.append(glossaryFragment("The Sv39 walk below is a read-only software walk; it is not an observed hardware translation and never sets A/D bits. Observed page faults appear in the timeline with scause/stval evidence.")); wrap.append(walkNote);
+  const pageTables = ui.inspectorTab === "page-tables";
+  wrap.append(h("h3", { id: "inspectorHeading", tabindex: "-1", text: pageTables ? "Page tables · read-only translation walk" : "Physical memory & Sv39 translation" }));
+  if (pageTables) wrap.append(h("p", { class: "callout label-readonly", text: "Dedicated page-table view. This is a software interpretation of the selected root and VA, not proof of a hardware translation; viewing it does not run or reset the guest." }));
+  wrap.append(h("p", { class: "note", text: pageTables
+    ? "Select root, VA, access, and effective privilege; Walk updates this view without advancing the guest."
+    : "Choose a page-table root, virtual address, access, and effective privilege, then Walk. A process’s saved root is not necessarily the currently active satp root. Use Current PC or SP as a starting address; a walk is inspection, not execution." }));
+  if (!pageTables) {
+    const walkNote = h("p", { class: "note label-readonly" });
+    walkNote.append(glossaryFragment("The Sv39 walk below is a read-only software walk; it is not an observed hardware translation and never sets A/D bits. Observed page faults appear in the timeline with scause/stval evidence."));
+    wrap.append(walkNote);
+  }
   const rootSel = h("select", {},
     h("option", { value: "active", text: "active satp", selected: (ui.walk?.rootKind || "active") === "active" ? true : undefined }),
     h("option", { value: "kernel", text: "kernel_pagetable", selected: ui.walk?.rootKind === "kernel" ? true : undefined }),
@@ -1169,6 +1284,16 @@ async function renderMemory(body) {
   walkControls.push(h("label", { text: "access:" }), accessSel, h("label", { text: "effective privilege:" }), privSel, walkBtn);
   wrap.append(h("div", { class: "field" }, ...walkControls));
 
+  if (pageTables) {
+    if (ui.walkResult?.walk) renderPageTablesView(ui.walkResult.walk, wrap);
+    else {
+      wrap.append(h("p", { class: "note", text: "Set the root, VA, access, and privilege above, then Walk to render the page-table diagram. No guest execution is required." }));
+      wrap.append(h("button", { class: "btn small", text: "Return to Memory & Sv39", onclick: () => switchInspector("memory") }));
+    }
+    if (stillOwned()) body.replaceChildren(wrap);
+    return;
+  }
+
   if (ui.walkResult?.walk) {
     const w = ui.walkResult.walk;
     if (ui.walk?.faultContext) {
@@ -1182,6 +1307,7 @@ async function renderMemory(body) {
     summary.append(h("strong", { text: w.status === "ok" ? `${w.va} → ${w.pa}` : `No translation: ${w.note || w.causeName || "walk failed"}` }),
       h("span", { text: `Root: ${w.source} (${w.rootPa}) · ${w.mode} · ${w.access} · effective ${w.priv}` }));
     wrap.append(summary);
+    wrap.append(h("button", { class: "btn primary small", text: "Open dedicated Page tables visualization", onclick: () => switchInspector("page-tables", { focusHeading: true }) }));
     wrap.append(h("div", { class: "callout " + (w.status === "ok" ? "ok" : "warn") },
       h("strong", { text: `Read-only walk: ${w.status.toUpperCase()} ` }),
       `${w.mode} · root ${w.rootPa} · va ${w.va} · access ${w.access} · effective priv ${w.priv}`,
@@ -1206,12 +1332,23 @@ async function renderMemory(body) {
     wrap.append(rawDetails);
     const va = toBN(w.va), vpnParts = [Number((va >> 30n) & 0x1ffn), Number((va >> 21n) & 0x1ffn), Number((va >> 12n) & 0x1ffn)], offset = va & 0xfffn;
     const bitPart = (name, range, value, cls) => h("div", { class: `sv39-bit ${cls}` }, h("strong", { text: name }), h("span", { text: `bits ${range}` }), h("code", { text: value }));
+    const isSv39 = w.mode === "Sv39";
+    const walkedByLevel = new Map((w.levels || []).map((level) => [level.level, level]));
+    const pathSteps = isSv39
+      ? [2, 1, 0].map((level) => {
+          const entry = walkedByLevel.get(level);
+          const state = entry?.leaf ? "leaf · permissions checked" : entry?.nextTable ? "pointer to next table" :
+            entry ? (entry.error || "stopped here") : (w.levels?.length ? "not visited" : "not started");
+          return h("span", { class: `sv39-step ${entry ? (entry.leaf ? "lit" : (entry.nextTable ? "lit" : "dead")) : ""}`, text: `L${level} · VPN[${level}] ${entry ? `index ${entry.vpnIndex} · ${state}` : state}` });
+        }).concat(h("span", { class: `sv39-step ${w.status === "ok" ? "lit" : ""}`, text: w.status === "ok" ? `PA ${w.pa}` : "physical address unavailable" }))
+      : [h("span", { class: "sv39-step lit", text: w.mode === "Bare" ? "Bare: VA is used as PA" : `${w.mode}: no Sv39 levels traversed` })];
     wrap.append(h("section", { class: "sv39-walk-visual", "aria-label": "Sv39 translation walk" },
-      h("h4", { text: "Virtual address fields" }),
-      h("div", { class: "sv39-bitfield", role: "img", "aria-label": `VPN 2 ${vpnParts[0]}, VPN 1 ${vpnParts[1]}, VPN 0 ${vpnParts[2]}, offset ${offset}` },
-        bitPart("VPN[2]", "38:30", `0x${vpnParts[0].toString(16)}`, "vpn2"), bitPart("VPN[1]", "29:21", `0x${vpnParts[1].toString(16)}`, "vpn1"), bitPart("VPN[0]", "20:12", `0x${vpnParts[2].toString(16)}`, "vpn0"), bitPart("Offset", "11:0", `0x${offset.toString(16)}`, "offset")),
-      h("div", { class: "sv39-path", "aria-label": "Walk path" }, ...["L2 index", "L1 index", "L0 index", "physical address"].map((label, i) => h("span", { class: `sv39-step ${w.levels?.[i]?.pte ? "lit" : (w.status !== "ok" && i === (w.levels?.length || 0) ? "dead" : "")}`, text: `${i + 1} · ${label}` })))));
-    if (w.status === "fault") wrap.append(h("p", { class: "callout error label-interpretation", text: w.levels?.length ? `${w.levels.at(-1).error || w.note} — this read-only walk stops here; a hardware access would fault.` : `Interpretation: ${w.note || "walk did not reach a page-table entry"}.` }));
+      h("h4", { text: isSv39 ? "Virtual address fields" : "Address interpretation" }),
+      isSv39 ? h("div", { class: "sv39-bitfield", role: "img", "aria-label": `VPN 2 ${vpnParts[0]}, VPN 1 ${vpnParts[1]}, VPN 0 ${vpnParts[2]}, offset ${offset}` },
+        bitPart("VPN[2]", "38:30", `0x${vpnParts[0].toString(16)}`, "vpn2"), bitPart("VPN[1]", "29:21", `0x${vpnParts[1].toString(16)}`, "vpn1"), bitPart("VPN[0]", "20:12", `0x${vpnParts[2].toString(16)}`, "vpn0"), bitPart("Offset", "11:0", `0x${offset.toString(16)}`, "offset")) : h("p", { class: "note", text: `VA ${w.va} · ${w.note || "address interpretation unavailable"}` }),
+      h("div", { class: "sv39-path", "aria-label": "Root to PTE path" }, ...pathSteps)));
+    wrap.append(h("p", { class: "note", text: "Level fields follow the actual visited root → PTE path. A leaf may terminate early (superpage); later VPN fields are then part of the page offset. Missing rows were not visited, not observed invalid." }));
+    if (w.status === "fault") wrap.append(h("p", { class: "callout error label-interpretation", text: w.levels?.length ? `${w.levels.at(-1).error || w.note} — this read-only interpretation stops here; it is not an observed hardware outcome.` : `Hypothetical interpretation: ${w.note || "walk did not reach a page-table entry"}; no hardware outcome is asserted.` }));
     const gridHost = h("div", { class: "sv39-levels" });
     for (const level of (w.levels || [])) {
       const idx = Number(level.vpnIndex), tablePa = toBN(level.pteAddr) - BigInt(idx * 8), start = Math.max(0, idx - 8), count = Math.min(17, 512 - start);
@@ -1247,8 +1384,14 @@ async function renderMemory(body) {
     }
     if (gridHost.childNodes.length) wrap.append(gridHost);
     if (w.status === "ok" && w.pa) {
-      const leaf = w.levels?.find((l) => l.leaf), computed = leaf ? hx((toBN(leaf.ppn) << 12n) | offset) : w.pa;
-      wrap.append(h("div", { class: "sv39-final" }, h("strong", { text: `Computed PA ${computed}` }), h("span", { text: `Worker PA ${w.pa}` }), computed !== w.pa ? h("strong", { class: "callout error", text: "MISMATCH: PTE-derived PA disagrees with worker result" }) : h("span", { class: "badge ok", text: "PTE recomputation agrees" })));
+      const leaf = w.levels?.find((l) => l.leaf);
+      if (leaf) {
+        const leafMask = (1n << BigInt(12 + 9 * leaf.level)) - 1n;
+        const computed = hx(((toBN(leaf.ppn) << 12n) & ~leafMask) | (va & leafMask));
+        wrap.append(h("div", { class: "sv39-final" }, h("strong", { text: `Computed PA ${computed}` }), h("span", { text: `Worker PA ${w.pa}` }), computed !== w.pa ? h("strong", { class: "callout error", text: "MISMATCH: PTE-derived PA disagrees with worker result" }) : h("span", { class: "badge ok", text: "PTE recomputation agrees" })));
+      } else {
+        wrap.append(h("p", { class: "note", text: `No leaf PTE was traversed; PA ${w.pa} is shown as the walk result without PTE recomputation.` }));
+      }
     }
     if (w.status === "ok" && w.pa) {
       wrap.append(kvBlock({ pa: w.pa, physicalPage: w.physicalPage, offset: w.offset, leafLevel: w.leafLevel, cause: w.cause, aBit: w.aBit, dBit: w.dBit, adUpdate: w.adBehavior?.note }));
@@ -2203,11 +2346,13 @@ function setupMobilePaneSwitcher() {
   const breakpoint = window.matchMedia("(max-width: 900px)");
   breakpoint.addEventListener?.("change", (event) => {
     const active = document.activeElement;
-    const focusedControl = active?.closest?.(".detail-mode-tabs, #terminalToggle, #mobilePaneSwitcher [data-pane]") ? active : lastPaneFocus;
+    const focusedControl = active?.closest?.(".detail-mode-tabs, #detailFocus, #terminalToggle, #mobilePaneSwitcher [data-pane]") ? active : lastPaneFocus;
     const selected = document.querySelector("main").dataset.mobilePane;
     $(".terminal-panel").dataset.mobileSelected = String(event.matches && selected === "terminal");
     if (event.matches && selected === "terminal") setTerminalExpanded(true);
-    if (event.matches && focusedControl?.closest?.(".detail-mode-tabs")) {
+    if (event.matches && focusedControl?.id === "detailFocus") {
+      $(`#mobilePaneSwitcher [data-pane="${selected}"]`)?.focus({ preventScroll: true });
+    } else if (event.matches && focusedControl?.closest?.(".detail-mode-tabs")) {
       $(`#mobilePaneSwitcher [data-pane="${document.querySelector("main").dataset.detailMode}"]`)?.focus({ preventScroll: true });
     } else if (event.matches && focusedControl?.id === "terminalToggle") {
       setWorkbenchPane("terminal", { expandTerminal: true });
@@ -2219,6 +2364,21 @@ function setupMobilePaneSwitcher() {
       next?.focus({ preventScroll: true });
     }
   });
+}
+
+function setupDetailFocus() {
+  const button = $("#detailFocus");
+  button.addEventListener("click", () => {
+    setDetailFocus(document.querySelector("main").dataset.detailFocus !== "true");
+  });
+}
+
+function setDetailFocus(expanded) {
+  const main = $("#main");
+  const button = $("#detailFocus");
+  main.dataset.detailFocus = String(expanded);
+  button.setAttribute("aria-pressed", String(expanded));
+  button.textContent = expanded ? "Restore split view" : "Expand details";
 }
 
 // ------------------------------------------------------------------ guided investigations
@@ -4708,9 +4868,9 @@ function setupEvents() {
     else if (key === "t") { ev.preventDefault(); toggleTheme(); }
     else if (ev.key === "?") { ev.preventDefault(); toggleShortcutHelp(); }
     else if (/^[1-8]$/.test(ev.key)) {
-      const tabs = $$('[data-inspector]');
-      const tab = tabs[Number(ev.key) - 1];
-      if (tab) { ev.preventDefault(); switchInspector(tab.dataset.inspector); }
+      const tabName = INSPECTOR_SHORTCUT_ORDER[Number(ev.key) - 1];
+      const tab = tabName && $(`[data-inspector="${tabName}"]`);
+      if (tab) { ev.preventDefault(); switchInspector(tabName); }
     }
   });
 }
@@ -4773,6 +4933,7 @@ async function init() {
   setTransportReady(false);
   initTheme();
   setupMobilePaneSwitcher();
+  setupDetailFocus();
   setupEvents();
   setupTerminal();
   ui.memoryRenderSeq++;
