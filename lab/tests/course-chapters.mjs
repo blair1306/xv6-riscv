@@ -54,14 +54,17 @@ try {
      const beforeNavigation=await page.evaluate(()=>window.__workerCalls);
      await page.locator("#courseChapters .chapter-link").nth(chapter).click();
      assert.equal(await page.locator("#courseLesson .course-map-node").count() > 0, true, `chapter ${chapter} needs its evidence path presentation`);
-     assert.match(await page.locator("#courseLesson .course-progress").innerText(), new RegExp(`0 of ${steps.length} observed · ${steps.length} remaining`), `chapter ${chapter} starts with exact unobserved progress`);
+      assert.match(await page.locator("#courseLesson .course-progress").innerText(), new RegExp(`0 of ${steps.length} checked · ${steps.length} not checked`), `chapter ${chapter} starts with exact unchecked progress`);
      assert.match(await page.locator("#courseLesson").innerText(), /Reading goal:/);
      assert.match(await page.locator("#courseLesson").innerText(), /Official assignment links|Reading and official assignment links only/);
      assert.equal(await page.locator("#courseLesson .course-map-node[aria-current=step]").count(), 0, `chapter ${chapter} selection is not a current step before Begin`);
-     await page.getByRole("button",{name:"Begin at question 1"}).click();
-     assert.equal(await page.locator("#courseLesson .course-map-node[aria-current=step]").count(), 1, `chapter ${chapter} marks exactly one active question`);
-     assert.equal(await page.evaluate(() => document.activeElement.matches("#courseLesson .course-step h2")), true, `chapter ${chapter} Begin focuses the visible question`);
-     assert.equal(await page.locator("#courseLesson .course-action-controls button").count(), 1, `${chapter}/${steps[0]} offers its one existing live action`);
+      await page.getByRole("button",{name:"Begin at question 1"}).click();
+      assert.equal(await page.locator("#courseLesson .course-map-node[aria-current=step]").count(), 1, `chapter ${chapter} marks exactly one active question`);
+      assert.equal(await page.evaluate(() => document.activeElement.matches("#courseLesson .course-step h2")), true, `chapter ${chapter} Begin focuses the visible question`);
+      assert.equal(await page.locator("#courseLesson .course-action-controls button").count(), 1, `${chapter}/${steps[0]} offers its one existing live action`);
+      assert.doesNotMatch(await page.locator("#courseLesson").innerText(), /\b(?:predicate|bounded action|verified progress|fixture verification)\b/i, `${chapter} does not expose developer-only check wording`);
+      assert.match(await page.locator("#courseLesson .course-action").innerText(), /(?:run|submit|stop|continue|read|inspect|boot|check|queue)/i, `${chapter} names the action xv6 will take`);
+      assert.match(await page.locator("#courseLesson .course-interpretation").innerText(), /^How to read this/i, `${chapter} distinguishes the explanation from recorded results`);
     assert.equal(await page.evaluate(()=>window.__workerCalls),beforeNavigation,`chapter ${chapter} navigation/selection must not call worker`);
     for (let index=0; index<steps.length; index++) {
       const step=steps[index];
@@ -79,33 +82,49 @@ try {
       await page.locator("#courseLesson .course-action-controls button").click();
       await page.waitForFunction(()=>{const b=document.querySelector("#courseLesson .course-action-controls button");return !b||!b.disabled;},null,{timeout});
       let lessonText=await page.locator("#courseLesson").innerText();
+      assert.doesNotMatch(lessonText, /\b(?:predicate|bounded action|verified progress|fixture verification|B1|B2|B3a|B3b)\b/i, `${chapter}/${step} keeps internal check wording out of the visible Course result`);
       if (!lessonText.includes("xv6 is paused here")) {
         await page.locator("details.course-raw summary").click().catch(()=>{});
         lessonText=await page.locator("#courseLesson").innerText();
         console.error(lessonText.slice(-5000), "TOAST:", await page.locator("#toast").innerText());
         throw new Error(`chapter ${chapter} ${step} predicate unmet`);
       }
-       const obs=await page.locator(".course-observation").innerText();
-       const observedCount=await page.locator("#courseLesson .course-map-node.observed").count();
-       assert.match(await page.locator("#courseLesson .course-progress").innerText(), new RegExp(`${observedCount} of ${steps.length} observed · ${steps.length-observedCount} remaining`), `chapter ${chapter} progress must match its recorded predicates`);
-       assert(observedCount>=1,`chapter ${chapter} must expose at least the just-verified predicate`);
+      const obs=await page.locator(".course-observation").innerText();
+      const observedCount=await page.locator("#courseLesson .course-map-node.observed").count();
+      assert.match(await page.locator("#courseLesson .course-progress").innerText(), new RegExp(`${observedCount} of ${steps.length} checked · ${steps.length-observedCount} not checked`), `chapter ${chapter} progress must match its recorded checks`);
+      assert(observedCount>=1,`chapter ${chapter} must expose at least the just-checked question`);
        assert.equal(await page.locator("#courseLesson .course-action-controls button").count(), 0, "verified question presents no duplicate action");
        assert.equal(await page.locator("#courseLesson .course-evidence-values").count(), 1, "verified result includes compact labeled real values");
        const evidenceChecks = {
          A6: /init: starting sh|shell prompt|observed.*open/i,
          B1: /echo child PID \d+.*shell PID \d+/i,
          B2: /a7=0x10.*a0=0x1.*a2=0x5.*hello/i,
-         C1: /U-mode store fault.*invalid PTE/i,
-         C2: /vmfault.*returned.*retried.*store retired/i,
+          C1: /prior page-table entry was invalid.*read-only lookup did not change the mapping/i,
+          C2: /handled the fault.*valid mapping.*same process.*same instruction address/i,
          F51: /UART_RX event.*byte 10.*uartintr/i,
          F52: /consoleintr.*a0=0xa \(10\)/i,
          F61: /locked 0→1→1.*ticks/i,
          F62: /locked=0.*ticks=/i,
          D1: /echo hello \| wc.*pipe.*blocking/i,
          E1: /real nonempty redo-log transactions.*completed/i,
-         E2: /before\/after transaction branches.*cat note prints hello/i,
+          E2: /paired disk copies differed as expected.*before-commit.*after-commit.*cat note.*printed hello/i,
        }[step];
-       if (evidenceChecks) assert.match(obs, evidenceChecks, `${chapter}/${step} must retain its chapter-specific live values`);
+      if (evidenceChecks) assert.match(obs, evidenceChecks, `${chapter}/${step} must retain its chapter-specific live values`);
+      const howChecks = {
+          A6: /real UART shell prompt.*recorded open, fork, and exec/i,
+          B1: /submitted.*stopped at echo.s entry.*compared the observed child PID/i,
+          B2: /just before the write system call.*registers for the buffer address and length.*read those bytes/i,
+          C1: /saved native-QEMU fault.*this kernel and disk.*live store fault.*prior PTE/i,
+          C2: /continued through .*vmfault.*same process and PC/i,
+          F51: /queued a fresh newline.*UART receive event.*interrupt cause.*uartintr/i,
+          F52: /from that UART handler.*a0.*argument.*consoleintr/i,
+          F61: /three .*clockintr.*code locations identified from this build.s source and disassembly.*samples, not a continuous trace/i,
+          F62: /return from .*release.*earlier held sample.*does not claim what happened between/i,
+          D1: /real pipeline.*events actually captured/i,
+          E1: /completed nonempty log transactions.*header-commit.*home-install.*header-clear/i,
+          E2: /rebooted real disk branches.*before and after commit.*read back/i,
+      }[step];
+      if (howChecks) assert.match(obs, howChecks, `${chapter}/${step} must explain how its displayed values were collected`);
        const renderedChecks = {
          A6: /UART prompt bytes[\s\S]*2420/i,
          B1: /Echo process[\s\S]*PID \d+[\s\S]*Shell process[\s\S]*PID \d+/i,
