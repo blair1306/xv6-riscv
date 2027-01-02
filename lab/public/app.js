@@ -760,6 +760,7 @@ function currentImage() {
 }
 
 function openSource(file, line) {
+  setDetailFocus(false);
   ui.selectedFile = file;
   ui.selectedLine = Number(line);
   ui.sourceMode = "source";
@@ -2203,11 +2204,13 @@ function setupMobilePaneSwitcher() {
   const breakpoint = window.matchMedia("(max-width: 900px)");
   breakpoint.addEventListener?.("change", (event) => {
     const active = document.activeElement;
-    const focusedControl = active?.closest?.(".detail-mode-tabs, #terminalToggle, #mobilePaneSwitcher [data-pane]") ? active : lastPaneFocus;
+    const focusedControl = active?.closest?.(".detail-mode-tabs, #detailFocus, #terminalToggle, #mobilePaneSwitcher [data-pane]") ? active : lastPaneFocus;
     const selected = document.querySelector("main").dataset.mobilePane;
     $(".terminal-panel").dataset.mobileSelected = String(event.matches && selected === "terminal");
     if (event.matches && selected === "terminal") setTerminalExpanded(true);
-    if (event.matches && focusedControl?.closest?.(".detail-mode-tabs")) {
+    if (event.matches && focusedControl?.id === "detailFocus") {
+      $(`#mobilePaneSwitcher [data-pane="${selected}"]`)?.focus({ preventScroll: true });
+    } else if (event.matches && focusedControl?.closest?.(".detail-mode-tabs")) {
       $(`#mobilePaneSwitcher [data-pane="${document.querySelector("main").dataset.detailMode}"]`)?.focus({ preventScroll: true });
     } else if (event.matches && focusedControl?.id === "terminalToggle") {
       setWorkbenchPane("terminal", { expandTerminal: true });
@@ -2219,6 +2222,21 @@ function setupMobilePaneSwitcher() {
       next?.focus({ preventScroll: true });
     }
   });
+}
+
+function setupDetailFocus() {
+  const button = $("#detailFocus");
+  button.addEventListener("click", () => {
+    setDetailFocus(document.querySelector("main").dataset.detailFocus !== "true");
+  });
+}
+
+function setDetailFocus(expanded) {
+  const main = $("#main");
+  const button = $("#detailFocus");
+  main.dataset.detailFocus = String(expanded);
+  button.setAttribute("aria-pressed", String(expanded));
+  button.textContent = expanded ? "Restore split view" : "Expand details";
 }
 
 // ------------------------------------------------------------------ guided investigations
@@ -4773,6 +4791,7 @@ async function init() {
   setTransportReady(false);
   initTheme();
   setupMobilePaneSwitcher();
+  setupDetailFocus();
   setupEvents();
   setupTerminal();
   ui.memoryRenderSeq++;
