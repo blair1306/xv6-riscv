@@ -1021,24 +1021,73 @@ function renderPageTablesView(w, wrap) {
   else if (w.status === "fault") wrap.append(h("p", { class: "callout warn label-interpretation", text: "Hypothetical read-only interpretation only: no captured hardware fault is implied by this result." }));
 
   const diagram = h("section", { class: "pt-diagram", "aria-label": "Page-table walk diagram" });
-  diagram.append(h("h4", { text: "Virtual-address field → selected level → terminal result" }));
+  diagram.append(h("h4", { text: "Virtual-address field → selected level → terminal result" }),
+    h("p", { class: "note", text: "Reference: official MIT xv6 RISC-V online book, Fig. 3.2, “RISC-V address translation details”." },
+      h("a", { href: "https://mit-pdos.github.io/xv6-riscv-book/mem.html#fig:riscv_pagetable", target: "_blank", rel: "noopener noreferrer", text: "Open the official figure" })));
   if (w.mode === "Sv39") {
+    const explanation = h("div", { class: "pt-selection-note", "aria-live": "polite" },
+      h("p", { text: "Choose a VPN field to inspect its level. This local selection does not inspect or change the guest." }));
+    let fieldButtons = [];
+    const updateSelection = (levelNo, button) => {
+      fieldButtons.forEach((el) => el.setAttribute("aria-pressed", String(el === button)));
+      diagram.querySelectorAll(".pt-level-card").forEach((el) => el.classList.toggle("picked", Number(el.dataset.level) === levelNo));
+      const level = byLevel.get(levelNo);
+      explanation.replaceChildren();
+      explanation.append(h("strong", { text: `VPN[${levelNo}] · index ${vpn[2 - levelNo]}` }));
+      if (!level) {
+        explanation.append(h("p", { text: `L${levelNo} was not visited. No PTE address, entry, flags, or availability is inferred.` }));
+        return;
+      }
+      const prev = byLevel.get(levelNo + 1);
+      const tableBase = levelNo === 2 ? (w.rootPa ? toBN(w.rootPa) : null) : (prev?.nextTable ? toBN(prev.nextTable) : null);
+      const byteOffset = BigInt(vpn[2 - levelNo]) * 8n;
+      const calculated = tableBase === null ? null : tableBase + byteOffset;
+      const observed = level.pteAddr ? toBN(level.pteAddr) : null;
+      if (tableBase === null || observed === null) {
+        explanation.append(h("p", { text: `PTE address calculation unavailable: ${tableBase === null ? "the selected table base is not evidenced" : "the PTE address recorded by this software walk is unavailable"}${observed === null ? "" : `; recorded PTE address ${hx(observed)}`}.` }));
+      } else {
+        explanation.append(h("p", { class: "mono", text: `Table physical base ${hx(tableBase)} + (${vpn[2 - levelNo]} × 8 bytes = ${hx(byteOffset)}) = ${hx(calculated)}${calculated === observed ? " · matches PTE address recorded by this software walk" : ` · MISMATCH: walk recorded ${hx(observed)}`}` }));
+      }
+      explanation.append(h("p", { class: "mono", text: `Entry recorded by software walk: ${level.pte || "raw PTE unavailable"} · PPN ${level.ppn || "unavailable"}` }));
+      const f = level.flags || {};
+      const names = { V: "valid", R: "read", W: "write", X: "execute", U: "user", G: "global", A: "accessed", D: "dirty" };
+      explanation.append(h("p", { text: `Decoded flags: ${Object.entries(names).map(([bit, name]) => `${name} ${typeof f[bit] === "boolean" ? (f[bit] ? "set" : "clear") : "unavailable"}`).join(" · ")}` }));
+      if (level.leaf) {
+        const offsetBits = 12 + 9 * levelNo;
+        const offsetMask = (1n << BigInt(offsetBits)) - 1n;
+        const leafBase = level.ppn ? (toBN(level.ppn) << 12n) & ~offsetMask : null;
+        const actualOffset = va & offsetMask;
+        const computedPa = leafBase === null ? null : leafBase + actualOffset;
+        const walkSucceeded = w.status === "ok" && !level.error && !!w.pa;
+        const addressResult = !walkSucceeded
+          ? `No translation: software walk status ${w.status || "unavailable"}${level.error || w.note ? ` (${level.error || w.note})` : ""}.`
+          : computedPa === null
+            ? "Resulting PA unavailable: leaf PPN is unavailable."
+            : computedPa === toBN(w.pa)
+              ? `Result: ${hx(leafBase)} + ${offsetBits}-bit offset ${hx(actualOffset)} (VA bits ${offsetBits - 1}:0) = ${hx(computedPa)}; agrees with software-walk PA ${w.pa}.`
+              : `Result mismatch: computed ${hx(computedPa)} does not agree with software-walk PA ${w.pa}.`;
+        explanation.append(h("p", { class: "mono", text: `Leaf PA parts: ${walkSucceeded ? `PPN-derived base ${leafBase === null ? "unavailable" : hx(leafBase)}` : "no translated PA established"}; ${addressResult}` }));
+      } else if (level.nextTable) explanation.append(h("p", { class: "mono", text: `Non-leaf next table base: ${level.nextTable}.` }));
+      const terminal = (w.levels || []).find((entry) => entry.leaf || entry.error)?.level ?? (w.levels || []).at(-1)?.level ?? null;
+      explanation.append(h("p", { text: levelNo === terminal ? "Role: true terminal/fault level." : "Role: selected level; not the walk terminal/fault level." }));
+    };
     const fields = h("div", { class: "sv39-bitfield", role: "group", "aria-label": "Sv39 virtual address fields" },
       ...[
         ["VPN[2]", "38:30", vpn[0], "vpn2"],
         ["VPN[1]", "29:21", vpn[1], "vpn1"],
         ["VPN[0]", "20:12", vpn[2], "vpn0"],
         ["Offset", "11:0", `0x${offset.toString(16)}`, "offset"],
-      ].map(([name, range, value, cls]) => h("div", { class: `sv39-bit ${cls}`, "data-vpn-level": cls.startsWith("vpn") ? cls.slice(-1) : undefined },
+      ].map(([name, range, value, cls]) => h(cls.startsWith("vpn") ? "button" : "div", { class: `sv39-bit ${cls}`, type: cls.startsWith("vpn") ? "button" : undefined, "aria-pressed": cls.startsWith("vpn") ? "false" : undefined, "data-vpn-level": cls.startsWith("vpn") ? cls.slice(-1) : undefined, onclick: cls.startsWith("vpn") ? (event) => updateSelection(Number(cls.slice(-1)), event.currentTarget) : undefined },
         h("strong", { text: name }), h("span", { text: `bits ${range}` }), h("code", { text: typeof value === "number" ? `index ${value}` : value }))));
+    fieldButtons = [...fields.querySelectorAll("button")];
     diagram.append(fields);
     const path = h("div", { class: "pt-level-path", "aria-label": "Root to PTE levels" });
     path.append(h("div", { class: "pt-root", text: `${w.source || "Selected root"} · root PA ${w.rootPa || "unavailable"}` }));
-    const terminalLevel = (w.levels || []).find((entry) => entry.leaf || entry.error)?.level ?? (w.levels || []).at(-1)?.level;
+    const terminalLevel = (w.levels || []).find((entry) => entry.leaf || entry.error)?.level ?? (w.levels || []).at(-1)?.level ?? null;
     for (const levelNo of [2, 1, 0]) {
       const level = byLevel.get(levelNo);
-      const selected = level?.level === terminalLevel;
-      const card = h("article", { class: `pt-level-card vpn${levelNo} ${level ? (level.error ? "fault" : "visited") : "unvisited"}${selected ? " selected-entry" : ""}`, "data-level": String(levelNo), "data-vpn-index": String(vpn[2 - levelNo]), "aria-current": selected ? "step" : undefined });
+      const selected = levelNo === terminalLevel;
+      const card = h("article", { class: `pt-level-card vpn${levelNo} ${level ? (level.error ? "fault" : "visited") : "unvisited"}${selected ? " terminal-entry" : ""}`, "data-level": String(levelNo), "data-vpn-index": String(vpn[2 - levelNo]), "aria-label": `Level ${levelNo}${selected ? ", terminal or fault level" : ""}` });
       card.append(h("h5", { text: `L${levelNo} · VPN[${levelNo}]` }));
       card.append(h("p", { class: "pt-index-link", text: `Address field: VPN[${levelNo}] index ${vpn[2 - levelNo]}` }));
       card.append(level
@@ -1047,6 +1096,7 @@ function renderPageTablesView(w, wrap) {
       card.append(h("strong", { text: pageTableDisposition(w, level) }));
       path.append(card);
     }
+    diagram.append(explanation);
     path.append(h("div", { class: `pt-result ${w.status === "ok" ? "visited" : "fault"}`, text: w.status === "ok" && w.pa ? `Final PA ${w.pa}` : `No physical address · ${w.note || "walk did not produce a PA"}` }));
     diagram.append(path);
     diagram.append(h("p", { class: "note", text: "Color and field labels connect VPN[2], VPN[1], and VPN[0] to L2, L1, and L0. For an early superpage leaf, remaining lower VPN fields contribute to the page offset; unvisited cards are not invalid PTE observations." }));
@@ -1095,6 +1145,11 @@ if (new URLSearchParams(location.search).has("labUiTest")) {
       const container = h("div");
       renderPageTablesView(walk, container);
       return container.outerHTML;
+    },
+    renderPageTablesNode: (walk) => {
+      const container = h("div");
+      renderPageTablesView(walk, container);
+      return container;
     },
   };
 }

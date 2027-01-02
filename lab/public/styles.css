@@ -343,6 +343,9 @@ html.no-motion * { scroll-behavior: auto !important; }
 .sv39-walk-visual, .sv39-levels { min-width: 0; }
 .sv39-bitfield { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; margin: 6px 0; }
 .sv39-bit { display: grid; gap: 2px; padding: 6px; border: 1px solid var(--line); border-radius: 7px; min-width: 0; }
+.sv39-bit[data-vpn-level] { color: inherit; text-align: left; cursor: pointer; font: inherit; }
+.sv39-bit[data-vpn-level]:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
+.sv39-bit.picked { outline: 3px solid var(--ink); outline-offset: 1px; }
 .sv39-bit strong, .sv39-bit code { font-family: var(--mono); overflow-wrap: anywhere; }
 .sv39-bit span { color: var(--muted); font-size: .72rem; }
 .sv39-bit.vpn2 { background: color-mix(in srgb, var(--accent) 14%, var(--panel)); }
@@ -366,8 +369,9 @@ html.no-motion * { scroll-behavior: auto !important; }
 .pt-root, .pt-result, .pt-level-card { min-width: 0; padding: 8px; border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere; }
 .pt-root { background: var(--code); font: 600 .78rem var(--mono); }
 .pt-level-card { display: grid; gap: 4px; border-left-width: 5px; }
-.pt-level-card.selected-entry { border-width:2px; border-left-width:5px; border-color:var(--ink); box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 26%,transparent); }
-.pt-level-card.selected-entry::after { content:"Selected terminal entry"; justify-self:start; padding:.1rem .35rem; border:1px solid currentColor; border-radius:4px; font-size:.67rem; font-weight:750; }
+.pt-level-card.terminal-entry { border-style:double; border-width:3px; }
+.pt-level-card.picked { outline:3px solid var(--ink); outline-offset:2px; }
+.pt-level-card.terminal-entry::after { content:"Walk terminal / fault"; justify-self:start; padding:.1rem .35rem; border:1px solid currentColor; border-radius:4px; font-size:.67rem; font-weight:750; }
 .pt-level-card h5, .pt-level-card p { margin: 0; }
 .pt-level-card h5, .pt-level-card .pt-index-link { font-family: var(--mono); }
 .pt-level-card.vpn2 { border-left-color: var(--accent); }

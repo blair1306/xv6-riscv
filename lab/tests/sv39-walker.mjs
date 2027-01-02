@@ -59,6 +59,7 @@ try {
   const fixtureViews = await page.evaluate(() => {
     const render = window.__XV6_LAB_UI_TEST__.renderPageTables;
     const bare = render({ mode: "Bare", status: "ok", va: "0x1023", pa: "0x1023", rootPa: "0x0", source: "fixture", access: "read", priv: "U", levels: [] });
+    const renderNode = window.__XV6_LAB_UI_TEST__.renderPageTablesNode;
     const va = 0x123456789n, ppn = 0x400n, mask = (1n << 21n) - 1n;
     const pa = ((ppn << 12n) & ~mask) | (va & mask);
     const superpage = render({
@@ -75,12 +76,28 @@ try {
     const states = (html) => {
       const root = document.createElement("div"); root.innerHTML = html;
       return {
-        selected: root.querySelector(".selected-entry")?.dataset.level || null,
+        selected: root.querySelector(".terminal-entry")?.dataset.level || null,
         unvisited: [...root.querySelectorAll(".pt-level-card.unvisited")].map(el => el.dataset.level),
         heading: root.querySelector(".pt-diagram h4")?.textContent,
       };
     };
-    return { bare, superpage, permissionFault, states: { bare: states(bare), superpage: states(superpage), permissionFault: states(permissionFault) }, expectedPa: `0x${pa.toString(16)}` };
+    const superNode = renderNode({
+      mode: "Sv39", status: "ok", va: `0x${va.toString(16)}`, pa: `0x${pa.toString(16)}`, rootPa: "0x1000", source: "fixture", access: "read", priv: "U",
+      levels: [
+        { level: 2, pteAddr: "0x1000", pte: "0x401", ppn: "0x1", nextTable: "0x1000", flags: { V: true } },
+        { level: 1, pteAddr: "0x18d0", pte: "0x100007", ppn: "0x400", leaf: true, flags: { V: true, R: true, U: true, A: true } },
+      ],
+    });
+    const pick = superNode.querySelector('[data-vpn-level="1"]');
+    pick.click();
+    const selectedEvidence = { detail: superNode.querySelector(".pt-selection-note").innerText, pressed: pick.getAttribute("aria-pressed"), focusable: pick.tagName === "BUTTON" };
+    const faultNode = renderNode({
+      mode: "Sv39", status: "fault", va: "0x20", rootPa: "0x1000", access: "write", priv: "U", permissionFault: true, note: "permission fault",
+      levels: [{ level: 0, pteAddr: "0x2010", pte: "0x4053", ppn: "0x10", leaf: true, error: "permission fault for write", flags: { V: true, R: true } }],
+    });
+    faultNode.querySelector('[data-vpn-level="0"]').click();
+    const faultSelection = faultNode.querySelector(".pt-selection-note").innerText;
+    return { bare, superpage, permissionFault, states: { bare: states(bare), superpage: states(superpage), permissionFault: states(permissionFault) }, expectedPa: `0x${pa.toString(16)}`, selectedEvidence, faultSelection };
   });
   assert.match(fixtureViews.bare, /Bare identity interpretation: VA 0x1023 → PA 0x1023/);
   assert.match(fixtureViews.bare, /No Sv39 VPN levels are traversed/);
@@ -94,6 +111,12 @@ try {
   assert.match(fixtureViews.permissionFault, /leaf reached · permission fault/);
   assert.equal(fixtureViews.states.permissionFault.selected, "0", "faulting terminal entry is selected");
   assert.doesNotMatch(fixtureViews.permissionFault, /leaf · access permitted/);
+  assert.match(fixtureViews.selectedEvidence.detail, /0x1000 \+ \(282 × 8 bytes = 0x8d0\) = 0x18d0 · matches PTE address recorded by this software walk/);
+  assert.match(fixtureViews.selectedEvidence.detail, /Result: 0x400000 \+ 21-bit offset 0x56789 .* = 0x456789; agrees with software-walk PA/);
+  assert.match(fixtureViews.selectedEvidence.detail, /write unavailable/);
+  assert.equal(fixtureViews.selectedEvidence.pressed, "true");
+  assert.equal(fixtureViews.selectedEvidence.focusable, true);
+  assert.match(fixtureViews.faultSelection, /No translation: software walk status fault/);
   await page.locator("#btnShell").click();
   await page.waitForFunction(() => /\$ $/.test(document.querySelector("#terminal")?.textContent || ""));
   for (const [key, expected] of [["3", "processes"], ["8", "recipe"]]) {
@@ -187,13 +210,30 @@ try {
   assert.match(dedicated.result, new RegExp(checks.walk.walk.pa));
   assert.match(dedicated.fields, /VPN\[2\].*VPN\[1\].*VPN\[0\].*Offset/s);
   assert.match(dedicated.path, /pointer to next table|leaf · access permitted/);
-  assert.equal(await page.locator(".pt-level-card.selected-entry").count(), 1, "exactly one terminal level is visibly selected");
+  assert.equal(await page.locator(".pt-level-card.terminal-entry").count(), 1, "exactly one terminal level is visibly marked");
   assert.equal(await page.locator(".pt-diagram").count(), 1, "dedicated view must render its own diagram");
   assert.equal(await page.locator("#inspectorBody h3", { hasText: "Raw memory read" }).count(), 0, "dedicated view excludes unrelated raw memory controls");
   assert.equal(await page.evaluate(() => document.activeElement?.id), "inspectorHeading", "handoff focuses destination heading");
   assert.equal(dedicated.runDisabled, handoffState.runDisabled, "opening Page tables must not change run state");
   assert.equal(dedicated.position, handoffState.position, "opening Page tables must not advance guest position");
   assert.equal(dedicated.guestCommands, handoffState.guestCommands, "opening Page tables sends no run/seek/reset command");
+  const beforePick = await page.evaluate(() => ({
+    commands: window.__sv39Workers.at(-1).__sv39Commands.length,
+    position: document.querySelector("#positionLabel")?.textContent,
+  }));
+  const field = page.getByRole("button", { name: /VPN\[1\]/ });
+  await field.focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await field.getAttribute("aria-pressed"), "true", "keyboard selection exposes pressed state and keeps focus");
+  assert.equal(await page.evaluate(() => document.activeElement?.dataset.vpnLevel), "1");
+  const detail = await page.locator(".pt-selection-note").innerText();
+  assert.match(detail, /table physical base.*× 8 bytes.*matches PTE address recorded by this software walk/i);
+  assert.match(detail, /read .*set|read .*clear/i);
+  const afterPick = await page.evaluate(() => ({
+    commands: window.__sv39Workers.at(-1).__sv39Commands.length,
+    position: document.querySelector("#positionLabel")?.textContent,
+  }));
+  assert.deepEqual(afterPick, beforePick, "field selection is local: no worker message or position change");
   assert.equal(await page.locator('[data-inspector="page-tables"]').getAttribute("aria-pressed"), await page.locator('[data-inspector="memory"]').getAttribute("aria-pressed"));
   await page.setViewportSize({ width: 390, height: 844 });
   const dedicatedMobile = await page.evaluate(() => ({
@@ -203,6 +243,18 @@ try {
   }));
   assert.equal(dedicatedMobile.pageWidth, 390, `dedicated Page tables overflows at mobile: ${JSON.stringify(dedicatedMobile)}`);
   assert(dedicatedMobile.diagram > 0, "dedicated diagram should remain rendered on mobile");
+  const mobileField = page.getByRole("button", { name: /VPN\[0\]/ });
+  await mobileField.click();
+  assert.equal(await mobileField.getAttribute("aria-pressed"), "true");
+  await page.locator("#btnTheme").click();
+  const darkMobile = await page.evaluate(() => ({
+    width: document.documentElement.scrollWidth,
+    background: getComputedStyle(document.querySelector(".pt-diagram")).backgroundColor,
+    detail: document.querySelector(".pt-selection-note")?.innerText || "",
+  }));
+  assert.equal(darkMobile.width, 390, "dark page-table view fits mobile width");
+  assert.match(darkMobile.detail, /12-bit offset/);
+  await page.locator("#btnTheme").click();
   if (screenshotDir) {
     await mkdir(screenshotDir, { recursive: true });
     await page.screenshot({ path: resolve(screenshotDir, "page-tables-mobile.png"), fullPage: true });
