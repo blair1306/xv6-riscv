@@ -36,6 +36,11 @@ try {
         const text = document.querySelector("#terminal")?.innerText || "";
         return text.includes("xv6 kernel is booting") && text.includes("init: starting sh") && /\$ $/.test(text);
       }, null, { timeout:120_000 });
+      const csrNote = await page.evaluate(async () => {
+        const { explainInstruction } = await import("./disasm-explain.js");
+        return explainInstruction("csrr a5,mcounteren");
+      });
+      assert.match(csrNote, /^Interpretation: Reads mcounteren into a5 without changing it\./, "the browser-loaded explanation module provides the CSR interpretation");
       if (width < 500) await page.locator('#mobilePaneSwitcher [data-pane="source"]').click();
       await page.locator("#tabSource").click();
       await page.waitForFunction(() => document.querySelectorAll("#sourceView .code-line").length > 0);
