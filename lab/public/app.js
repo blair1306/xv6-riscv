@@ -566,7 +566,8 @@ function renderCpu(cpu) {
   summary.append(
     h("div", { class: "cpu-summary-primary" },
       h("span", {}, h("strong", { text: "PC " }), cpu.pc || "—"),
-      h("span", {}, h("strong", { text: "Priv " }), `${cpu.privilege || "—"} (${cpu.privilegeCode ?? "?"})`)),
+      h("span", { "aria-label": `Current CPU privilege: ${privilegeLabel(cpu.privilege)}` },
+        h("strong", { text: "Current privilege " }), `${String(cpu.privilege || "—").toUpperCase()} · ${privilegeLabel(cpu.privilege)} (${cpu.privilegeCode ?? "?"})`)),
     h("div", { class: "cpu-summary-delta", title: deltaText, text: deltaText }),
   );
 
@@ -658,6 +659,9 @@ function renderCpu(cpu) {
     }
   }
   detail.prepend(h("p", { class: "note changed-legend", "aria-label": "Changed-value highlight legend", text: "Highlighted = value differs from previous observed snapshot; saved process values remain part of these legacy highlights." }));
+}
+function privilegeLabel(mode) {
+  return ({ u: "User", s: "Supervisor", m: "Machine" })[String(mode || "").toLowerCase()] || "unknown mode";
 }
 function kvBlock(obj, changePrefix = "", pointerValues = false) {
   const wrap = h("div", { class: "grid2" });
@@ -1088,6 +1092,7 @@ async function renderInspector() {
   const body = $("#inspectorBody");
   if (!ui.snapshot) return;
   const tab = ui.inspectorTab;
+  updateInspectorHelp(tab);
   try {
     if (tab === "overview") renderOverview(body);
     else if (tab === "memory" || tab === "page-tables") await renderMemory(body);
@@ -1100,6 +1105,35 @@ async function renderInspector() {
   } catch (e) {
     body.replaceChildren(h("div", { class: "callout error", text: `Inspector unavailable: ${e.message}` }));
   }
+}
+
+let inspectorHelpKey = null;
+function updateInspectorHelp(tab) {
+  if (inspectorHelpKey === tab) return;
+  inspectorHelpKey = tab;
+  const slot = $("#inspectorHelpSlot");
+  if (!slot) return;
+  slot.replaceChildren(inspectorHelp(tab));
+}
+
+// Explanations are local UI only: native <details> works with keyboard and touch,
+// and deliberately makes no debugger/worker request.
+function inspectorHelp(tab) {
+  const explanations = {
+    overview: ["Overview controls", "Run/Pause and stepping change execution; navigation does not. Step attempts one instruction or interrupt entry; Next line runs until a mapped line/event or budget stop. Breakpoints stop before a match; watches stop after a matching write. Trap filters match selected cause and origin privilege. Reset discards this run and disk overlay and returns to _entry. Checkpoints are retained restore points, not guaranteed exact samples of every event."],
+    memory: ["Memory & Sv39", "Root selects the translation table; access is the hypothetical read, write, or execute. Effective privilege is the mode assumed for this read-only permission walk, not necessarily the CPU's current mode. The walk is an interpretation, not proof hardware used that translation. A/D are accessed/dirty; inspection does not set them."],
+    "page-tables": ["Page-table walk", "Root supplies the first table. Access and effective privilege are inputs to a hypothetical read-only permission check, not historical hardware evidence. PTE flags: V valid, R/W/X read/write/execute, U user, G global, A accessed, D dirty. Invalid encodings and permissions can prevent a leaf."],
+    processes: ["Processes", "State and CPU ownership are recorded observations. A channel is a sleep/wakeup key address, not a decoded wake cause. Samples are saved UI observations; clearing them clears samples. Restore is a separate history operation to a retained checkpoint; it does not mean ‘restore this sample’."],
+    traps: ["Traps & calls", "Current CPU privilege is the mode at this stop. ‘From privilege’ is the origin mode recorded for a trap/filter match and may differ after trap entry. Before/after are event boundaries, not inferred intermediate states; filters use origin mode."],
+    files: ["Files & devices", "Buffer-cache bytes are in-memory cached data; logged data belongs to a pending filesystem transaction. ‘Durable’ means the engine reports completed disk writes, not a universal guarantee beyond this modeled device/run. Disk requests, completions, UART, and log are distinct evidence. Reboot starts anew using the selected disk state."],
+    timeline: ["Timeline controls", "Position identifies a history boundary. Seek restores a retained boundary; branch changes the future and may discard it after confirmation. Event rows describe recorded transitions and before/after boundaries; not every range is retained, and no slider movement simulates missing history."],
+    guided: ["Guided investigations", "Opening a step is navigation only. An explicit Run/Step/Walk action does work; evidence status comes from recorded predicates, not simply opening a panel. Returning to a prior verified stop is a history action."],
+    recipe: ["Share recipe", "Preview displays included recipe text and does not execute it. Export shares the recipe; playback is explicit and imported recipes never execute automatically. Reset is a separate destructive guest/disk action, not recipe preview."],
+  };
+  const [title, text] = explanations[tab] || ["Understand this view", "This view presents recorded guest state and read-only interpretations unless a control explicitly says it runs, seeks, resets, or changes the guest."];
+  const details = h("details", { class: "view-help" });
+  details.append(h("summary", { text: `Understand this view: ${title}` }), h("p", { class: "note", text }));
+  return details;
 }
 
 function renderOverview(body) {
@@ -1194,14 +1228,14 @@ function debugControls() {
   box.append(h("div", { class: "field" }, h("label", { text: "Watch:" }), wKind, wAddr, h("label", { text: "bytes" }), wLen, wBtn, wClear));
 
   const tfCause = h("input", { type: "text", placeholder: "8 or any", value: ui.tfCause || "8", style: "width:100px" });
-  const tfPriv = h("select", {}, h("option", { value: "1", text: "U" }), h("option", { value: "2", text: "S" }), h("option", { value: "4", text: "M" }), h("option", { value: "15", text: "U/S/M" }));
+  const tfPriv = h("select", { "aria-label": "Trap origin privilege filter" }, h("option", { value: "1", text: "U · User" }), h("option", { value: "2", text: "S · Supervisor" }), h("option", { value: "4", text: "M · Machine" }), h("option", { value: "15", text: "Any U/S/M" }));
   const tfBtn = h("button", { class: "btn small", text: "Set trap filter", onclick: async () => {
     ui.tfCause = tfCause.value;
     try { const res = await ui.client.call("trapFilter", { cause: tfCause.value.trim() === "any" ? "any" : tfCause.value.trim(), privMask: Number(tfPriv.value) }); toast(`Trap filter: ${res.trapFilter ? res.trapFilter.cause : "cleared"}`); }
     catch (e) { toast(e.message, 5000); }
   }});
   const tfClear = h("button", { class: "btn small", text: "Clear filter", onclick: async () => { await ui.client.call("trapFilter", { clear: true }); toast("Trap filter cleared"); } });
-  box.append(h("div", { class: "field" }, h("label", { text: "Trap filter cause:" }), tfCause, h("label", { text: "from privilege:" }), tfPriv, tfBtn, tfClear));
+  box.append(h("div", { class: "field" }, h("label", { text: "Trap filter cause:" }), tfCause, h("label", { text: "From (origin) privilege:" }), tfPriv, tfBtn, tfClear));
   box.append(h("p", { class: "note", text: `Checkpoints retained: ${cfg.retained?.length || 0}/${cfg.maxCheckpoints || "?"} · interval ${cfg.interval || "—"} · browsing history is read-only until explicit branch confirmation.` }));
   return box;
 }
@@ -1236,7 +1270,7 @@ async function renderMemory(body) {
   const satpIn = h("input", { type: "text", placeholder: "satp or root PA hex (Bare: satp:0x0)", value: ui.walk?.satpInput || "", style: "min-width:190px" });
   const vaIn = h("input", { type: "text", value: ui.walk?.va || ui.snapshot?.cpu?.pc || "0x0", style: "min-width:160px", "aria-label": "Virtual address" });
   const accessSel = h("select", {}, ...["read", "write", "exec"].map((x) => h("option", { value: x, text: x, selected: (ui.walk?.access || "read") === x ? true : undefined })));
-  const privSel = h("select", {}, ...["U", "S", "M"].map((x) => h("option", { value: x, text: x, selected: (ui.walk?.priv || "U") === x ? true : undefined })));
+  const privSel = h("select", { "aria-label": "Hypothetical effective privilege for read-only walk" }, ...[["U", "User"], ["S", "Supervisor"], ["M", "Machine"]].map(([mode, name]) => h("option", { value: mode, text: `${mode} · ${name}`, selected: (ui.walk?.priv || "U") === mode ? true : undefined })));
   const walkBtn = h("button", { class: "btn primary small", text: "Walk", onclick: async () => {
     const requestSeq = ++ui.memoryRequestSeq;
     const kind = rootSel.value;
@@ -1281,7 +1315,7 @@ async function renderMemory(body) {
   const walkControls = [h("label", { text: "Root:" }), rootSel, procIdx, satpIn,
     h("label", { text: "VA:" }), vaIn, preset("Current PC", currentPc)];
   if (currentSp) walkControls.push(preset("SP", currentSp));
-  walkControls.push(h("label", { text: "access:" }), accessSel, h("label", { text: "effective privilege:" }), privSel, walkBtn);
+  walkControls.push(h("label", { text: "Access to check:" }), accessSel, h("label", { text: "Effective privilege (hypothetical):" }), privSel, walkBtn);
   wrap.append(h("div", { class: "field" }, ...walkControls));
 
   if (pageTables) {

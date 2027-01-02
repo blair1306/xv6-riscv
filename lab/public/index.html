@@ -46,6 +46,7 @@
         <li><kbd>?</kbd> Toggle this help</li><li><kbd>Esc</kbd> Close help</li>
         <li><kbd>1–8</kbd> Overview, Memory, Processes, Traps, Files, Timeline, Guided, Share</li>
       </ul>
+      <p class="note"><strong>Run to shell</strong> resets the guest, disk, and history before booting. <strong>Step</strong> attempts one instruction (or interrupt entry); <strong>Next line</strong> runs to a later mapped line/event. Position is a history boundary, not wall-clock time. Seeking restores retained history, not a free preview.</p>
     </div>
   </section>
 
@@ -90,6 +91,7 @@
           </div>
           <div class="pane-sub" id="sourceLocation">no instruction selected</div>
         </div>
+        <p class="note source-legend">Source markers: current PC is the executing instruction; selected source is navigation only; focused instruction is the disassembly selection. Selecting source does not move the guest.</p>
         <div id="sourceView" class="code-view" tabindex="0" aria-label="Source text"></div>
         <div id="disasmView" class="code-view" tabindex="0" aria-label="Disassembly" hidden></div>
       </div>
@@ -103,9 +105,10 @@
         <button id="terminalToggle" class="btn small terminal-toggle" type="button" aria-controls="terminal" aria-expanded="false">Show output</button>
         <form id="terminalForm" class="terminal-form">
           <label for="terminalInput" class="sr-only">Guest input</label>
-          <input id="terminalInput" type="text" autocomplete="off" spellcheck="false" placeholder="Type a shell command; Send queues bytes at the current virtual boundary (paused typing does not resume execution)">
-          <button class="btn primary" type="submit">Send</button>
+          <input id="terminalInput" type="text" autocomplete="off" spellcheck="false" placeholder="Type a shell command">
+          <button class="btn primary" type="submit" aria-label="Send queued input">Send</button>
         </form>
+        <span class="muted small">Send queues bytes; they are delivered when execution runs. Typing or sending while paused does not resume the guest.</span>
       </div>
       <pre id="terminal" class="terminal" tabindex="0" aria-label="Serial terminal output"></pre>
       <div class="terminal-status muted small" id="queuedLabel"></div>
@@ -136,6 +139,8 @@
         <button class="tab" data-inspector="guided">Guided investigations</button>
         <button class="tab" data-inspector="recipe">Share</button>
       </div>
+      <div id="inspectorHelpSlot" class="view-help-group" aria-label="View guidance"></div>
+      <details class="view-help glossary-help"><summary>Shared glossary · CPU and memory terms</summary><dl class="help-glossary"><dt>Privilege (U / S / M)</dt><dd>User, supervisor (kernel), and machine execution modes. Current CPU mode differs from trap origin and hypothetical walk privilege.</dd><dt>PC / position</dt><dd>PC is the current instruction address; position is a history boundary.</dd><dt>CSR</dt><dd>Control and status register (for example, sstatus or sepc).</dd><dt>PTE / PPN / VPN</dt><dd>Page-table entry / physical page number / virtual page number.</dd><dt>A / D / R / W / X / U / G / V</dt><dd>Accessed / dirty / readable / writable / executable / user / global / valid PTE flags.</dd></dl></details>
       <div id="inspectorBody" class="inspector-body"></div>
     </section>
       <section id="cpuDetailPanel" class="pane cpu-pane" aria-label="CPU details">
@@ -145,6 +150,7 @@
           <button class="tab" data-cpu-tab="trapframe">Trapframe</button>
           <button class="tab" data-cpu-tab="decode">Instruction</button>
         </div>
+        <details class="view-help cpu-view-help"><summary>Understand CPU state and instruction fields</summary><p class="note">Privilege (U user, S supervisor, M machine) is the live CPU mode at this stop, distinct from trap origin and hypothetical walk privilege. ABI names (a0, sp, ra) label the same x-registers; old/current columns compare observed stops. CSRs are control/status registers: sstatus holds supervisor status, stvec trap entry, sepc saved trap PC, scause/stval trap evidence, and satp translation mode/root. Trapframe is saved user state, not live registers; instruction bytes/length/operands/target/next PC describe the selected instruction. Underlined address values can be activated for a read-only memory walk.</p></details>
         <div id="cpuDetail" class="scroll-panel"></div>
       </section>
     </section>
