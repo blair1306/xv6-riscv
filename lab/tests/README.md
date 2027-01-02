@@ -181,10 +181,24 @@ verification.
 Run `node lab/tests/sv39-walker.mjs <repo>/lab/public` to test the Memory tab
 against a real xv6 guest in Chrome. The runner compares the rendered three-level
 walk with independent physical PTE reads, checks the PTE-derived PA against the
-walk result, and verifies an invalid-PTE dead-end. It also exercises expansion
-to all 512 entries, captures light/dark screenshots for mapped, unmapped, and
-expanded-table views, and checks that the page fits one viewport while the
-inspector scrolls internally.
+walk result, and verifies an invalid-PTE dead-end. It checks semantic zoom from
+the whole walk to one level and selected PTE (including keyboard and local-only
+navigation), schematic rather than fabricated neighbor rows, reserved PTE
+fields, early-leaf PA construction, and fault termination without a PA. It also
+exercises expansion to all 512 entries, captures light/dark screenshots for
+mapped, unmapped, and expanded-table views, and checks that the page fits one
+viewport while the inspector scrolls internally. Fresh redesign screenshots can
+be exported safely outside the repo:
+
+```sh
+SV39_SCREENSHOTS_DIR=/tmp/opencode/sv39-review-$(date +%s) \
+  node lab/tests/sv39-walker.mjs /path/to/repo/lab/public
+```
+
+The fresh export includes 1280px desktop whole-walk and selected-PTE detail
+views, an additional real 1280×720 viewport capture, and 390px stacked mobile
+whole-walk and selected-PTE views; the runner writes nothing to
+`lab/tests/shots/`.
 
 ## Observer effects
 

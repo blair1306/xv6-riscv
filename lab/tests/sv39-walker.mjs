@@ -77,8 +77,16 @@ try {
       const root = document.createElement("div"); root.innerHTML = html;
       return {
         selected: root.querySelector(".terminal-entry")?.dataset.level || null,
-        unvisited: [...root.querySelectorAll(".pt-level-card.unvisited")].map(el => el.dataset.level),
+        unvisited: [...root.querySelectorAll(".pt-table.unvisited")].map(el => el.dataset.level),
         heading: root.querySelector(".pt-diagram h4")?.textContent,
+        noPa: !!root.querySelector(".pt-no-pa"),
+        paConverge: !!root.querySelector(".pt-pa-converge"),
+        overviewResult: root.querySelector(".pt-overview-result")?.innerText || "",
+        unvisitedZoomDisabled: [...root.querySelectorAll(".pt-table.unvisited .pt-zoom-target")].every(el => el.tagName !== "BUTTON"),
+        fieldDisabled: [...root.querySelectorAll(".sv39-bit[data-vpn-level]")].filter(el => el.disabled).map(el => el.dataset.vpnLevel),
+        overviewSchematicVisible: [...root.querySelectorAll(".pt-row.schematic")].filter(el => !el.hidden).length,
+        overviewEllipses: [...root.querySelectorAll(".pt-overview-ellipsis")].filter(el => !el.hidden).length,
+        schematic: [...root.querySelectorAll(".pt-row.schematic")].every(el => /not inspected/.test(el.getAttribute("aria-label"))),
       };
     };
     const superNode = renderNode({
@@ -104,12 +112,22 @@ try {
   assert.equal(fixtureViews.states.bare.selected, null, "Bare has no selected Sv39 PTE level");
   assert.doesNotMatch(fixtureViews.bare, /PTE recomputation agrees/);
   assert.match(fixtureViews.superpage, /VPN\[1\]/);
-  assert(fixtureViews.superpage.includes(`Final PA ${fixtureViews.expectedPa}`));
-  assert.match(fixtureViews.superpage, /leaf · access permitted by read-only interpretation/);
+  assert(fixtureViews.superpage.includes(`PA ${fixtureViews.expectedPa}`));
+  assert.match(fixtureViews.superpage, /leaf reached · PPN-derived base joins VA page offset/);
   assert.equal(fixtureViews.states.superpage.selected, "1", "superpage terminal leaf is selected");
   assert.deepEqual(fixtureViews.states.superpage.unvisited, ["0"], "lower level after superpage leaf is explicitly not visited");
+  assert.equal(fixtureViews.states.superpage.paConverge, true, "early superpage leaf converges PPN base and expanded offset");
+  assert.equal(fixtureViews.states.superpage.unvisitedZoomDisabled, true, "an unvisited lower table cannot be zoomed into or fabricated");
+  assert.deepEqual(fixtureViews.states.superpage.fieldDisabled, ["0"], "VPN control for unvisited level is disabled");
+  assert.equal(fixtureViews.states.superpage.overviewSchematicVisible, 0, "overview hides surrounding schematic rows");
+  assert.equal(fixtureViews.states.superpage.overviewEllipses, 3, "overview has one concise neutral marker per table");
+  assert.match(fixtureViews.states.superpage.overviewResult, /PA 0x456789/);
+  assert.equal(fixtureViews.states.superpage.schematic, true, "neighbor rows are explicitly schematic, never claimed inspected");
   assert.match(fixtureViews.permissionFault, /leaf reached · permission fault/);
   assert.equal(fixtureViews.states.permissionFault.selected, "0", "faulting terminal entry is selected");
+  assert.equal(fixtureViews.states.permissionFault.noPa, true, "permission fault has explicit stop and no PA");
+  assert.match(fixtureViews.states.permissionFault.overviewResult, /No PA/);
+  assert.equal(fixtureViews.states.permissionFault.paConverge, false, "fault path never draws a fictitious PA");
   assert.doesNotMatch(fixtureViews.permissionFault, /leaf · access permitted/);
   assert.match(fixtureViews.selectedEvidence.detail, /0x1000 \+ \(282 × 8 bytes = 0x8d0\) = 0x18d0 · matches PTE address recorded by this software walk/);
   assert.match(fixtureViews.selectedEvidence.detail, /Result: 0x400000 \+ 21-bit offset 0x56789 .* = 0x456789; agrees with software-walk PA/);
@@ -117,6 +135,28 @@ try {
   assert.equal(fixtureViews.selectedEvidence.pressed, "true");
   assert.equal(fixtureViews.selectedEvidence.focusable, true);
   assert.match(fixtureViews.faultSelection, /No translation: software walk status fault/);
+  const zoomFixture = await page.evaluate(() => {
+    const render = window.__XV6_LAB_UI_TEST__.renderPageTablesNode;
+    const node = render({ mode:"Sv39",status:"ok",va:"0x123456789",pa:"0x456789",rootPa:"0x1000",source:"fixture",access:"read",priv:"U",
+      levels:[{level:2,vpnIndex:4,pteAddr:"0x1020",pte:"0x401",ppn:"0x2",nextTable:"0x2000",flags:{V:true}},
+        {level:1,vpnIndex:282,pteAddr:"0x28d0",pte:"0x801",ppn:"0x4",nextTable:"0x4000",flags:{V:true}},
+        {level:0,vpnIndex:359,pteAddr:"0x4b38",pte:"0x11cf",ppn:"0x456",leaf:true,flags:{V:true,R:true,X:true,U:true,A:true}}] });
+    const table=node.querySelector('[data-level="1"] .pt-zoom-target');
+    table.click();
+    const level={ tables:[...node.querySelectorAll(".pt-table")].filter(x=>!x.hidden).map(x=>x.dataset.level), raw:node.querySelector(".pt-table:not([hidden])")?.innerText, crumb:node.querySelector(".pt-zoom").innerText };
+    node.querySelector('[data-selected-index="282"]').click();
+    const entry={ tables:[...node.querySelectorAll(".pt-table")].filter(x=>!x.hidden).map(x=>x.dataset.level), raw:[...node.querySelectorAll(".pt-entry-context")].find(x=>!x.hidden)?.innerText, crumb:node.querySelector(".pt-zoom").innerText };
+    node.querySelector('.pt-zoom button').click();
+    const overview={ tables:[...node.querySelectorAll(".pt-table")].filter(x=>!x.hidden).length, active:document.activeElement?.textContent };
+    return {level,entry,overview,neighbor:node.querySelector('.pt-row.schematic')?.getAttribute('aria-label')};
+  });
+  assert.deepEqual(zoomFixture.level.tables, ["1"], "zoom to a level collapses unrelated tables");
+  assert.match(zoomFixture.level.crumb, /L1/);
+  assert.match(zoomFixture.level.raw, /table PA 0x2000.*512 × 8-byte PTEs/);
+  assert.deepEqual(zoomFixture.entry.tables, ["1"], "entry zoom retains only its relevant level");
+  assert.match(zoomFixture.entry.raw, /Raw 0x801.*PPN 0x4/);
+  assert.equal(zoomFixture.overview.tables, 3, "Whole walk restores all levels");
+  assert.match(zoomFixture.neighbor, /not inspected/);
   await page.locator("#btnShell").click();
   await page.waitForFunction(() => /\$ $/.test(document.querySelector("#terminal")?.textContent || ""));
   for (const [key, expected] of [["3", "processes"], ["8", "recipe"]]) {
@@ -201,7 +241,7 @@ try {
   const dedicated = await page.evaluate(() => ({
     result: document.querySelector('[aria-label="Translation result"]')?.innerText || "",
     fields: document.querySelector(".sv39-bitfield")?.innerText || "",
-    path: document.querySelector(".pt-level-path")?.innerText || "",
+    path: document.querySelector(".pt-tree")?.innerText || "",
     runDisabled: document.querySelector("#btnRun")?.disabled,
     position: document.querySelector("#positionLabel")?.textContent || "",
     guestCommands: window.__sv39Workers.at(-1).__sv39Commands.filter((type) => /^(run|step|back|seek|reset|boot|runToShell)$/i.test(type)).length,
@@ -209,8 +249,13 @@ try {
   assert.match(dedicated.result, /0x392/);
   assert.match(dedicated.result, new RegExp(checks.walk.walk.pa));
   assert.match(dedicated.fields, /VPN\[2\].*VPN\[1\].*VPN\[0\].*Offset/s);
-  assert.match(dedicated.path, /pointer to next table|leaf · access permitted/);
-  assert.equal(await page.locator(".pt-level-card.terminal-entry").count(), 1, "exactly one terminal level is visibly marked");
+  assert.match(dedicated.path, /PPN .*next table|leaf reached/);
+  assert.match(await page.locator(".pt-overview-result").innerText(), /PA 0x87f4f392/);
+  assert.equal(await page.locator(".pt-pte-layout").isVisible(), false, "overview omits raw PTE flags");
+  assert.equal(await page.locator('[aria-current="step"]').count(), 1, "overview has one current breadcrumb");
+  assert.equal(await page.locator(".pt-row.schematic:visible").count(), 0, "overview keeps only selected rows");
+  assert.equal(await page.locator(".pt-overview-ellipsis:visible").count(), 3, "overview summarizes table neighbors compactly");
+  assert.equal(await page.locator(".pt-table.terminal-entry").count(), 1, "exactly one terminal level is visibly marked");
   assert.equal(await page.locator(".pt-diagram").count(), 1, "dedicated view must render its own diagram");
   assert.equal(await page.locator("#inspectorBody h3", { hasText: "Raw memory read" }).count(), 0, "dedicated view excludes unrelated raw memory controls");
   assert.equal(await page.evaluate(() => document.activeElement?.id), "inspectorHeading", "handoff focuses destination heading");
@@ -234,6 +279,38 @@ try {
     position: document.querySelector("#positionLabel")?.textContent,
   }));
   assert.deepEqual(afterPick, beforePick, "field selection is local: no worker message or position change");
+  await page.getByRole("button", { name: "Whole walk" }).click();
+  const levelZoom = page.getByRole("button", { name: "Zoom into level 2 table" });
+  await levelZoom.focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await page.evaluate(() => document.activeElement?.classList.contains("pt-zoom-target")), true, "keyboard zoom keeps focus on the level trigger");
+  assert.equal(await page.locator('[aria-current="step"]').count(), 1, "level zoom has one current breadcrumb");
+  assert.equal(await page.locator(".pt-row.schematic:visible").count(), 2, "table zoom reveals only neutral schematic neighbors");
+  assert.deepEqual(await page.locator(".pt-table:not([hidden])").evaluateAll(nodes => nodes.map(n => n.dataset.level)), ["2"], "real walk level zoom collapses unrelated tables");
+  await page.getByRole("button", { name: /Zoom into level 2 table/ }).click();
+  assert.equal(await page.locator(".pt-table:not([hidden])").count(), 1, "repeated level zoom remains local");
+  await page.getByRole("button", { name: "Whole walk" }).click();
+  assert.equal(await page.locator(".pt-table:not([hidden])").count(), 3, "real walk zoom out restores whole diagram");
+  await page.locator('.pt-table[data-level="0"] [data-selected-index="0"]').click();
+  assert.equal(await page.locator(".pt-table:not([hidden])").count(), 1, "entry drill-down retains only its causal table context");
+  assert.equal(await page.locator('[aria-current="step"]').count(), 1, "entry zoom has one current breadcrumb");
+  assert.equal(await page.evaluate(() => document.activeElement?.classList.contains("pt-pte-layout")), true, "entry zoom focuses the selected PTE detail");
+  assert.equal(await page.locator(".pt-pte-layout .pt-pte-bits").isVisible(), true, "selected leaf PTE reveals honest bit-field layout");
+  assert.equal(await page.locator(".pt-overview-result").isVisible(), false, "entry depth suppresses unrelated global summary");
+  assert.equal(await page.locator(".sv39-raw-details").isVisible(), false, "entry depth hides unrelated all-level raw evidence");
+  assert.equal(await page.locator(".pt-global-recompute").isVisible(), false, "entry depth avoids duplicate PA result");
+  assert.equal(await page.locator(".sv39-bitfield").isVisible(), false, "entry depth hides unrelated VA slices");
+  assert.match(await page.locator(".pt-pte-layout").innerText(), /Reserved.*RSW/);
+  assert.equal(await page.locator(".pt-row.schematic:visible").count(), 0, "entry zoom hides uninspected neighbors");
+  assert.match(await page.locator(".pt-pa-converge").innerText(), /Leaf base[\s\S]*PA/);
+  await page.getByRole("button", { name: "Zoom out to level" }).click();
+  assert.equal(await page.evaluate(() => document.activeElement?.dataset.selectedIndex), "0", "zoom out restores focus to the entry trigger");
+  await page.getByRole("button", { name: "Whole walk" }).click();
+  assert.equal(await page.evaluate(() => document.activeElement?.classList.contains("pt-zoom-target")), true, "breadcrumb back restores the originating table focus");
+  assert.equal(await page.locator(".pt-pte-layout").isVisible(), false, "overview hides raw PTE layout");
+  assert.equal(await page.locator(".pt-overview-result").isVisible(), true, "overview restores the translation result");
+  assert.equal(await page.locator(".sv39-raw-details").isVisible(), true, "whole walk restores optional raw evidence");
+  assert.equal(await page.evaluate(() => window.__sv39Workers.at(-1).__sv39Commands.length), beforePick.commands, "table and PTE zoom navigation sends no worker RPC");
   assert.equal(await page.locator('[data-inspector="page-tables"]').getAttribute("aria-pressed"), await page.locator('[data-inspector="memory"]').getAttribute("aria-pressed"));
   await page.setViewportSize({ width: 390, height: 844 });
   const dedicatedMobile = await page.evaluate(() => ({
@@ -255,12 +332,31 @@ try {
   assert.equal(darkMobile.width, 390, "dark page-table view fits mobile width");
   assert.match(darkMobile.detail, /12-bit offset/);
   await page.locator("#btnTheme").click();
+  await page.getByRole("button", { name: "Whole walk" }).click();
   if (screenshotDir) {
     await mkdir(screenshotDir, { recursive: true });
-    await page.screenshot({ path: resolve(screenshotDir, "page-tables-mobile.png"), fullPage: true });
+    await page.setViewportSize({ width: 390, height: 1800 });
+    await page.locator("#inspectorBody").evaluate(body => { const el=body.querySelector(".pt-diagram"); if(el) body.scrollTop=Math.max(0,el.getBoundingClientRect().top-body.getBoundingClientRect().top+body.scrollTop); });
+    await page.screenshot({ path: resolve(screenshotDir, "page-tables-mobile.png") });
+    await page.locator('.pt-table[data-level="0"] [data-selected-index="0"]').click();
+    await page.locator("#inspectorBody").evaluate(body => { const el=body.querySelector(".pt-diagram"); if(el) body.scrollTop=Math.max(0,el.getBoundingClientRect().top-body.getBoundingClientRect().top+body.scrollTop); });
+    await page.screenshot({ path: resolve(screenshotDir, "page-tables-mobile-entry.png") });
+    await page.getByRole("button", { name: "Whole walk" }).click();
   }
-  await page.setViewportSize({ width: 1440, height: 900 });
-  if (screenshotDir) await page.screenshot({ path: resolve(screenshotDir, "page-tables-desktop.png"), fullPage: true });
+  await page.setViewportSize({ width: 1280, height: screenshotDir ? 1800 : 900 });
+  if (screenshotDir) {
+    await page.getByRole("button", { name: "Whole walk" }).click();
+    await page.locator("#inspectorBody").evaluate(body => { const el=body.querySelector(".pt-diagram"); if(el) body.scrollTop=Math.max(0,el.getBoundingClientRect().top-body.getBoundingClientRect().top+body.scrollTop); });
+    await page.screenshot({ path: resolve(screenshotDir, "page-tables-desktop.png") });
+    await page.setViewportSize({ width: 1280, height: 720 });
+    await page.locator("#inspectorBody").evaluate(body => { const el=body.querySelector(".pt-diagram"); if(el) body.scrollTop=Math.max(0,el.getBoundingClientRect().top-body.getBoundingClientRect().top+body.scrollTop); });
+    await page.screenshot({ path: resolve(screenshotDir, "page-tables-desktop-720.png") });
+    await page.setViewportSize({ width: 1280, height: 1800 });
+    await page.locator('.pt-table[data-level="0"] [data-selected-index="0"]').click();
+    await page.locator("#inspectorBody").evaluate(body => { const el=body.querySelector(".pt-diagram"); if(el) body.scrollTop=Math.max(0,el.getBoundingClientRect().top-body.getBoundingClientRect().top+body.scrollTop); });
+    await page.screenshot({ path: resolve(screenshotDir, "page-tables-desktop-entry.png") });
+    await page.getByRole("button", { name: "Whole walk" }).click();
+  }
   await page.getByRole("button", { name: "Return to Memory & Sv39" }).click();
   assert.match(await page.locator('[aria-label="Translation result"]').innerText(), /0x392 → 0x87f4f392/, "view handoff preserves VA/result");
   const scrollToPanelPart = async (selector) => page.locator("#inspectorBody").evaluate((body, target) => { const el = body.querySelector(target); body.scrollTop = Math.max(0, el?.offsetTop || 0); }, selector);
@@ -292,7 +388,7 @@ try {
   assert.match(dead, /0x0/);
   await page.getByRole("button", { name: "Open dedicated Page tables visualization" }).click();
   await page.waitForFunction(() => document.querySelector("#inspectorHeading")?.textContent.includes("Page tables"));
-  assert.match(await page.locator(".pt-level-path").innerText(), /invalid PTE|V=0/);
+  assert.match(await page.locator(".pt-tree").innerText(), /invalid PTE|V=0/);
   assert.equal(await page.locator(".pt-diagram").count(), 1);
   await page.getByRole("button", { name: "Return to Memory & Sv39" }).click();
   if (screenshotDir) {
