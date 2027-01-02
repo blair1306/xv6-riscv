@@ -114,6 +114,8 @@ try {
   assert.equal(await page.locator("#courseLesson .course-action-controls button").count(), 1, "the existing predicate has exactly one primary action");
   assert.match(await page.locator("#courseLesson .course-map-node[aria-current=step]").innerText(), /not yet observed/i);
   assert.equal(await page.locator("#courseLesson .course-step-nav").count(), 0, "no Next before observed predicate");
+  await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement.matches("#courseLesson .course-action-controls button")), true, "keyboard Tab reaches the sole question action after the focused prompt");
 
   // A held toolbar Run and a crashed worker both disable a ready Course action.
   await page.evaluate(() => { window.__holdWorkerType = "run"; });
