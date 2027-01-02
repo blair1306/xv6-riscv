@@ -3,7 +3,7 @@
 // built, real xv6 guest. Long-running actions are bounded by their handlers.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { extname, resolve, sep } from "node:path";
 import { chromium } from "playwright-core";
 const root = resolve(new URL("../public", import.meta.url).pathname);
@@ -16,6 +16,11 @@ const server = createServer(async (req,res) => { try { const p=decodeURIComponen
 await new Promise((ok,fail)=>server.listen(0,"127.0.0.1",ok).once("error",fail));
 let browser;
 const timeout=Number(process.env.COURSE_TEST_TIMEOUT_MS||240000);
+const reviewDir=process.env.COURSE_REVIEW_DIR ? resolve(process.env.COURSE_REVIEW_DIR) : "";
+if (reviewDir) {
+  assert(reviewDir.startsWith("/tmp/opencode/"), "COURSE_REVIEW_DIR must be a fresh directory under /tmp/opencode");
+  await mkdir(reviewDir, { recursive: false });
+}
 try {
  browser=await chromium.launch({executablePath:process.env.CHROME_BIN||"/usr/bin/google-chrome",headless:true,args:["--no-sandbox"]});
  const page=await browser.newPage({viewport:{width:1440,height:900}});
@@ -45,10 +50,18 @@ try {
   ];
   if (process.env.COURSE_CHAPTER_ONLY) routes = routes.filter(([chapter]) => chapter === Number(process.env.COURSE_CHAPTER_ONLY));
   let protectedBreakpoints = null;
-  for (const [chapter, steps] of routes) {
-    const beforeNavigation=await page.evaluate(()=>window.__workerCalls);
-    await page.locator("#courseChapters .chapter-link").nth(chapter).click();
-    await page.getByRole("button",{name:"Begin at question 1"}).click();
+   for (const [chapter, steps] of routes) {
+     const beforeNavigation=await page.evaluate(()=>window.__workerCalls);
+     await page.locator("#courseChapters .chapter-link").nth(chapter).click();
+     assert.equal(await page.locator("#courseLesson .course-map-node").count() > 0, true, `chapter ${chapter} needs its evidence path presentation`);
+     assert.match(await page.locator("#courseLesson .course-progress").innerText(), new RegExp(`0 of ${steps.length} observed · ${steps.length} remaining`), `chapter ${chapter} starts with exact unobserved progress`);
+     assert.match(await page.locator("#courseLesson").innerText(), /Reading goal:/);
+     assert.match(await page.locator("#courseLesson").innerText(), /Official assignment links|Reading and official assignment links only/);
+     assert.equal(await page.locator("#courseLesson .course-map-node[aria-current=step]").count(), 0, `chapter ${chapter} selection is not a current step before Begin`);
+     await page.getByRole("button",{name:"Begin at question 1"}).click();
+     assert.equal(await page.locator("#courseLesson .course-map-node[aria-current=step]").count(), 1, `chapter ${chapter} marks exactly one active question`);
+     assert.equal(await page.evaluate(() => document.activeElement.matches("#courseLesson .course-step h2")), true, `chapter ${chapter} Begin focuses the visible question`);
+     assert.equal(await page.locator("#courseLesson .course-action-controls button").count(), 1, `${chapter}/${steps[0]} offers its one existing live action`);
     assert.equal(await page.evaluate(()=>window.__workerCalls),beforeNavigation,`chapter ${chapter} navigation/selection must not call worker`);
     for (let index=0; index<steps.length; index++) {
       const step=steps[index];
@@ -72,8 +85,46 @@ try {
         console.error(lessonText.slice(-5000), "TOAST:", await page.locator("#toast").innerText());
         throw new Error(`chapter ${chapter} ${step} predicate unmet`);
       }
-      const obs=await page.locator(".course-observation").innerText();
-      passed.push({chapter,step,observation:obs.slice(0,500)});
+       const obs=await page.locator(".course-observation").innerText();
+       const observedCount=await page.locator("#courseLesson .course-map-node.observed").count();
+       assert.match(await page.locator("#courseLesson .course-progress").innerText(), new RegExp(`${observedCount} of ${steps.length} observed · ${steps.length-observedCount} remaining`), `chapter ${chapter} progress must match its recorded predicates`);
+       assert(observedCount>=1,`chapter ${chapter} must expose at least the just-verified predicate`);
+       assert.equal(await page.locator("#courseLesson .course-action-controls button").count(), 0, "verified question presents no duplicate action");
+       assert.equal(await page.locator("#courseLesson .course-evidence-values").count(), 1, "verified result includes compact labeled real values");
+       const evidenceChecks = {
+         A6: /init: starting sh|shell prompt|observed.*open/i,
+         B1: /echo child PID \d+.*shell PID \d+/i,
+         B2: /a7=0x10.*a0=0x1.*a2=0x5.*hello/i,
+         C1: /U-mode store fault.*invalid PTE/i,
+         C2: /vmfault.*returned.*retried.*store retired/i,
+         F51: /UART_RX event.*byte 10.*uartintr/i,
+         F52: /consoleintr.*a0=0xa \(10\)/i,
+         F61: /locked 0→1→1.*ticks/i,
+         F62: /locked=0.*ticks=/i,
+         D1: /echo hello \| wc.*pipe.*blocking/i,
+         E1: /real nonempty redo-log transactions.*completed/i,
+         E2: /before\/after transaction branches.*cat note prints hello/i,
+       }[step];
+       if (evidenceChecks) assert.match(obs, evidenceChecks, `${chapter}/${step} must retain its chapter-specific live values`);
+       const renderedChecks = {
+         A6: /UART prompt bytes[\s\S]*2420/i,
+         B1: /Echo process[\s\S]*PID \d+[\s\S]*Shell process[\s\S]*PID \d+/i,
+         B2: /Syscall[\s\S]*a7=0x10[\s\S]*User address \/ bytes[\s\S]*68656c6c6f/i,
+         B3a: /Privilege \/ cause[\s\S]*S · 8[\s\S]*sepc \/ trap PC/i,
+         B3b: /Original ecall[\s\S]*Saved trapframe\.epc/i,
+         C1: /Fault address \/ cause[\s\S]*Prior invalid PTE · level \d+[\s\S]*0x[0-9a-f]+ · V=0/i,
+         C2: /Installed flags[\s\S]*vmfault return PC[\s\S]*Returned physical page \(a0\)[\s\S]*Retry PC \/ store/i,
+         F51: /Received byte[\s\S]*10 \(newline\)[\s\S]*Interrupt \/ handler/i,
+         F52: /consoleintr argument[\s\S]*\(10\)/i,
+         F61: /Before acquire[\s\S]*locked=0 · ticks=\d+[\s\S]*After tick update[\s\S]*locked=1 · ticks=\d+/i,
+         F62: /After release[\s\S]*locked=0 · ticks=\d+/i,
+         D1: /Observed processes[\s\S]*PID \d+[\s\S]*Observed output[\s\S]*1 1 6/i,
+         E1: /Transactions[\s\S]*\d+[\s\S]*Write order[\s\S]*log data → header commit → home install → header clear/i,
+         E2: /Before commit[\s\S]*home bytes unchanged[\s\S]*After commit[\s\S]*hello line present/i,
+       }[step];
+       if (renderedChecks) assert.match(await page.locator(".course-evidence-values").innerText(), renderedChecks, `${chapter}/${step} accessible value summary must show actual recorded fields`);
+       assert.doesNotMatch(await page.locator(".course-evidence-values").innerText(), /\b(?:undefined|null)\b/i, `${chapter}/${step} values must not render missing fields as JavaScript tokens`);
+       passed.push({chapter,step,observation:obs.slice(0,500)});
       if (chapter===5 || chapter===6) {
         const current=await workerCall("breakpoint",{action:"list"});
         const addresses=(current.breakpoints||[]).map(bp=>"0x"+BigInt(bp.addr).toString(16)).sort();
@@ -92,19 +143,21 @@ try {
       }
       if (index+1<steps.length) {
         const beforeNext=await page.evaluate(()=>window.__workerCalls);
-        await page.locator("#courseLesson").getByRole("button",{name:"Next question"}).click();
-        assert.equal(await page.evaluate(()=>window.__workerCalls),beforeNext,`chapter ${chapter} Next question must not call worker`);
+       await page.locator("#courseLesson").getByRole("button",{name:"Next question"}).click();
+       assert.equal(await page.evaluate(()=>window.__workerCalls),beforeNext,`chapter ${chapter} Next question must not call worker`);
+       assert.equal(await page.locator("#courseLesson .course-map-node[aria-current=step]").count(), 1, "Next advances the accessible current-step marker");
+       assert.equal(await page.evaluate(() => document.activeElement.matches("#courseLesson .course-step h2")), true, "Next focuses the visible question heading");
         assert.match(await page.locator("#courseLesson .course-step-count").innerText(),new RegExp(`Question ${index+2} of ${steps.length}`));
       }
       await page.locator("#toast").waitFor({state:"hidden",timeout:10000}).catch(()=>{});
-      if (chapter===1) {
-        await page.screenshot({path:"lab/build/course-chapters-review/chapter-1.png",fullPage:false});
+      if (reviewDir && chapter===1) {
+        await page.screenshot({path:`${reviewDir}/chapter-1.png`,fullPage:false});
         await page.setViewportSize({width:390,height:844});
-        await page.screenshot({path:"lab/build/course-chapters-review/mobile-chapter-1.png",fullPage:false});
+        await page.screenshot({path:`${reviewDir}/mobile-chapter-1.png`,fullPage:false});
         await page.setViewportSize({width:1440,height:900});
       }
-      if (chapter===5 && step==="F52") await page.screenshot({path:"lab/build/course-chapters-review/chapter-5-uart.png",fullPage:false});
-      if (chapter===6 && step==="F62") await page.screenshot({path:"lab/build/course-chapters-review/chapter-6-locking.png",fullPage:false});
+      if (reviewDir && chapter===5 && step==="F52") await page.screenshot({path:`${reviewDir}/chapter-5-uart.png`,fullPage:false});
+      if (reviewDir && chapter===6 && step==="F62") await page.screenshot({path:`${reviewDir}/chapter-6-locking.png`,fullPage:false});
     }
   }
  assert.equal((await page.locator("#courseChapters .chapter-link").count()),9);

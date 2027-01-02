@@ -50,6 +50,7 @@ try {
   });
   await page.goto(base, { waitUntil: "load" });
   await page.waitForFunction(() => document.querySelector("#statusBadge")?.innerText !== "starting", null, { timeout });
+  await page.locator("#btnWelcomeClose").click();
   assert.equal(await page.locator(".skip-link").getAttribute("href"), "#main");
   assert.equal(await page.locator("#main").getAttribute("tabindex"), "-1");
   assert.match(await (await page.request.get(new URL("sw.js", base).href)).text(), /"course\.js"/, "new module must be included in the service-worker shell cache");
@@ -76,7 +77,6 @@ try {
   assert.equal(await page.locator("html").getAttribute("data-theme"), "dark");
   await page.locator("#btnTheme").click();
   await page.locator("#btnLayout").click();
-  await page.locator("#btnWelcomeClose").click();
   assert.equal(await page.locator("#welcomeCard").evaluate((card) => card.hidden), true);
   await page.locator("#btnLayout").click();
   await page.locator("#btnLayout").click();
@@ -90,16 +90,29 @@ try {
   for (const label of ["System calls", "Page tables", "Traps", "Copy-on-write fork", "Locks", "Network driver", "File system", "mmap", "Multithreading"]) {
     assert(links.some((url) => url.endsWith(`/labs/${({ "System calls":"syscall", "Page tables":"pgtbl", "Traps":"traps", "Copy-on-write fork":"cow", "Locks":"lock", "Network driver":"net", "File system":"fs", mmap:"mmap", Multithreading:"thread" })[label]}.html`)), `missing exact official lab URL for ${label}`);
   }
-  for (let i = 1; i <= 8; i++) await page.locator("#courseChapters .chapter-link").nth(i).click();
+  for (let i = 1; i <= 8; i++) {
+    await page.locator("#courseChapters .chapter-link").nth(i).click();
+    assert(await page.locator("#courseLesson .course-map-node").count() > 0, `chapter ${i} has a purposeful evidence path`);
+    assert.match(await page.locator("#courseLesson .course-progress").innerText(), /0 of \d+ observed · \d+ remaining/);
+    assert.match(await page.locator("#courseLesson").innerText(), /Reading goal:/);
+    assert.match(await page.locator("#courseLesson").innerText(), /Official assignment links|Reading and official assignment links only/);
+    assert.equal(await page.locator("#courseLesson .course-action-controls").count(), 0, "navigation alone does not expose or run an action");
+    assert.equal(await page.locator("#courseLesson .course-map-node[aria-current=step]").count(), 0, "chapter selection is not a current question before Begin");
+  }
   assert.equal(await page.evaluate(() => window.__workerCalls), initialCourseCalls, "chapter navigation must not make worker requests");
   await page.locator("#courseChapters .chapter-link").nth(4).click();
   assert.match(await page.locator("#courseHeading").innerText(), /Chapter 4: Traps and system calls/);
-  assert.match(await page.locator("#courseLesson").innerText(), /each question reuses an existing bounded guest action/i);
+  assert.match(await page.locator("#courseLesson").innerText(), /bounded path through recorded guest evidence/i);
   await page.getByRole("button", { name: "Begin at question 1" }).click();
   assert.match(await page.locator("#courseLesson").innerText(), /which process is poised to print/i);
+  assert.equal(await page.locator("#courseLesson .course-map-node[aria-current=step]").count(), 1, "Begin marks exactly one current step");
+  assert.match(await page.locator("#courseLesson .course-progress").getAttribute("aria-valuenow"), /^0$/);
+  assert.equal(await page.evaluate(() => document.activeElement.matches("#courseLesson .course-step h2")), true, "Begin focuses the visible question");
   assert.equal(await page.getByRole("button", { name: /Continue walkthrough/ }).count(), 0, "an open walkthrough has no redundant restart-to-question-1 button");
   assert.equal(await page.evaluate(() => window.__workerCalls), initialCourseCalls, "opening and selecting a question must not make worker requests");
   assert.equal(await page.locator("#courseLesson .course-action-controls").count(), 1);
+  assert.equal(await page.locator("#courseLesson .course-action-controls button").count(), 1, "the existing predicate has exactly one primary action");
+  assert.match(await page.locator("#courseLesson .course-map-node[aria-current=step]").innerText(), /not yet observed/i);
   assert.equal(await page.locator("#courseLesson .course-step-nav").count(), 0, "no Next before observed predicate");
 
   // A held toolbar Run and a crashed worker both disable a ready Course action.
@@ -174,6 +187,7 @@ try {
     assert.equal(await page.evaluate(() => window.__workerCalls), before, "step selection must not make worker requests");
     assert.match(await page.locator("#courseHeading").innerText(), /Chapter 4/);
     assert.equal(await page.evaluate(() => document.activeElement.matches("#courseLesson .course-step h2")), true, "Next focuses the newly selected question heading");
+    assert.equal(await page.locator("#courseLesson .course-map-node[aria-current=step]").count(), 1);
     const questionVisibility = await page.evaluate(() => {
       const main = document.querySelector("#main").getBoundingClientRect();
       const heading = document.querySelector("#courseLesson .course-step h2").getBoundingClientRect();
@@ -234,6 +248,14 @@ try {
   const layoutButton = await mobile.locator("#btnLayout").evaluate((button) => ({ width: button.getBoundingClientRect().width, clientWidth: button.clientWidth, scrollWidth: button.scrollWidth }));
   assert(layoutButton.width >= 128 && layoutButton.scrollWidth <= layoutButton.clientWidth, `Course/Explorer switch label should fit on 390px: ${JSON.stringify(layoutButton)}`);
   await mobile.locator("#courseChapters .chapter-link").nth(4).tap();
+  assert.equal(await mobile.locator("#courseLesson .course-progress").getAttribute("role"), "progressbar");
+  const mobileLight = await mobile.locator("#courseLesson .course-map-node").first().evaluate((node) => ({ bg: getComputedStyle(node).backgroundColor, fg: getComputedStyle(node).color }));
+  await mobile.locator("#btnTheme").tap();
+  assert.equal(await mobile.locator("html").getAttribute("data-theme"), "dark");
+  const mobileDark = await mobile.locator("#courseLesson .course-map-node").first().evaluate((node) => ({ bg: getComputedStyle(node).backgroundColor, fg: getComputedStyle(node).color }));
+  assert.notDeepEqual(mobileDark, mobileLight, "mobile evidence path is visibly themed in both modes");
+  await mobile.locator("#btnTheme").tap();
+  assert.equal(await mobile.locator("html").getAttribute("data-theme"), "light");
   const geometry = await mobile.evaluate(() => {
     const rail = document.querySelector("#chapterRail").getBoundingClientRect();
     const active = document.querySelector("#chapterRail .active").getBoundingClientRect();

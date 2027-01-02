@@ -313,3 +313,18 @@ checks source-link behavior, desktop scroll reachability, compact mobile
 navigation, dark mode, explicit reset, and the worker-error recovery path. It
 writes no screenshots or generated evidence files. B4/B5 are intentionally not
 shown as live Course Companion steps and are not covered by this test.
+
+## All Course Companion chapters
+
+Run `node course-chapters.mjs` from `lab/tests` for all eight advertised chapter
+routes against a real guest. The run checks chapter shell/progress/accessibility
+and the route-specific live observations, including Chapters 1, 5, and 6.
+Screenshots are disabled by default. For a separate visual review, choose a
+new, empty output directory under `/tmp/opencode`:
+
+```sh
+COURSE_REVIEW_DIR=/tmp/opencode/course-review-$(date +%s) node course-chapters.mjs
+```
+
+The runner refuses an existing directory and paths outside `/tmp/opencode`;
+it never writes to `lab/tests/shots/`.
