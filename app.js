@@ -4673,8 +4673,12 @@ function renderCourse({ focus = false } = {}) {
   const related = OFFICIAL_LABS.filter((lab) => lab.chapter === chapter.number);
   const walkthroughConfig = COURSE_WALKTHROUGHS[chapter.number];
   if (walkthroughConfig) {
-    const walkthrough = h("section", { class: "course-walkthrough" }, h("h2", { text: walkthroughConfig.title }), h("p", { text: "Each question reuses an existing bounded guest action and its live-evidence predicate. Opening or selecting a question never advances the guest; evidence is kept separate by its underlying investigation." }));
-    if (!ui.courseWalkthroughActive[chapter.number]) walkthrough.append(h("button", { class: "btn primary", text: "Begin at question 1", onclick: () => { ui.courseWalkthroughActive[chapter.number] = true; ui.courseStepIndices[chapter.number] = 0; ui.courseUiVersion++; renderCourse({ focus: true }); } }));
+    const walkthrough = h("section", { class: "course-walkthrough" },
+      h("div", { class: "course-walkthrough-head" }, h("div", {}, h("p", { class: "course-kicker", text: "Course Companion · live investigation" }), h("h2", { text: walkthroughConfig.title })),
+        h("p", { class: "course-progress", role: "progressbar", "aria-label": "Verified walkthrough questions", "aria-valuemin": "0", "aria-valuemax": String(walkthroughConfig.steps.length), "aria-valuenow": String(courseObservedCount(walkthroughConfig)), text: courseProgressLabel(walkthroughConfig) })),
+      h("p", { class: "course-walkthrough-intro", text: "Follow this bounded path through recorded guest evidence. Opening a chapter or question never advances the guest." }),
+      renderCourseMap(walkthroughConfig));
+    if (!ui.courseWalkthroughActive[chapter.number]) walkthrough.append(h("button", { class: "btn primary", text: "Begin at question 1", onclick: () => { ui.courseWalkthroughActive[chapter.number] = true; ui.courseStepIndices[chapter.number] = 0; ui.courseUiVersion++; renderCourse(); focusCourseQuestion(); } }));
     article.append(walkthrough);
     if (ui.courseWalkthroughActive[chapter.number]) renderCourseStep(article);
   } else {
@@ -4685,6 +4689,10 @@ function renderCourse({ focus = false } = {}) {
     section.append(h("h2", { text: "Official assignment links · separate from the walkthrough" }), h("p", { text: `These are assignments from ${COURSE_EDITION.name}; this companion does not implement them.` }));
     for (const lab of related) section.append(h("div", { class: "course-assignment" }, courseLink(lab, `MIT Lab: ${lab.title}`), h("p", { text: lab.topic })));
     article.append(section);
+  } else {
+    article.append(h("section", { class: "course-assignments" },
+      h("h2", { text: "Official assignment links · separate from the walkthrough" }),
+      h("p", { text: `No official lab is listed for this chapter in ${COURSE_EDITION.name}. This companion walkthrough is not an assignment.` })));
   }
   if (focus) $("#courseHeading").focus({ preventScroll: true });
 }
@@ -4714,6 +4722,11 @@ function renderCourseStep(article) {
   const step = lesson?.steps.find((candidate) => candidate.id === config.stepId);
   if (!lesson || !step || !config) return;
   const st = lessonStateFor(lesson.id, step.id);
+  const actions = step.actions || [];
+  const controls = h("div", { class: "course-action-controls" });
+  if (!st.done) {
+    for (const action of actions) controls.append(h("button", { class: "btn primary", "data-course-action": "true", disabled: !canRunCourseAction(), text: "Run this live check", "aria-label": `Run live check: ${config.action}`, onclick: () => runCourseLessonAction(lesson, step, action) }));
+  }
   const livePosition = ui.snapshot?.cpu?.position?.cycles;
   const evidencePosition = st.evidence?.position;
   const stillAtEvidence = Boolean(st.done && evidencePosition && livePosition === evidencePosition && !ui.running && !ui.client?.crashed);
@@ -4721,19 +4734,15 @@ function renderCourseStep(article) {
     h("p", { class: "course-step-count", text: `Question ${courseStepIndex() + 1} of ${walkthrough.steps.length}` }),
     h("h2", { text: config.title }),
     h("p", { class: "course-question", text: config.question }),
-    h("p", { class: "course-action", text: `Action: ${config.action}` }),
+    h("p", { class: "course-action", text: config.action }),
+    !st.done ? controls : null,
     st.done ? h("div", { class: `course-observation${stillAtEvidence ? " current" : " historical"}` }, h("h3", { "data-course-observation-status": "true", text: courseObservationStatus(st, evidencePosition) }), h("p", { text: courseObservation(config, st) })) : null,
+    st.done ? renderCourseEvidence(config, st) : null,
     st.evidence ? h("details", { class: "course-raw" }, h("summary", { text: st.done ? config.rawLabel : "Predicate evidence (unmet)" }), h("pre", { class: "hexdump", text: JSON.stringify(st.evidence, null, 2) })) : null,
-    h("p", { class: "course-interpretation" }, h("strong", { text: "Interpretation · " }), document.createTextNode(config.meaning)),
+    h("p", { class: "course-interpretation" }, h("strong", { text: "How to read this · " }), document.createTextNode(config.meaning)),
   ));
   if (step.source) article.append(h("button", { class: "link course-source-link", text: `Open source ${step.source.file}:${step.source.line} in Explorer`, onclick: () => { setLayoutMode("explorer"); openSource(step.source.file, step.source.line); } }));
-  const actions = step.actions || [];
-  if (!st.done) {
-    const controls = h("div", { class: "course-action-controls" });
-    for (const action of actions) controls.append(h("button", { class: "btn primary", "data-course-action": "true", disabled: !canRunCourseAction(), text: "Run live action", "aria-label": `Run live action: ${config.action}`, onclick: () => runCourseLessonAction(lesson, step, action) }));
-    article.append(controls);
-    if (st.message) article.append(h("p", { class: "callout warn course-predicate-message", role: "status", text: st.message }));
-  }
+  if (st.message && !st.done) article.append(h("p", { class: "callout warn course-predicate-message", role: "status", text: st.message }));
   if (st.done && courseStepIndex() < walkthrough.steps.length - 1) {
     article.append(h("button", { class: "btn primary course-next-button", text: "Next question", onclick: () => { ui.courseStepIndices[ui.courseChapter] = courseStepIndex() + 1; ui.courseUiVersion++; renderCourse(); focusCourseQuestion(); } }));
   }
@@ -4750,6 +4759,120 @@ function renderCourseStep(article) {
     ));
   }
   if (courseStepIndex() === walkthrough.steps.length - 1) article.append(h("p", { class: "course-end-note", text: ui.courseChapter === 4 ? "The live walkthrough ends here. Investigation B's later UART-write tracing and rewind/replay are not offered as supported Course Companion steps." : "The walkthrough ends at this verified predicate; further investigation topics are not implied." }));
+}
+
+function courseObservedCount(route) {
+  const states = route.steps.map((item) => lessonStateFor(route.lessonId, item.stepId));
+  return states.filter((state) => state.done).length;
+}
+
+function courseProgressLabel(route) {
+  const observed = courseObservedCount(route);
+  const states = route.steps.length;
+  return `${observed} of ${states} observed · ${states - observed} remaining`;
+}
+
+function renderCourseMap(route) {
+  const chapter = Number(ui.courseChapter);
+  const steps = route.steps;
+  const current = courseStepIndex();
+  const paths = {
+    1: [["Boot → init → shell prompt", 0]],
+    2: [["User program", 0], ["Request registers", 1]],
+    3: [["Reserved address faults", 0], ["Mapping installed; store retry", 1]],
+    4: [["Echo process", 0], ["Write request", 1], ["Trap entry", 2], ["Saved return address", 3]],
+    5: [["UART byte → interrupt handler", 0], ["Console input", 1]],
+    6: [["Acquire → protected tick update", 0], ["Lock released", 1]],
+    7: [["Pipeline → processes → observed blocking path", 0]],
+    8: [["Observed log commits", 0], ["Recovery branches", 1]],
+  }[chapter] || steps.map((step, index) => [step.title, index]);
+  const nodes = paths.map(([name, stepIndex], index) => {
+    const step = steps[stepIndex];
+    const state = lessonStateFor(route.lessonId, step.stepId);
+    const selected = Boolean(ui.courseWalkthroughActive[chapter] && index === current);
+    const status = state.done ? "Observed" : selected ? "Current question · not yet observed" : "Not yet observed";
+    return h("li", { class: `course-map-node${state.done ? " observed" : ""}${selected ? " selected" : ""}`, "aria-current": selected ? "step" : undefined },
+      h("span", { class: "course-map-index", "aria-hidden": "true", text: String(index + 1).padStart(2, "0") }),
+      h("span", { class: "course-map-name", text: name }),
+      h("span", { class: "course-map-status", text: status }));
+  });
+  return h("ol", { class: "course-map", "aria-label": `Chapter ${chapter} evidence path` }, nodes);
+}
+
+function renderCourseEvidence(config, state) {
+  const e = state.evidence || {};
+  const hex = (value) => value === null || value === undefined || value === "" ? "Not recorded" : String(value);
+  const rows = [];
+  const add = (label, value) => rows.push([label, hex(value)]);
+  const step = config.stepId;
+  if (step === "A6") {
+    add("Init calls", (e.observedSyscalls || []).map((call) => `${call.name} (#${call.syscall})`).join(" → ") || "Not recorded");
+    add("Init / shell", (e.processEvidence || []).map((proc) => `${proc.name} PID ${proc.pid} · ${proc.state}`).join("; ") || "Not recorded");
+    add("Console path bytes", e.consolePathHex);
+    add("UART prompt bytes", e.promptBytesHex);
+  } else if (step === "B1") {
+    add("Echo process", e.current ? `PID ${e.current.pid} · ${e.current.state}` : null);
+    add("Shell process", e.shellPid === null || e.shellPid === undefined ? null : `PID ${e.shellPid}`);
+  } else if (step === "B2") {
+    add("Syscall", e.registers ? `a7=${e.registers.a7} · fd=${e.registers.a0} · count=${e.registers.a2}` : null);
+    add("User address / bytes", e.registers ? `${e.registers.a1} · ${e.memoryHex || "Not recorded"}` : null);
+  } else if (step === "B3a") {
+    add("Privilege / cause", `${hex(e.privilege)} · ${hex(e.scause?.code ?? e.scause)}`);
+    add("sepc / trap PC", `${hex(e.sepc)} · ${hex(e.pc)}`);
+  } else if (step === "B3b") {
+    add("Original ecall", e.ecallPc);
+    add("Saved trapframe.epc", e.trapframeEpc);
+  } else if (step === "C1") {
+    const leaf = e.priorWalk?.levels?.at(-1);
+    add("Process", e.process ? `${e.process} PID ${e.pid}` : null);
+    add("Fault address / cause", `${hex(e.stval)} · ${hex(e.scause?.code ?? e.scause)}`);
+    add(leaf?.leaf ? `Prior leaf PTE · level ${leaf.level}` : `Prior invalid PTE · level ${leaf?.level ?? "not recorded"}`,
+      leaf ? `${hex(leaf.pte)} · V=${leaf.flags?.V === false ? "0" : hex(leaf.flags?.V)}` : "Not recorded");
+  } else if (step === "C2") {
+    const retry = e.retry || {};
+    add("Fault address", e.firstFaultVa);
+    add("Installed flags", retry.flags ? Object.entries(retry.flags).map(([key, value]) => `${key}=${value ? 1 : 0}`).join(" ") : "Not recorded");
+    add("vmfault return PC", retry.vmfault?.returnPc);
+    add("Returned physical page (a0)", retry.vmfault?.returnA0);
+    add("Retry PC / store", `${hex(retry.pc)} · ${hex(retry.stored)}`);
+  } else if (step === "F51") {
+    add("Received byte", e.freshRx ? `${e.freshRx.byte} (newline)` : null);
+    add("Interrupt / handler", e.scause ? `cause ${e.scause.code} · ${hex(e.uartintr)}` : null);
+  } else if (step === "F52") {
+    add("consoleintr argument", e.a0Decimal === undefined ? null : `a0=${e.a0} (${e.a0Decimal})`);
+    add("Handler PC", e.consoleintr);
+  } else if (step === "F61") {
+    const s = e.samples || {};
+    for (const [label, key] of [["Before acquire", "beforeAcquire"], ["After acquire", "afterAcquire"], ["After tick update", "afterStore"]]) {
+      const sample = s[key];
+      rows.push([label, sample ? `locked=${sample.locked} · ticks=${sample.ticks}` : "Not recorded"]);
+    }
+  } else if (step === "F62") {
+    add("After release", e.afterReleaseSample ? `locked=${e.afterReleaseSample.locked} · ticks=${e.afterReleaseSample.ticks}` : null);
+    add("Held sample ticks", e.beforeReleaseSample?.ticks);
+  } else if (step === "D1") {
+    const processes = e.processSamples || [];
+    const summaries = [...new Map(processes.filter((p) => p?.pid != null).map((p) => [
+      `${p.pid}:${p.allocationGeneration ?? "unknown"}`,
+      `${p.name || "process"} PID ${p.pid}${p.allocationGeneration == null ? "" : ` · generation ${p.allocationGeneration}`} · ${p.state || "state not recorded"}`,
+    ])).values()];
+    add("Observed processes", summaries.join("; ") || "Not recorded");
+    add("Observed output", e.output?.wcOutputLine);
+    add("Blocking chain", e.blockingChain?.map((item) => `${item.name} · PID ${item.pid}`).join(" → "));
+  } else if (step === "E1") {
+    add("Transactions", e.transactionCount);
+    add("Write order", e.phasesOrdered ? "log data → header commit → home install → header clear" : "Not verified");
+    add("Hello-line transaction", (e.helloLineTransactionIds || []).join(", ") || "Not recorded");
+  } else if (step === "E2") {
+    add("Paired branches", e.transactionPairCount);
+    add("Before commit", e.beforeBranchNoHelloLine && e.beforeHelloHomeBytesUnchanged ? "no hello line; home bytes unchanged" : "Not verified");
+    add("After commit", e.afterBranchHelloLine && e.afterBlocksMatch ? "recovered logged bytes; hello line present" : "Not verified");
+    add("Headers cleared", e.allHeadersCleared ? "yes" : "Not verified");
+  }
+  return h("section", { class: "course-evidence-values", "aria-label": "Recorded guest values" },
+    h("h3", { text: "Recorded values" }),
+    h("p", { class: "course-evidence-note", text: "Values below come from this question’s verified guest evidence; they describe its recorded stop." }),
+    h("dl", { class: "course-evidence-grid" }, rows.map(([label, value]) => h("div", {}, h("dt", { text: label }), h("dd", { text: value })))));
 }
 
 function courseObservation(config, st) {
