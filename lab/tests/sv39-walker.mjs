@@ -72,14 +72,27 @@ try {
       mode: "Sv39", status: "fault", va: "0x20", rootPa: "0x1000", source: "fixture", access: "write", priv: "U", permissionFault: true, note: "permission fault",
       levels: [{ level: 0, vpnIndex: 0, pteAddr: "0x2010", pte: "0x4053", ppn: "0x10", leaf: true, error: "permission fault for write", flags: { V: true, R: true } }],
     });
-    return { bare, superpage, permissionFault, expectedPa: `0x${pa.toString(16)}` };
+    const states = (html) => {
+      const root = document.createElement("div"); root.innerHTML = html;
+      return {
+        selected: root.querySelector(".selected-entry")?.dataset.level || null,
+        unvisited: [...root.querySelectorAll(".pt-level-card.unvisited")].map(el => el.dataset.level),
+        heading: root.querySelector(".pt-diagram h4")?.textContent,
+      };
+    };
+    return { bare, superpage, permissionFault, states: { bare: states(bare), superpage: states(superpage), permissionFault: states(permissionFault) }, expectedPa: `0x${pa.toString(16)}` };
   });
   assert.match(fixtureViews.bare, /Bare identity interpretation: VA 0x1023 → PA 0x1023/);
+  assert.match(fixtureViews.bare, /No Sv39 VPN levels are traversed/);
+  assert.equal(fixtureViews.states.bare.selected, null, "Bare has no selected Sv39 PTE level");
   assert.doesNotMatch(fixtureViews.bare, /PTE recomputation agrees/);
   assert.match(fixtureViews.superpage, /VPN\[1\]/);
   assert(fixtureViews.superpage.includes(`Final PA ${fixtureViews.expectedPa}`));
   assert.match(fixtureViews.superpage, /leaf · access permitted by read-only interpretation/);
+  assert.equal(fixtureViews.states.superpage.selected, "1", "superpage terminal leaf is selected");
+  assert.deepEqual(fixtureViews.states.superpage.unvisited, ["0"], "lower level after superpage leaf is explicitly not visited");
   assert.match(fixtureViews.permissionFault, /leaf reached · permission fault/);
+  assert.equal(fixtureViews.states.permissionFault.selected, "0", "faulting terminal entry is selected");
   assert.doesNotMatch(fixtureViews.permissionFault, /leaf · access permitted/);
   await page.locator("#btnShell").click();
   await page.waitForFunction(() => /\$ $/.test(document.querySelector("#terminal")?.textContent || ""));
@@ -174,6 +187,7 @@ try {
   assert.match(dedicated.result, new RegExp(checks.walk.walk.pa));
   assert.match(dedicated.fields, /VPN\[2\].*VPN\[1\].*VPN\[0\].*Offset/s);
   assert.match(dedicated.path, /pointer to next table|leaf · access permitted/);
+  assert.equal(await page.locator(".pt-level-card.selected-entry").count(), 1, "exactly one terminal level is visibly selected");
   assert.equal(await page.locator(".pt-diagram").count(), 1, "dedicated view must render its own diagram");
   assert.equal(await page.locator("#inspectorBody h3", { hasText: "Raw memory read" }).count(), 0, "dedicated view excludes unrelated raw memory controls");
   assert.equal(await page.evaluate(() => document.activeElement?.id), "inspectorHeading", "handoff focuses destination heading");

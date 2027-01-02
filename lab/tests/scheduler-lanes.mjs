@@ -30,24 +30,36 @@ try{
  const d1=await clickAndCapture(page,/Trace echo hello \| wc/);
  assert.equal(d1.output?.wcOutputLine,"1 1 6");assert.equal(d1.output?.sawPrompt,true);
  await page.locator('[data-inspector="processes"]').click();await page.waitForFunction(()=>document.querySelectorAll(".scheduler-segment").length>0);
- const evidence=d1.processSamples||[];
+  const evidence=d1.processSamples||[];
+  const capturedGenerations=evidence.filter(p=>p.allocationGeneration!=null);
  const byPid=new Map();for(const p of evidence){if(!byPid.has(p.pid))byPid.set(p.pid,[]);byPid.get(p.pid).push(p)}
  const transitions=[...byPid].flatMap(([pid,xs])=>xs.slice(1).flatMap((x,i)=>x.state!==xs[i].state?[{pid,from:xs[i].state,to:x.state,fromTick:xs[i].tick,toTick:x.tick}]:[]));
  const children=[...new Set([...(d1.echoPids||[]),...(d1.wcPids||[])])];
-  const rendered=await page.evaluate(()=>({segments:[...document.querySelectorAll(".scheduler-segment")].map(e=>({pid:Number(e.dataset.pid),tick:e.dataset.tick,state:e.dataset.state,source:e.dataset.source,owned:e.dataset.owned==="true",chan:e.dataset.chan,hasSpan:e.hasAttribute("data-from")||e.hasAttribute("data-to")})),owners:[...document.querySelectorAll(".scheduler-owner")].map(e=>({pid:Number(e.dataset.pid),tick:e.dataset.tick,owned:e.dataset.owned}))}));
+   const rendered=await page.evaluate(()=>({segments:[...document.querySelectorAll(".scheduler-segment")].map(e=>({pid:Number(e.dataset.pid),generation:e.dataset.generation||null,tick:e.dataset.tick,state:e.dataset.state,source:e.dataset.source,owned:e.dataset.owned==="true",chan:e.dataset.chan,hasSpan:e.hasAttribute("data-from")||e.hasAttribute("data-to"),width:getComputedStyle(e).width})),lanes:[...document.querySelectorAll(".scheduler-lane")].map(e=>({pid:e.dataset.lanePid,generation:e.dataset.laneGeneration,label:e.innerText})),shapes:Object.fromEntries(["running","runnable","sleeping","zombie"].map(state=>{const e=document.querySelector(`.scheduler-segment.state-${state}`),c=e&&getComputedStyle(e);return [state,c?`${c.borderRadius}|${c.transform}|${c.clipPath}`:null]})),owners:[...document.querySelectorAll(".scheduler-owner")].map(e=>({pid:Number(e.dataset.pid),tick:e.dataset.tick,owned:e.dataset.owned,text:e.textContent}))}));
+  if(process.env.SCHEDULER_DESKTOP_SCREENSHOT) await page.locator(".scheduler-lanes").screenshot({path:process.env.SCHEDULER_DESKTOP_SCREENSHOT});
   assert(rendered.segments.every(s=>!s.hasSpan),"samples must not encode inferred state spans");
  assert(transitions.length>0,`no distinct-state PID transition in lesson samples: ${JSON.stringify(evidence)}`);
   const renderedTransitions=transitions.filter(t=>rendered.segments.some(s=>s.pid===t.pid&&s.tick===t.fromTick&&s.state===t.from)&&rendered.segments.some(s=>s.pid===t.pid&&s.tick===t.toTick&&s.state===t.to));
   assert(renderedTransitions.length>0,`point samples did not retain transition endpoints ${JSON.stringify(transitions)}; rendered=${JSON.stringify(rendered.segments)}`);
+  assert(rendered.segments.every(s=>parseFloat(s.width)>=12),"sample points must stay visibly sized on desktop");
+  assert.equal(new Set(Object.values(rendered.shapes)).size,4,`state marker shapes should differ non-color: ${JSON.stringify(rendered.shapes)}`);
+  if(capturedGenerations.length){
+    const generationKeys=new Set(capturedGenerations.map(p=>`${p.pid}:${p.allocationGeneration}`));
+    assert([...generationKeys].every(key=>rendered.segments.some(s=>`${s.pid}:${s.generation}`===key)),
+      `captured allocation generations must identify rendered lanes: ${JSON.stringify([...generationKeys])}`);
+    assert([...generationKeys].every(key=>rendered.lanes.some(l=>`${l.pid}:${l.generation}`===key&&l.label.includes(`gen ${key.split(":")[1]}`))),
+      `available allocation identity must be visible in lane label: ${JSON.stringify(rendered.lanes)}`);
+  }
  for(const pid of children)assert(rendered.segments.some(s=>s.pid===pid),`missing pipeline child lane pid=${pid}; echo=${JSON.stringify(d1.echoPids)} wc=${JSON.stringify(d1.wcPids)}`);
  const ownerSeries=[...rendered.owners].sort((a,b)=>BigInt(a.tick)<BigInt(b.tick)?-1:BigInt(a.tick)>BigInt(b.tick)?1:0);
  const ownerPair=ownerSeries.slice(1).map((x,i)=>({fromPid:ownerSeries[i].pid,toPid:x.pid,fromTick:ownerSeries[i].tick,toTick:x.tick})).find(x=>x.fromPid!==x.toPid);
  assert(ownerPair,`no observed hart-0 ownership transition in D capture; markers=${JSON.stringify(rendered.owners)} samples=${JSON.stringify(evidence)}`);
  const ownershipTransition=ownerPair;
- assert(rendered.owners.every(x=>x.owned==="true"));
+  assert(rendered.owners.every(x=>x.owned==="true"));
+  assert(rendered.owners.every(x=>x.text==="◆"),"hart ownership uses a separate visible diamond marker");
  assert(await page.locator(".scheduler-boundary").innerText().then(x=>x.includes("Recording since")));
  assert(await page.locator(".scheduler-segment.state-sleeping[data-chan]:not([data-chan=''])").count()>0);
-  assert(await page.locator(".scheduler-lanes").innerText().then(x=>x.includes("Each mark is one point sample")));
+   assert(await page.locator(".scheduler-lanes").innerText().then(x=>x.includes("Each marker is one observed point")));
   const chosen=renderedTransitions[0], sampleTick=chosen.fromTick;
   const sampleButton=page.locator(`.scheduler-segment[data-pid="${chosen.pid}"][data-tick="${sampleTick}"]`);
   await sampleButton.focus();
@@ -61,6 +73,7 @@ try{
   assert.equal(await page.evaluate(()=>document.activeElement?.getAttribute("aria-pressed")),"true","keyboard selection must retain focus on the persistent selected point");
   assert.equal(await page.evaluate(()=>scrollY),scrollBefore,"view-only selection must preserve scroll position");
   assert.equal(beforeRestore.wire,await page.evaluate(()=>window.__workerWire.length),"view-only sample selection must not issue worker RPC");
+  assert.equal(await sampleButton.getAttribute("aria-pressed"),"true","selected point has a non-color selected state");
   await page.locator(".scheduler-selection button").click();
   await page.waitForFunction(()=>window.__workerWire.some(x=>x.direction==="request"&&x.type==="seek"));
   const seek=await page.evaluate(()=>window.__workerWire.filter(x=>x.type==="seek"));
@@ -77,11 +90,13 @@ try{
   assert.equal(mobile.selection,false,"restore discontinuity must invalidate the prior sample selection");
   const retained=page.locator(".scheduler-segment").first();
   await retained.focus();
+  const mobileMarkerWidth=await retained.evaluate(el=>parseFloat(getComputedStyle(el).width));
+  assert(mobileMarkerWidth>=12,`mobile point marker is too small: ${mobileMarkerWidth}px`);
   await page.keyboard.press("Enter");
   await page.waitForSelector(".scheduler-selection");
   await page.locator(".scheduler-lanes-controls button").click();
   await page.waitForFunction(()=>!document.querySelector(".scheduler-selection"));
   assert(await page.locator(".scheduler-segment").count()>=1,"clearing samples should restart from fresh observed points");
   if(process.env.SCHEDULER_SCREENSHOT) await page.screenshot({path:process.env.SCHEDULER_SCREENSHOT,fullPage:true});
-  console.log(JSON.stringify({verdict:"PASS",buildId:manifest.buildId,revision,transitions,ownershipTransition,ownerMarkers:rendered.owners,children,renderedTransitions,seek,seekReply,geometry,mobile},null,2));
+  console.log(JSON.stringify({verdict:"PASS",buildId:manifest.buildId,revision,transitions,ownershipTransition,ownerMarkers:rendered.owners,allocationGenerations:[...new Set(capturedGenerations.map(p=>p.allocationGeneration))],children,renderedTransitions,seek,seekReply,geometry,mobile},null,2));
 }finally{await browser?.close();await new Promise(ok=>server.close(ok));}

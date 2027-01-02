@@ -28,7 +28,8 @@ try {
   page.setDefaultTimeout(timeoutMs);
   const pageErrors = [];
   page.on("pageerror", e => pageErrors.push(e.message));
-  await page.goto(`http://127.0.0.1:${server.address().port}/`, { waitUntil: "load" });
+  page.on("dialog", dialog => dialog.accept()); // Explicitly confirm the fixture's disposable guest restart.
+  await page.goto(`http://127.0.0.1:${server.address().port}/?labUiTest`, { waitUntil: "load" });
   await page.waitForFunction(() => /build [0-9a-f]+/i.test(document.querySelector("#buildLabel")?.textContent || "") && !document.querySelector("#btnFollow")?.disabled, null, { timeout: timeoutMs });
   await page.locator('.tab[data-inspector="guided"]').click();
   await page.locator("select").selectOption("B");
@@ -85,6 +86,53 @@ try {
   }
   assert.match(String(b4.byteStages["uart-tx"].seq), /^0x[0-9a-f]+(?:, 0x[0-9a-f]+){4}$/i);
   assert.equal(b4.outputDeltaHex, "68656c6c6f");
+  const missingJourney = await page.evaluate(() => {
+    const html = window.__XV6_LAB_UI_TEST__.renderByteJourney({ stages: {
+      "user-buffer": { observed: true, point: "sample", pc: "0x1000", tick: "0x10", bytesHex: "68656c6c6f" },
+      "kernel-copy": { observed: true, point: "sample present, bytes missing", pc: "0x2000", tick: "0x20" },
+    } });
+    const root = document.createElement("div"); root.innerHTML = html;
+    return [...root.querySelectorAll(".byte-stage")].map(stage => ({
+      ordinal: stage.dataset.ordinal, key: stage.dataset.stage, observed: stage.dataset.observed,
+      indices: [...stage.querySelectorAll(".byte-cell")].map(cell => cell.dataset.index),
+      unavailable: stage.querySelectorAll('.byte-cell[data-unavailable="true"]').length,
+      inferredBytes: [...stage.querySelectorAll(".byte-cell")].filter(cell => cell.dataset.byte).length,
+      observedLabel: !!stage.querySelector(".label-observed"),
+      note: stage.querySelector("p")?.textContent,
+    }));
+  });
+  assert.deepEqual(missingJourney.map(x => x.ordinal), ["1", "2", "3", "4"]);
+  assert.deepEqual(missingJourney.map(x => x.key), ["user-buffer", "kernel-copy", "uart-tx", "terminal-output"]);
+  assert.deepEqual(missingJourney[0].indices, ["0", "1", "2", "3", "4"]);
+  assert(missingJourney.slice(1).every(x => x.observed === "false" && x.unavailable === 5 && x.inferredBytes === 0 && !x.observedLabel),
+    `missing stage must visibly remain unavailable, not inferred: ${JSON.stringify(missingJourney)}`);
+  assert.match(missingJourney[1].note, /sample was recorded, but its byte values are unavailable/i,
+    "recorded stage without values must not be labeled as observed bytes");
+  const trapFixture = await page.evaluate(() => {
+    const html = window.__XV6_LAB_UI_TEST__.renderTrapFilmstrip([
+      { seq: "12", kind: "trap", code: 8, fromPriv: 0, toPriv: 1, before: "0x1", after: "0x2", pc: "0x1000" },
+      { seq: "13", kind: "trap_return", toPriv: 0, before: "0x2", after: "0x3", target: "0x2000" },
+    ], { position: { cycles: "0x3" }, stop: { reason: "trap_filter" } });
+    const root = document.createElement("div"); root.innerHTML = html;
+    return { text: root.textContent, roles: [...root.querySelectorAll(".trap-event-role")].map(x => x.textContent),
+      seqs: [...root.querySelectorAll(".trap-event-sequence")].map(x => x.textContent),
+      boundaries: [...root.querySelectorAll(".trap-event-boundary")].map(x => x.textContent) };
+  });
+  assert.deepEqual(trapFixture.roles, ["ENTRY", "RETURN"]);
+  assert.deepEqual(trapFixture.seqs, ["Event #12 · trap", "Event #13 · trap_return"]);
+  assert.deepEqual(trapFixture.boundaries, ["0x1 → 0x2", "0x2 → 0x3"]);
+  assert.match(trapFixture.text, /User.*Supervisor/);
+  const modeEvidence = await page.evaluate(() => ({
+    machine: window.__XV6_LAB_UI_TEST__.eventBrief({ kind: "trap", code: 3, fromPriv: 3, toPriv: 0 }),
+    absent: window.__XV6_LAB_UI_TEST__.eventBrief({ kind: "trap", code: 3, fromPriv: null, toPriv: 1 }),
+    strip: window.__XV6_LAB_UI_TEST__.renderTrapFilmstrip([
+      { seq: "20", kind: "trap", fromPriv: null, toPriv: 3, before: "0x4", after: "0x5" },
+      { seq: "21", kind: "trap_return", toPriv: 3, before: "0x5", after: "0x6" },
+    ], { position: { cycles: "0x6" }, stop: { reason: "trap_filter" } }),
+  }));
+  assert.match(modeEvidence.machine, /from M · Machine to U · User/);
+  assert.match(modeEvidence.absent, /from unavailable to S · Supervisor/);
+  assert.match(modeEvidence.strip, /unavailable → M · Machine/);
 
   const b5 = await captureStep("Rewind, replay hello, and find the separate newline write");
   assert(["position", "output", "events"].every(x => b5.restored?.verified?.includes(x)), "seek must report verified replay dimensions");
@@ -98,11 +146,41 @@ try {
 
   await page.locator('[data-inspector="traps"]').click();
   await page.locator(".byte-journey").waitFor({ timeout: 10_000 });
+  const trapOriginFilter = page.locator('select[aria-label="Trap origin privilege filter"]');
+  assert.deepEqual(await trapOriginFilter.locator("option").evaluateAll(options => options.map(option => ({ value: option.value, label: option.textContent }))), [
+    { value: "1", label: "From User (U)" }, { value: "2", label: "From Supervisor (S)" }, { value: "15", label: "Any origin (U/S/M)" },
+  ], "contextual labels preserve the existing origin privilege mask values");
   const columns = await page.locator(".byte-stage").evaluateAll(nodes => nodes.map(n => ({ stage: n.dataset.stage, bytes: n.dataset.bytes, observed: !!n.querySelector(".label-observed") })));
   assert.deepEqual(columns.map(c => c.stage), ["user-buffer", "kernel-copy", "uart-tx", "terminal-output"]);
   assert(columns.every(c => c.bytes === "68656c6c6f" && c.observed), `all byte-journey columns must show observed hello bytes: ${JSON.stringify(columns)}`);
-  const screenshot = `/tmp/opencode/byte-journey-${Date.now()}.png`;
-  await page.screenshot({ path: screenshot, fullPage: true });
+  const byteLayout = await page.evaluate(() => ({
+    stages: [...document.querySelectorAll(".byte-stage")].map(stage => ({
+      ordinal: stage.dataset.ordinal,
+      indices: [...stage.querySelectorAll(".byte-cell")].map(cell => cell.dataset.index),
+      bytes: [...stage.querySelectorAll(".byte-cell")].map(cell => cell.dataset.byte),
+    })),
+    question: document.querySelector(".byte-journey h3")?.textContent,
+    width: document.querySelector(".byte-journey-grid")?.getBoundingClientRect().width,
+    columns: getComputedStyle(document.querySelector(".byte-journey-grid")).gridTemplateColumns,
+  }));
+  assert.deepEqual(byteLayout.stages.map(x => x.ordinal), ["1", "2", "3", "4"]);
+  assert(byteLayout.stages.every(x => JSON.stringify(x.indices) === JSON.stringify(["0", "1", "2", "3", "4"])));
+  assert(byteLayout.stages.every(x => x.bytes.every(Boolean)));
+  assert.match(byteLayout.question, /five hello bytes/);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const mobileByteLayout = await page.locator(".byte-journey-grid").evaluate(el => ({
+    width: el.getBoundingClientRect().width,
+    columns: getComputedStyle(el).gridTemplateColumns,
+    stageCount: el.querySelectorAll(".byte-stage").length,
+    stageRects: [...el.querySelectorAll(".byte-stage")].map(stage => stage.getBoundingClientRect().top),
+  }));
+  assert.equal(mobileByteLayout.stageCount, 4);
+  assert(mobileByteLayout.stageRects[0] < mobileByteLayout.stageRects[1] &&
+    mobileByteLayout.stageRects[1] < mobileByteLayout.stageRects[2] &&
+    mobileByteLayout.stageRects[2] < mobileByteLayout.stageRects[3], `390px journey must stack stages in order: ${JSON.stringify(mobileByteLayout)}`);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const screenshot = process.env.BYTE_JOURNEY_SCREENSHOT || null;
+  if (screenshot) await page.locator(".byte-journey").screenshot({ path: screenshot });
   assert.deepEqual(pageErrors, [], `page errors: ${JSON.stringify(pageErrors)}`);
 
   const evidence = {
@@ -115,7 +193,7 @@ try {
       B4: { visited: b4.visited, returnCount: b4.a0, stageHex: b4.stageHex, outputDeltaHex: b4.outputDeltaHex },
       B5: { restored: b5.restored.verified, replayReturn: b5.replay.recordedReturn, replayA0: b5.replay.a0, replayBytes: b5.replay.lastFiveBytes, newline: b5.newline },
     },
-    byteJourneyColumns: columns, screenshot, pageErrors,
+    byteJourneyColumns: columns, missingJourney, trapFixture, byteLayout, mobileByteLayout, screenshot, pageErrors,
   };
   console.log(`PASS byte-journey B buildId=${manifest.buildId} browser=${browser.version()}`);
   console.log(JSON.stringify(evidence, null, 2));
