@@ -1005,6 +1005,8 @@ function pageTableDisposition(w, level) {
 }
 
 function renderPageTablesView(w, wrap) {
+  let recompute = null;
+  let evidence = null;
   const va = toBN(w.va);
   const vpn = [2, 1, 0].map((level) => Number((va >> BigInt(30 - 9 * (2 - level))) & 0x1ffn));
   const offset = va & 0xfffn;
@@ -1030,14 +1032,16 @@ function renderPageTablesView(w, wrap) {
     let fieldButtons = [];
     const updateSelection = (levelNo, button) => {
       fieldButtons.forEach((el) => el.setAttribute("aria-pressed", String(el === button)));
-      diagram.querySelectorAll(".pt-level-card").forEach((el) => el.classList.toggle("picked", Number(el.dataset.level) === levelNo));
+      diagram.querySelectorAll(".pt-table").forEach((el) => el.classList.toggle("picked", Number(el.dataset.level) === levelNo));
       const level = byLevel.get(levelNo);
-      explanation.replaceChildren();
-      explanation.append(h("strong", { text: `VPN[${levelNo}] · index ${vpn[2 - levelNo]}` }));
       if (!level) {
-        explanation.append(h("p", { text: `L${levelNo} was not visited. No PTE address, entry, flags, or availability is inferred.` }));
+        explanation.replaceChildren(h("strong", { text: `VPN[${levelNo}] · index ${vpn[2 - levelNo]}` }),
+          h("p", { text: `L${levelNo} was not visited. No PTE address, entry, flags, or availability is inferred.` }));
         return;
       }
+      levelTriggers.set(levelNo, button);
+      explanation.replaceChildren();
+      explanation.append(h("strong", { text: `VPN[${levelNo}] · index ${vpn[2 - levelNo]}` }));
       const prev = byLevel.get(levelNo + 1);
       const tableBase = levelNo === 2 ? (w.rootPa ? toBN(w.rootPa) : null) : (prev?.nextTable ? toBN(prev.nextTable) : null);
       const byteOffset = BigInt(vpn[2 - levelNo]) * 8n;
@@ -1070,6 +1074,8 @@ function renderPageTablesView(w, wrap) {
       } else if (level.nextTable) explanation.append(h("p", { class: "mono", text: `Non-leaf next table base: ${level.nextTable}.` }));
       const terminal = (w.levels || []).find((entry) => entry.leaf || entry.error)?.level ?? (w.levels || []).at(-1)?.level ?? null;
       explanation.append(h("p", { text: levelNo === terminal ? "Role: true terminal/fault level." : "Role: selected level; not the walk terminal/fault level." }));
+      zoom = { kind: "level", level: levelNo };
+      paintZoom(button);
     };
     const fields = h("div", { class: "sv39-bitfield", role: "group", "aria-label": "Sv39 virtual address fields" },
       ...[
@@ -1077,29 +1083,157 @@ function renderPageTablesView(w, wrap) {
         ["VPN[1]", "29:21", vpn[1], "vpn1"],
         ["VPN[0]", "20:12", vpn[2], "vpn0"],
         ["Offset", "11:0", `0x${offset.toString(16)}`, "offset"],
-      ].map(([name, range, value, cls]) => h(cls.startsWith("vpn") ? "button" : "div", { class: `sv39-bit ${cls}`, type: cls.startsWith("vpn") ? "button" : undefined, "aria-pressed": cls.startsWith("vpn") ? "false" : undefined, "data-vpn-level": cls.startsWith("vpn") ? cls.slice(-1) : undefined, onclick: cls.startsWith("vpn") ? (event) => updateSelection(Number(cls.slice(-1)), event.currentTarget) : undefined },
+      ].map(([name, range, value, cls]) => h(cls.startsWith("vpn") ? "button" : "div", { class: `sv39-bit ${cls}`, type: cls.startsWith("vpn") ? "button" : undefined, disabled: cls.startsWith("vpn") && !byLevel.has(Number(cls.slice(-1))), "aria-label": cls.startsWith("vpn") && !byLevel.has(Number(cls.slice(-1))) ? `${name} index ${value} not visited; drill-down unavailable` : undefined, "aria-pressed": cls.startsWith("vpn") ? "false" : undefined, "data-vpn-level": cls.startsWith("vpn") ? cls.slice(-1) : undefined, onclick: cls.startsWith("vpn") ? (event) => updateSelection(Number(cls.slice(-1)), event.currentTarget) : undefined },
         h("strong", { text: name }), h("span", { text: `bits ${range}` }), h("code", { text: typeof value === "number" ? `index ${value}` : value }))));
     fieldButtons = [...fields.querySelectorAll("button")];
     diagram.append(fields);
-    const path = h("div", { class: "pt-level-path", "aria-label": "Root to PTE levels" });
-    path.append(h("div", { class: "pt-root", text: `${w.source || "Selected root"} · root PA ${w.rootPa || "unavailable"}` }));
     const terminalLevel = (w.levels || []).find((entry) => entry.leaf || entry.error)?.level ?? (w.levels || []).at(-1)?.level ?? null;
+    const path = h("div", { class: "pt-tree", "aria-label": "Directed Sv39 table walk" });
+    let zoom = { kind: "overview" };
+    const zoomBar = h("nav", { class: "pt-zoom", "aria-label": "Page-table diagram zoom" });
+    const levelNodes = new Map();
+    const entryViews = new Map();
+    const levelTriggers = new Map();
+    const entryTriggers = new Map();
+    let overviewResult = null;
+    let overviewNote = null;
+    const paintZoom = (focusTarget = null) => {
+      zoomBar.replaceChildren();
+      const crumb = (label, kind, level) => h("button", { class: "btn small", text: label, "aria-current": zoom.kind === kind && (level === undefined || level === zoom.level) ? "step" : undefined, onclick: () => {
+        const priorLevel = zoom.level;
+        const focus = kind === "overview" ? levelTriggers.get(priorLevel) : kind === "level" ? entryTriggers.get(level) : null;
+        zoom = { kind, level };
+        paintZoom(focus);
+      } });
+      zoomBar.append(crumb("Whole walk", "overview"));
+      if (zoom.kind !== "overview") {
+        zoomBar.append(h("span", { "aria-hidden": "true", text: "›" }), crumb(`L${zoom.level}`, "level", zoom.level));
+        if (zoom.kind === "entry") zoomBar.append(h("span", { "aria-hidden": "true", text: "›" }), h("span", { class: "pt-zoom-current", "aria-current": "step", text: "Selected PTE" }));
+      }
+      for (const [n, node] of levelNodes) node.hidden = zoom.kind !== "overview" && zoom.level !== n;
+      for (const row of diagram.querySelectorAll(".pt-row.schematic,.pt-gap")) row.hidden = zoom.kind !== "level";
+      for (const marker of diagram.querySelectorAll(".pt-overview-ellipsis")) marker.hidden = zoom.kind !== "overview";
+      for (const edge of diagram.querySelectorAll(".pt-edge")) {
+        const n = Number(edge.dataset.edgeLevel);
+        edge.hidden = zoom.kind !== "overview" && n !== zoom.level && n !== zoom.level + 1;
+      }
+      for (const edge of diagram.querySelectorAll(".pt-index-edge")) edge.hidden = zoom.kind !== "overview" && Number(edge.dataset.indexLevel) !== zoom.level;
+      for (const [n, node] of entryViews) node.hidden = zoom.kind !== "entry" || zoom.level !== n;
+      if (overviewResult) overviewResult.hidden = zoom.kind !== "overview";
+      explanation.hidden = zoom.kind !== "level";
+      fields.hidden = zoom.kind === "entry";
+      summary.hidden = zoom.kind === "entry";
+      recompute?.toggleAttribute("hidden", zoom.kind === "entry");
+      evidence?.toggleAttribute("hidden", zoom.kind === "entry");
+      if (overviewNote) overviewNote.hidden = zoom.kind === "entry";
+      diagram.dataset.zoom = zoom.kind;
+      diagram.setAttribute("aria-label", zoom.kind === "overview" ? "Whole directed Sv39 table walk" : zoom.kind === "entry" ? `Selected PTE at level ${zoom.level}` : `Zoomed to level ${zoom.level}`);
+      focusTarget?.focus?.({ preventScroll: true });
+    };
+    diagram.append(zoomBar);
+    path.append(h("div", { class: "pt-root", text: `satp root · ${w.source || "selected root"} · physical base ${w.rootPa || "unavailable"} · 4 KiB table / 512 entries` }));
     for (const levelNo of [2, 1, 0]) {
       const level = byLevel.get(levelNo);
       const selected = levelNo === terminalLevel;
-      const card = h("article", { class: `pt-level-card vpn${levelNo} ${level ? (level.error ? "fault" : "visited") : "unvisited"}${selected ? " terminal-entry" : ""}`, "data-level": String(levelNo), "data-vpn-index": String(vpn[2 - levelNo]), "aria-label": `Level ${levelNo}${selected ? ", terminal or fault level" : ""}` });
-      card.append(h("h5", { text: `L${levelNo} · VPN[${levelNo}]` }));
-      card.append(h("p", { class: "pt-index-link", text: `Address field: VPN[${levelNo}] index ${vpn[2 - levelNo]}` }));
-      card.append(level
-        ? h("p", { class: "mono small", text: `PTE location ${level.pteAddr} · PPN ${level.ppn}` })
-        : h("p", { class: "mono small", text: "PTE location — (not visited)" }));
-      card.append(h("strong", { text: pageTableDisposition(w, level) }));
-      path.append(card);
+      const base = levelNo === 2 ? w.rootPa : byLevel.get(levelNo + 1)?.nextTable;
+      path.append(h("div", { class: "pt-index-edge", "data-index-level": String(levelNo), "aria-label": `VA VPN ${levelNo} selects row index ${vpn[2-levelNo]} in level ${levelNo} table` }, h("span", { text: `VA VPN[${levelNo}] = ${vpn[2-levelNo]} selects row [${vpn[2-levelNo]}]` }), h("b", { "aria-hidden": "true", text: "↓" })));
+      const table = h("article", { class: `pt-table vpn${levelNo} ${level ? (level.error ? "fault" : "visited") : "unvisited"}${selected ? " terminal-entry" : ""}`, "data-level": String(levelNo), "data-vpn-index": String(vpn[2 - levelNo]), "aria-label": `Level ${levelNo} page table, selected index ${vpn[2 - levelNo]}` });
+      levelNodes.set(levelNo, table);
+      const zoomTarget = h(base ? "button" : "div", { class: "pt-zoom-target", type: base ? "button" : undefined, "aria-label": base ? `Zoom into level ${levelNo} table` : `Level ${levelNo} table unavailable because the preceding walk stage was not visited`, "aria-disabled": base ? undefined : "true", onclick: base ? (event) => { levelTriggers.set(levelNo, event.currentTarget); zoom = { kind: "level", level: levelNo }; paintZoom(event.currentTarget); } : undefined },
+        h("h5", { text: `L${levelNo} · VPN[${levelNo}] = ${vpn[2 - levelNo]}` }),
+        h("span", { class: "mono", text: `table PA ${base || "unavailable"} · 512 × 8-byte PTEs${base ? " · zoom ↗" : " · not reached"}` }));
+      table.append(h("header", {}, zoomTarget));
+      const rows = h("div", { class: "pt-rows", role: "list", "aria-label": `Schematic rows around selected index ${vpn[2 - levelNo]}` });
+      const index = vpn[2 - levelNo];
+      const neighbors = [...new Set([Math.max(0,index-2),Math.max(0,index-1),index,Math.min(511,index+1),Math.min(511,index+2)])].sort((a,b)=>a-b);
+      let last = null;
+      for (const n of neighbors) {
+        if (last !== null && n > last + 1) rows.append(h("div", { class: "pt-gap", text: `⋯ entries ${last + 1}–${n - 1} not shown ⋯` }));
+        last = n;
+        const chosen = n === index;
+        const row = h(chosen && level ? "button" : "div", { class: `pt-row ${chosen ? (level?.error ? "chosen fault" : level ? "chosen" : "chosen unvisited") : "schematic"}`, type: chosen && level ? "button" : undefined, role: chosen && level ? undefined : "listitem", "aria-label": chosen ? `Selected index ${n}, ${level ? "observed by software walk; zoom to PTE" : "not visited"}` : `Index ${n}, schematic neighbor; not inspected`, "data-selected-index": chosen ? String(n) : undefined, onclick: chosen && level ? (event) => { entryTriggers.set(levelNo, event.currentTarget); levelTriggers.set(levelNo, table.querySelector(".pt-zoom-target")); zoom = { kind: "entry", level: levelNo }; paintZoom(entryViews.get(levelNo)); } : undefined });
+        row.append(h("b", { text: `[${n}]` }), h("span", { text: chosen ? (level ? `PTE @ ${level.pteAddr}` : "selected entry not visited; no PTE evidence") : "neighbor · not inspected" }));
+        if (chosen && level) row.append(h("span", { class: "pt-row-result", text: level.nextTable ? `PPN ${level.ppn} → next table ${level.nextTable}` : level.leaf ? `PPN ${level.ppn} → leaf${level.error ? ` · ${level.error}` : ""}` : pageTableDisposition(w, level) }));
+        rows.append(row);
+      }
+      rows.append(h("div", { class: "pt-overview-ellipsis", role: "listitem", text: "⋯ other entries not inspected ⋯", "aria-label": "Other entries in this 512-entry table are not shown or inspected" }));
+      table.append(rows);
+      path.append(table);
+      if (level) {
+        const entryView = h("section", { class: "pt-entry-context", tabindex: "-1", hidden: true, "aria-label": `Selected level ${levelNo} PTE details` },
+          h("h5", { text: `Selected PTE · L${levelNo} · address ${level.pteAddr}` }),
+          h("p", { class: "mono", text: `Raw ${level.pte} · PPN ${level.ppn} · ${pageTableDisposition(w, level)}` }),
+          h("p", { text: `Flags: ${Object.entries(level.flags || {}).map(([name,value])=>`${name} ${value === true ? "set" : value === false ? "clear" : "unavailable"}`).join(" · ") || "unavailable"}` }));
+        const rawEntry = level.pte ? toBN(level.pte) : null;
+        const fields = [["Reserved","63:54","reserved",rawEntry === null ? null : `0x${((rawEntry >> 54n) & 0x3ffn).toString(16)}`],
+          ["PPN","53:10","physical page number",level.ppn || null],
+          ["RSW","9:8","reserved for supervisor software",rawEntry === null ? null : `0x${((rawEntry >> 8n) & 3n).toString(16)}`],
+          ...[["D",7,"dirty"],["A",6,"accessed"],["G",5,"global"],["U",4,"user"],["X",3,"execute"],["W",2,"write"],["R",1,"read"],["V",0,"valid"]].map(([name,bit,meaning]) => [name,String(bit),meaning,rawEntry === null ? null : String(Number((rawEntry >> BigInt(bit)) & 1n))])];
+        const bitgrid = h("div", { class: "pt-pte-bits" });
+        for (const [name,range,meaning,value] of fields) bitgrid.append(h("div", { class: `pt-pte-bit ${name === "Reserved" || name === "RSW" ? "reserved" : ""}` }, h("b", { text: range }), h("strong", { text: name }), h("code", { text: value === null ? "not available" : value }), h("small", { text: meaning })));
+        entryView.append(bitgrid, h("p", { class: "note", text: "Reserved fields are not decoded as supported extensions; RSW is reserved for supervisor software." }));
+        entryViews.set(levelNo, entryView);
+        path.append(entryView);
+      }
+      if (level?.nextTable) path.append(h("div", { class: "pt-edge", "data-edge-level": String(levelNo), "aria-label": `Directed edge from level ${levelNo} selected PTE PPN to next table base` }, h("span", { text: `PPN ${level.ppn} × 4096 → next base ${level.nextTable}` }), h("b", { "aria-hidden": "true", text: "↓" })));
+      else if (level?.leaf) path.append(h("div", { class: `pt-edge ${level.error ? "stopped" : "leaf-edge"}`, "data-edge-level": String(levelNo), "aria-label": level.error ? "Walk terminates at leaf with fault; no physical address" : "Leaf PPN and page offset form physical address" }, h("span", { text: level.error ? `leaf reached · ${level.error} · no translated PA` : "leaf reached · PPN-derived base joins VA page offset" }), h("b", { "aria-hidden": "true", text: level.error ? "⊣" : "↓" })));
     }
-    diagram.append(explanation);
-    path.append(h("div", { class: `pt-result ${w.status === "ok" ? "visited" : "fault"}`, text: w.status === "ok" && w.pa ? `Final PA ${w.pa}` : `No physical address · ${w.note || "walk did not produce a PA"}` }));
+    diagram.append(path, explanation);
+    const leaf = (w.levels || []).find((entry) => entry.leaf);
+    if (leaf) {
+      const raw = leaf.pte ? toBN(leaf.pte) : null;
+      const bits = [
+        ["Reserved", "63:54", "reserved / not interpreted", raw === null ? null : Number((raw >> 54n) & 0x3ffn).toString(16)],
+        ["PPN", "53:10", "physical page number", leaf.ppn || null],
+        ["RSW", "9:8", "reserved for supervisor software", raw === null ? null : Number((raw >> 8n) & 3n).toString(16)],
+        ...[["D",7],["A",6],["G",5],["U",4],["X",3],["W",2],["R",1],["V",0]].map(([name,bit]) => [name,`${bit}`,name === "D" ? "dirty" : name === "A" ? "accessed" : name === "G" ? "global" : name === "U" ? "user" : name === "X" ? "execute" : name === "W" ? "write" : name === "R" ? "read" : "valid",raw === null ? null : String(Number((raw >> BigInt(bit)) & 1n))]),
+      ];
+      const layout = h("section", { class: `pt-pte-layout ${leaf.error ? "fault" : ""}`, "aria-label": "Selected leaf PTE bit layout" });
+      layout.append(h("h5", { text: `Selected leaf PTE · ${leaf.pte}` }));
+      const bitgrid = h("div", { class: "pt-pte-bits" });
+      for (const [name,range,meaning,value] of bits) bitgrid.append(h("div", { class: `pt-pte-bit ${name === "Reserved" || name === "RSW" ? "reserved" : ""}` }, h("b", { text: range }), h("strong", { text: name }), h("code", { text: value === null ? "not available" : value }), h("small", { text: meaning })));
+      layout.append(bitgrid, h("p", { class: "note", text: "Reserved bits are shown as reserved, not decoded as supported features. RSW is reserved for supervisor software; extension-specific meaning is not inferred." }));
+      entryViews.set(leaf.level, layout);
+      layout.setAttribute("tabindex", "-1");
+      layout.append(h("button", { class: "btn small", text: "Zoom out to level", onclick: () => { zoom = { kind: "level", level: leaf.level }; paintZoom(entryTriggers.get(leaf.level)); } }));
+      path.append(layout);
+    }
+    if (w.status === "ok" && w.pa) {
+      const offsetBits = leaf ? 12 + 9 * leaf.level : 12;
+      const mask = (1n << BigInt(offsetBits)) - 1n;
+      const base = leaf ? (toBN(leaf.ppn) << 12n) & ~mask : null;
+      const pageOffset = va & mask;
+      const paNode = h("section", { class: "pt-pa-converge", "aria-label": "Physical address construction" },
+        h("div", { class: "pt-pa-input" }, h("strong", { text: `Leaf base ${base === null ? "unavailable" : hx(base)}` }), h("span", { text: `from PPN ${leaf?.ppn || "unavailable"}` })),
+        h("b", { class: "pt-plus", "aria-hidden": "true", text: "+" }),
+        h("div", { class: "pt-pa-input" }, h("strong", { text: hx(pageOffset) }), h("span", { text: `VA page-offset bits ${offsetBits - 1}:0${offsetBits > 12 ? ` (includes lower VPN bits for L${leaf.level} superpage)` : ""}` })),
+        h("b", { class: "pt-equals", "aria-hidden": "true", text: "=" }),
+        h("div", { class: "pt-pa-output", text: `PA ${w.pa}` }));
+      entryViews.get(leaf?.level)?.append(paNode);
+      if (!leaf) diagram.append(paNode);
+    } else {
+      const noPa = h("div", { class: "pt-no-pa", role: "note", text: `No physical address: ${w.note || (terminalLevel === null ? "walk did not inspect a PTE" : "walk stopped or faulted before a permitted translation")}. No leaf/PA is inferred.` });
+      entryViews.get(leaf?.level)?.append(noPa);
+      if (!leaf) diagram.append(noPa);
+    }
     diagram.append(path);
-    diagram.append(h("p", { class: "note", text: "Color and field labels connect VPN[2], VPN[1], and VPN[0] to L2, L1, and L0. For an early superpage leaf, remaining lower VPN fields contribute to the page offset; unvisited cards are not invalid PTE observations." }));
+    if (w.status === "ok" && w.pa && leaf) {
+      const offsetBits = 12 + 9 * leaf.level;
+      const mask = (1n << BigInt(offsetBits)) - 1n;
+      const base = (toBN(leaf.ppn) << 12n) & ~mask;
+      overviewResult = h("div", { class: "pt-overview-result", "aria-label": "Walk result" },
+        h("strong", { text: `Leaf PPN base ${hx(base)} + VA offset ${hx(va & mask)} = PA ${w.pa}` }),
+        h("span", { text: `offset bits ${offsetBits - 1}:0${offsetBits > 12 ? ` include lower VPN bits for the L${leaf.level} superpage` : ""} · read-only ${w.access} interpretation permitted` }));
+    } else {
+      const stop = (w.levels || []).find((entry) => entry.error || entry.leaf);
+      overviewResult = h("div", { class: "pt-overview-result fault", role: "note", "aria-label": "Walk result" },
+        h("strong", { text: `No PA · walk stops at ${stop ? `L${stop.level}` : "root / unavailable entry"}` }),
+        h("span", { text: `${stop?.error || w.note || "no leaf translation established"} · no physical address is inferred` }));
+    }
+    diagram.append(overviewResult);
+    overviewNote = h("p", { class: "note pt-overview-note", text: "VPN[2], VPN[1], and VPN[0] select L2, L1, and L0. At a superpage leaf, lower VPN bits join the page offset; unvisited tables are not invalid PTE observations." });
+    diagram.append(overviewNote);
+    paintZoom();
   } else {
     diagram.append(h("p", { class: "note", text: "No Sv39 VPN levels are traversed in this mode; the result below is the mode-specific interpretation." }));
     const identity = w.mode === "Bare" && w.status === "ok" && w.pa
@@ -1113,13 +1247,14 @@ function renderPageTablesView(w, wrap) {
     if (leaf) {
       const leafMask = (1n << BigInt(12 + 9 * leaf.level)) - 1n;
       const computed = hx(((toBN(leaf.ppn) << 12n) & ~leafMask) | (va & leafMask));
-      wrap.append(h("div", { class: "sv39-final", "aria-label": "PTE-derived address check" },
+      recompute = h("div", { class: "sv39-final pt-global-recompute", "aria-label": "PTE-derived address check" },
         h("strong", { text: `PTE-derived PA ${computed}` }),
         h("span", { text: `Worker interpretation PA ${w.pa}` }),
-        computed === w.pa ? h("span", { class: "badge ok", text: "PTE recomputation agrees" }) : h("strong", { class: "callout error", text: "PTE-derived PA mismatch" })));
+        computed === w.pa ? h("span", { class: "badge ok", text: "PTE recomputation agrees" }) : h("strong", { class: "callout error", text: "PTE-derived PA mismatch" }));
+      wrap.append(recompute);
     }
   }
-  const evidence = h("details", { class: "sv39-raw-details" }, h("summary", { text: `Raw PTE / flags evidence (${(w.levels || []).length} visited entries)` }));
+  evidence = h("details", { class: "sv39-raw-details" }, h("summary", { text: `Raw PTE / flags evidence (${(w.levels || []).length} visited entries)` }));
   const flags = (level) => "VRWXUGAD".split("").map((name) => h("span", { class: `sv39-flag ${level.flags?.[name] ? "set" : "clear"}`, text: `${name} ${level.flags?.[name] ? 1 : 0}` }));
   for (const level of (w.levels || [])) {
     evidence.append(h("article", { class: `sv39-pte-card ${level.error ? "invalid" : ""}` },
