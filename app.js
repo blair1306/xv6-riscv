@@ -2177,10 +2177,13 @@ function setTransportReady(ready) {
   const submit = $('#terminalForm button[type="submit"]');
   if (submit) submit.disabled = !ready;
   updateLessonActionControls();
+  updateCourseObservationStatus();
 }
 
 async function doResetFromUI(quiet = false, context = null) {
-  if (!quiet && ui.snapshot && ui.snapshot.cpu.position.cycles !== "0x0" && !confirm("Reset to _entry, restore the pristine disk, and clear history?")) return;
+  const courseResetPrompt = "Reset xv6 to _entry? This restores the pristine disk, discards current live state and disk changes, clears timeline/history, and clears recorded Course results.";
+  const resetPrompt = ui.layoutMode === "course" ? courseResetPrompt : "Reset to _entry, restore the pristine disk, and clear history?";
+  if (!quiet && ui.snapshot && ui.snapshot.cpu.position.cycles !== "0x0" && !confirm(resetPrompt)) return;
   if (context) assertLessonActionCurrent(context);
   invalidateLessonProgress(context);
   ui.courseStepIndices = {};
@@ -2621,7 +2624,14 @@ async function ensureAtShellPrompt(context = null) {
   // earlier in the transcript may belong to a finished shell session.
   if (text.endsWith("$ ") && snap.cpu.stop?.reason !== "reset") return true;
   // A route may need a pristine shell. Never silently discard a live guest.
-  if (!confirm("This action needs a shell prompt. Restart the guest and discard its current state/history?")) throw new Error("Restart cancelled; guest state was preserved.");
+  const prompt = ui.layoutMode === "course"
+    ? "This question needs the shell prompt. Restart xv6 from a clean disk? This restores the pristine disk, discards current live state and disk changes, clears timeline/history and recorded Course results, and does not restore an earlier checkpoint."
+    : "This action needs a shell prompt. Restart the guest and discard its current state/history?";
+  if (!confirm(prompt)) {
+    const error = new Error("Restart cancelled before reset; xv6 was not changed.");
+    error.courseStateUnchanged = true;
+    throw error;
+  }
   if (context) assertLessonActionCurrent(context);
   invalidateLessonProgress(context);
   const client = ui.client;
@@ -2792,7 +2802,11 @@ async function resetCourseGuestToShell(context, confirmationText) {
   assertLessonActionCurrent(context);
   const savedBreakpoints = listed.breakpoints || [];
   if (savedBreakpoints.some((bp) => bp.enabled === false)) throw new Error("Cannot safely preserve a disabled user breakpoint across a clean boot; enable/remove it first.");
-  if (!confirm(`${confirmationText} Reset the guest, disk, and retained history? Existing breakpoints will be restored.`)) throw new Error("Clean boot cancelled; guest state was preserved.");
+  if (!confirm(`${confirmationText} Reset xv6 from a clean disk? This restores the pristine disk, discards current live state and disk changes, clears timeline/history and recorded Course results, and does not restore an earlier checkpoint. Existing breakpoints will be restored.`)) {
+    const error = new Error("Clean boot cancelled before reset; xv6 was not changed.");
+    error.courseStateUnchanged = true;
+    throw error;
+  }
   await doResetFromUI(true, context);
   const generation = context.generation;
   let bootError = null;
@@ -2831,7 +2845,7 @@ async function observeF51(context, store, id) {
   const cursor = eventResult.retainedRange?.lastSeq ?? eventResult.events?.at(-1)?.seq ?? "0x0";
   await withTemporaryBreakpoints(context, [uart.address], async () => {
     if (ui.snapshot?.checkpoints?.browsing) {
-      if (!confirm("Queue this newline from history and branch, abandoning the old future?")) throw new Error("Branch cancelled; guest state was preserved.");
+      if (!confirm("Queue this newline from history and branch, abandoning the old future?")) throw new Error("Branch cancelled before queueing; no input was sent.");
       await context.client.call("branch", {});
     }
     const queued = await context.client.call("input", { text: "\n" });
@@ -4654,14 +4668,14 @@ function renderCourse({ focus = false } = {}) {
   rail.scrollLeft = previousRailScrollLeft;
   article.replaceChildren();
   article.append(h("p", { class: "eyebrow", text: COURSE_EDITION.name }), h("h2", { id: "courseHeading", tabindex: "-1", text: ui.courseChapter === "start" ? "Course Companion" : `Chapter ${ui.courseChapter}: ${courseChapterByNumber(ui.courseChapter)?.title || ""}` }));
-  if (ui.client?.crashed) article.append(h("p", { class: "callout error", role: "alert", text: "The guest worker is unavailable. Its previous state was lost; use the visible Explorer recovery control to restart from a clean image." }));
+  if (ui.client?.crashed) article.append(h("p", { class: "callout error", role: "alert", text: "The xv6 worker is unavailable, so its previous live state is lost. Open Explorer (the full workbench) and choose “Restart from clean image” to start again." }));
 
   if (ui.courseChapter === "start") {
-    article.append(h("p", { class: "course-lead", text: "Use the chapter index to read the book in order. All eight chapters have bounded, chapter-specific live routes backed by existing or newly resolved real-guest predicates; the routes explicitly limit claims to the observed evidence. Here, “guest” means xv6 running in this page." }));
+    article.append(h("p", { class: "course-lead", text: "Use the chapter index to read the book in order. Each chapter has a short set of questions with a live check in xv6; the check records only the events and values named in that question. Opening a question does not run or move xv6. Here, “guest” means xv6 running in this page." }));
     article.append(h("p", { text: `${COURSE_EDITION.book}. The chapter list and lab names below are from this specific MIT offering and book edition.` }));
     article.append(courseLink({ url: COURSE_EDITION.courseUrl, title: "Official course home" }, "Official MIT 6.S081 Fall 2020 course site"), courseLink({ url: COURSE_EDITION.bookUrl, title: "Official xv6 book" }, "Official xv6 RISC-V rev. 1 book PDF (August 31, 2020)"));
-    article.append(h("h2", { text: "Live walkthroughs" }), h("p", { text: "Routes are chapter-specific and use only recorded evidence from the real guest." }));
-    article.append(h("p", { class: "callout note", text: "Chapter 4 uses four existing predicate-checked Investigation B actions (B1, B2, B3a, B3b), stopping after usertrap's saved return address. Later kernel output and replay steps are not presented as supported Course Companion steps." }));
+    article.append(h("h2", { text: "Live walkthroughs" }), h("p", { text: "Each check runs real xv6 and shows the evidence it recorded. You can move between questions without changing the guest." }));
+    article.append(h("p", { class: "callout note", text: "Chapter 4 follows a write system call from the echo program into the kernel and through xv6's saved return address. It stops there; it does not trace the later console output or offer replay steps." }));
     article.append(h("button", { class: "btn primary", text: "Open Chapter 4 live walkthrough", onclick: () => { selectCourseChapter(4, { focus: false }); ui.courseWalkthroughActive[4] = true; ui.courseStepIndices[4] = 0; renderCourse({ focus: true }); } }));
     renderOfficialLabIndex(article);
     if (focus) $("#courseHeading").focus({ preventScroll: true });
@@ -4677,14 +4691,14 @@ function renderCourse({ focus = false } = {}) {
   if (walkthroughConfig) {
     const walkthrough = h("section", { class: "course-walkthrough" },
       h("div", { class: "course-walkthrough-head" }, h("div", {}, h("p", { class: "course-kicker", text: "Course Companion · live investigation" }), h("h2", { text: walkthroughConfig.title })),
-        h("p", { class: "course-progress", role: "progressbar", "aria-label": "Verified walkthrough questions", "aria-valuemin": "0", "aria-valuemax": String(walkthroughConfig.steps.length), "aria-valuenow": String(courseObservedCount(walkthroughConfig)), text: courseProgressLabel(walkthroughConfig) })),
-      h("p", { class: "course-walkthrough-intro", text: "Follow this bounded path through recorded guest evidence. Opening a chapter or question never advances the guest." }),
+        h("p", { class: "course-progress", role: "progressbar", "aria-label": "Questions checked with xv6", "aria-valuemin": "0", "aria-valuemax": String(walkthroughConfig.steps.length), "aria-valuenow": String(courseObservedCount(walkthroughConfig)), text: courseProgressLabel(walkthroughConfig) })),
+      h("p", { class: "course-walkthrough-intro", text: "Work through these questions in order. Opening a question only changes the lesson view; xv6 runs only when you choose its check." }),
       renderCourseMap(walkthroughConfig));
     if (!ui.courseWalkthroughActive[chapter.number]) walkthrough.append(h("button", { class: "btn primary", text: "Begin at question 1", onclick: () => { ui.courseWalkthroughActive[chapter.number] = true; ui.courseStepIndices[chapter.number] = 0; ui.courseUiVersion++; renderCourse(); focusCourseQuestion(); } }));
     article.append(walkthrough);
     if (ui.courseWalkthroughActive[chapter.number]) renderCourseStep(article, previousLiveStatus);
   } else {
-    article.append(h("p", { class: "callout warn", text: "Reading and official assignment links only. This chapter has no live walkthrough or verified progress in this companion." }));
+    article.append(h("p", { class: "callout warn", text: "Reading and official assignment links only. This chapter has no live xv6 questions or checked results in this companion." }));
   }
   if (related.length) {
     const section = h("section", { class: "course-assignments" });
@@ -4728,7 +4742,7 @@ function renderCourseStep(article, previousLiveStatus = null) {
   const controls = h("div", { class: "course-action-controls" });
   const liveStatus = courseActionStatusFor(ui.courseChapter, lesson.id, step.id, actionIdentity(actions));
   if (!st.done) {
-    for (const action of actions) controls.append(h("button", { class: "btn primary", "data-course-action": "true", disabled: !canRunCourseAction(), text: "Run this live check", "aria-label": `Run live check: ${config.action}`, onclick: () => runCourseLessonAction(lesson, step, action) }));
+    for (const action of actions) controls.append(h("button", { class: "btn primary", "data-course-action": "true", disabled: !canRunCourseAction(), text: "Run this check in xv6", "aria-label": `Run check in xv6: ${config.action}`, onclick: () => runCourseLessonAction(lesson, step, action) }));
   }
   const livePosition = ui.snapshot?.cpu?.position?.cycles;
   const evidencePosition = st.evidence?.position;
@@ -4739,13 +4753,14 @@ function renderCourseStep(article, previousLiveStatus = null) {
     h("p", { class: "course-question", text: config.question }),
     h("p", { class: "course-action", text: config.action }),
     !st.done ? controls : null,
+    !st.done ? h("p", { class: "course-action-blocked", "data-course-action-blocked": "true", hidden: !courseActionBlockedReason(), role: "status", text: courseActionBlockedReason() }) : null,
     st.done ? h("div", { class: `course-observation${stillAtEvidence ? " current" : " historical"}` },
       h("h3", { text: "What xv6 showed" }),
       h("p", { "data-course-observation-status": "true", class: "course-observation-status", text: courseObservationStatus(st, evidencePosition) }),
       h("p", { text: courseObservationHow(config) }),
       h("p", { text: courseObservation(config, st) })) : null,
     st.done ? renderCourseEvidence(config, st) : null,
-    st.evidence ? h("details", { class: "course-raw" }, h("summary", { text: st.done ? config.rawLabel : "Predicate evidence (unmet)" }), h("pre", { class: "hexdump", text: JSON.stringify(st.evidence, null, 2) })) : null,
+    st.evidence ? h("details", { class: "course-raw" }, h("summary", { text: st.done ? config.rawLabel : "Technical evidence details" }), h("pre", { class: "hexdump", text: JSON.stringify(st.evidence, null, 2) })) : null,
     h("p", { class: "course-interpretation" }, h("strong", { text: "How to read this · " }), document.createTextNode(config.meaning)),
   );
   if (liveStatus) {
@@ -4754,10 +4769,20 @@ function renderCourseStep(article, previousLiveStatus = null) {
     statusNode.textContent = liveStatus.text;
     const next = st.done ? courseStepSection.querySelector(".course-observation") : courseStepSection.querySelector(".course-interpretation");
     courseStepSection.insertBefore(statusNode, next);
+    if (liveStatus.details) courseStepSection.insertBefore(
+      h("details", { class: "course-raw course-action-error" }, h("summary", { text: "Technical details" }), h("pre", { class: "hexdump", text: liveStatus.details })),
+      statusNode.nextSibling,
+    );
   }
   article.append(courseStepSection);
-  if (step.source) article.append(h("button", { class: "link course-source-link", text: `Open source ${step.source.file}:${step.source.line} in Explorer`, onclick: () => { setLayoutMode("explorer"); openSource(step.source.file, step.source.line); } }));
-  if (st.message && !st.done) article.append(h("p", { class: "callout warn course-predicate-message", role: "status", text: st.message }));
+  article.append(
+    h("p", { class: "course-explorer-help", text: step.source ? "Explorer is the full workbench. Open the matching code line or inspect xv6’s current position; switching views does not run or move xv6." : "Explorer is the full workbench. Inspect xv6’s current position there; switching views does not run or move xv6." }),
+    step.source
+      ? h("button", { class: "link course-source-link", text: `Show ${step.source.file}:${step.source.line} in Explorer`, onclick: () => { setLayoutMode("explorer"); openSource(step.source.file, step.source.line); } })
+      : null,
+    h("button", { class: "btn course-open-explorer", text: "Open Explorer (full workbench)", onclick: () => setLayoutMode("explorer") }),
+  );
+  if (st.message && !st.done) article.append(h("details", { class: "course-raw course-check-details" }, h("summary", { text: "Check details" }), h("pre", { class: "hexdump", text: st.message })));
   if (st.done && courseStepIndex() < walkthrough.steps.length - 1) {
     article.append(h("button", { class: "btn primary course-next-button", text: "Next question", onclick: () => { ui.courseStepIndices[ui.courseChapter] = courseStepIndex() + 1; ui.courseUiVersion++; renderCourse(); focusCourseQuestion(); } }));
   }
@@ -4767,13 +4792,14 @@ function renderCourseStep(article, previousLiveStatus = null) {
     const lastConfig = Object.values(COURSE_WALKTHROUGHS).flatMap((route) => route.steps).find((item) => item.stepId === ui.lastVerifiedStop.stepId);
     article.append(h("section", { class: `course-stop ${moved ? "historical" : "current"}` },
       h("h3", { "data-course-stop-status": "true", text: ui.running ? "xv6 is running; this earlier evidence is historical" : ui.client?.crashed ? "Worker unavailable; this evidence is historical" : moved ? "Earlier evidence — xv6 has moved" : "xv6 is paused here" }),
-      h("p", { "data-course-stop-summary": "true", text: `${lastConfig?.title || "Walkthrough question"}: ${ui.lastVerifiedStop.position}. ${moved ? "This evidence is historical; switching views does not rewind xv6." : "Explorer can inspect this current position."}` }),
-      moved ? h("p", { text: "To repeat from known prerequisites, explicitly restart the guest at the shell. This resets guest state and clears walkthrough evidence; no checkpoint restore is offered here." }) : null,
-      h("button", { class: "btn", text: "Explore in Explorer", onclick: () => setLayoutMode("explorer") }),
+      h("p", { "data-course-stop-summary": "true", text: `${lastConfig?.title || "Walkthrough question"}: ${ui.lastVerifiedStop.position}. ${moved ? "This evidence is historical; switching views does not rewind xv6." : "This is the current live position."}` }),
+      moved ? h("p", { text: "To repeat this question, restart from a clean shell. That discards current xv6 state and disk changes, clears timeline/history and recorded Course results, and does not restore an earlier checkpoint." }) : null,
+      h("p", { class: "course-explorer-help", "data-course-stop-handoff": "true", text: moved ? "Explorer is the full workbench and opens at xv6’s current position, not this earlier evidence. It does not run or rewind xv6." : "Explorer is the full workbench. It opens at this same paused position and does not run xv6." }),
+      h("button", { class: "btn", text: "Explore this position in Explorer", onclick: () => setLayoutMode("explorer") }),
       moved ? h("button", { class: "btn", text: "Restart walkthrough from shell…", disabled: Boolean(ui.lessonActionInFlight), onclick: () => restartCourseWalkthrough() }) : null,
     ));
   }
-  if (courseStepIndex() === walkthrough.steps.length - 1) article.append(h("p", { class: "course-end-note", text: ui.courseChapter === 4 ? "The live walkthrough ends here. Investigation B's later UART-write tracing and rewind/replay are not offered as supported Course Companion steps." : "The walkthrough ends at this verified predicate; further investigation topics are not implied." }));
+  if (courseStepIndex() === walkthrough.steps.length - 1) article.append(h("p", { class: "course-end-note", text: ui.courseChapter === 4 ? "This chapter's questions end at xv6's saved return address. They do not trace later console output or provide replay." : "This chapter's questions end here; they do not claim to cover the rest of the topic." }));
 }
 
 function courseObservedCount(route) {
@@ -4784,7 +4810,7 @@ function courseObservedCount(route) {
 function courseProgressLabel(route) {
   const observed = courseObservedCount(route);
   const states = route.steps.length;
-  return `${observed} of ${states} observed · ${states - observed} remaining`;
+  return `${observed} of ${states} checked · ${states - observed} not checked`;
 }
 
 function renderCourseMap(route) {
@@ -4805,13 +4831,13 @@ function renderCourseMap(route) {
     const step = steps[stepIndex];
     const state = lessonStateFor(route.lessonId, step.stepId);
     const selected = Boolean(ui.courseWalkthroughActive[chapter] && index === current);
-    const status = state.done ? "Observed" : selected ? "Current question · not yet observed" : "Not yet observed";
+    const status = state.done ? "Checked with xv6" : selected ? "Current question · not checked yet" : "Not checked yet";
     return h("li", { class: `course-map-node${state.done ? " observed" : ""}${selected ? " selected" : ""}`, "aria-current": selected ? "step" : undefined },
       h("span", { class: "course-map-index", "aria-hidden": "true", text: String(index + 1).padStart(2, "0") }),
       h("span", { class: "course-map-name", text: name }),
       h("span", { class: "course-map-status", text: status }));
   });
-  return h("ol", { class: "course-map", "aria-label": `Chapter ${chapter} evidence path` }, nodes);
+  return h("ol", { class: "course-map", "aria-label": `Chapter ${chapter} questions` }, nodes);
 }
 
 function renderCourseEvidence(config, state) {
@@ -4876,17 +4902,17 @@ function renderCourseEvidence(config, state) {
     add("Blocking chain", e.blockingChain?.map((item) => `${item.name} · PID ${item.pid}`).join(" → "));
   } else if (step === "E1") {
     add("Transactions", e.transactionCount);
-    add("Write order", e.phasesOrdered ? "log data → header commit → home install → header clear" : "Not verified");
+    add("Write order", e.phasesOrdered ? "log data → header commit → home install → header clear" : "Not confirmed");
     add("Hello-line transaction", (e.helloLineTransactionIds || []).join(", ") || "Not recorded");
   } else if (step === "E2") {
     add("Paired branches", e.transactionPairCount);
-    add("Before commit", e.beforeBranchNoHelloLine && e.beforeHelloHomeBytesUnchanged ? "no hello line; home bytes unchanged" : "Not verified");
-    add("After commit", e.afterBranchHelloLine && e.afterBlocksMatch ? "recovered logged bytes; hello line present" : "Not verified");
+    add("Before commit", e.beforeBranchNoHelloLine && e.beforeHelloHomeBytesUnchanged ? "no hello line; home bytes unchanged" : "Not confirmed");
+    add("After commit", e.afterBranchHelloLine && e.afterBlocksMatch ? "recovered logged bytes; hello line present" : "Not confirmed");
     add("Headers cleared", e.allHeadersCleared ? "yes" : "Not verified");
   }
-  return h("section", { class: "course-evidence-values", "aria-label": "Recorded guest values" },
+  return h("section", { class: "course-evidence-values", "aria-label": "Recorded xv6 values" },
     h("h3", { text: "Recorded values" }),
-    h("p", { class: "course-evidence-note", text: "Values below come from this question’s verified guest evidence; they describe its recorded stop." }),
+    h("p", { class: "course-evidence-note", text: "These values were recorded for this question. When the check compares multiple moments, the samples or write order are labeled; they are not all from one stop." }),
     h("dl", { class: "course-evidence-grid" }, rows.map(([label, value]) => h("div", {}, h("dt", { text: label }), h("dd", { text: value })))));
 }
 
@@ -4908,6 +4934,9 @@ function courseObservation(config, st) {
   }
   if (config.stepId === "B3a") return `At the trap entry, privilege is ${evidence.privilege}, scause is ${evidence.scause?.code ?? evidence.scause}, sepc is ${evidence.sepc}, and execution is at ${evidence.pc}.`;
   if (config.stepId === "B3b") return `At usertrap, scause is ${evidence.scause?.code ?? evidence.scause}; trapframe.epc is ${evidence.trapframeEpc}, four bytes after the original ecall at ${evidence.ecallPc}.`;
+  if (config.stepId === "C1") return "At the live store fault, the prior page-table entry was invalid. The read-only lookup did not change the mapping.";
+  if (config.stepId === "C2") return "xv6 handled the fault, installed a valid mapping, and the original store finished for the same process at the same instruction address.";
+  if (config.stepId === "E2") return "The paired disk copies differed as expected: the before-commit copy kept its old home-block bytes, while the after-commit copy replayed committed data and `cat note` printed hello.";
   return st.message.replace(/^Predicate met by live recorded evidence\.\s*/, "");
 }
 
@@ -4917,14 +4946,14 @@ function courseObservationHow(config) {
     B1: "The live run submitted `echo hello` and stopped at echo’s entry; it compared the observed child PID with the shell PID.",
     B2: "xv6 paused just before the write system call. The check read the program’s registers for the buffer address and length, then read those bytes from its memory.",
     B3a: "The check attempted the write `ecall` once, then read the CPU’s privilege, `scause`, and `sepc` at trap entry.",
-    B3b: "The bounded check continued through `uservec` to `usertrap`’s saved-`epc` update, then compared the saved address with the original `ecall` address.",
-    C1: "After verifying the native fixture, the check stopped at the first store fault and read its cause, address, process, and prior PTE with a read-only walk.",
+    B3b: "The check continued from `uservec` to `usertrap`’s saved-`epc` update, then compared the saved address with the original `ecall` address.",
+    C1: "The check matched the saved native-QEMU fault to this kernel and disk, then stopped at the live store fault and read its cause, address, process, and prior PTE without changing the page table.",
     C2: "The check continued through `vmfault`, inspected the mapping, and verified the original store retired for the same process and PC.",
     F51: "The check queued a fresh newline and matched its recorded UART receive event to the observed interrupt cause and `uartintr` handler.",
     F52: "Continuing from that UART handler, the check read the `a0` argument at the observed `consoleintr` call.",
-    F61: "At source- and disassembly-resolved `clockintr` positions, the check read lock and tick fields before acquire, after acquire, and after the store; these are samples, not a continuous trace.",
+    F61: "At three `clockintr` code locations identified from this build’s source and disassembly, the check read the lock and tick fields; these are samples, not a continuous trace.",
     F62: "The check sampled the fields at the resolved return from release and compared them with the earlier held sample; it does not claim what happened between samples.",
-    D1: "The check ran the real pipeline and inspected recorded process, pipe, syscall, output, and blocking-stop evidence; it claims only the events captured by the predicate.",
+    D1: "The check ran the real pipeline and inspected recorded process, pipe, system-call, output, and blocking-stop evidence; it reports only events actually captured.",
     E1: "The check captured completed nonempty log transactions and compared their recorded data, header-commit, home-install, and header-clear writes.",
     E2: "The check rebooted real disk branches from before and after commit and read back the resulting file and home-block evidence.",
   };
@@ -4942,22 +4971,29 @@ function courseObservationStatus(st, evidencePosition = st.evidence?.position) {
 function updateCourseObservationStatus() {
   if (ui.layoutMode !== "course") return;
   const heading = $("#courseLesson [data-course-observation-status]");
+  const blocked = $("#courseLesson [data-course-action-blocked]");
+  if (blocked) {
+    blocked.textContent = courseActionBlockedReason();
+    blocked.hidden = !blocked.textContent;
+  }
   if (!heading) return;
   const state = lessonStateFor(courseWalkthrough()?.lessonId, courseStep()?.stepId);
   const status = courseObservationStatus(state);
   heading.textContent = status;
   const observation = heading.closest(".course-observation");
-  observation?.classList.toggle("current", status === "Observed at the current guest stop");
-  observation?.classList.toggle("historical", status !== "Observed at the current guest stop");
+  observation?.classList.toggle("current", status === "xv6 is paused here");
+  observation?.classList.toggle("historical", status !== "xv6 is paused here");
   const stop = $("#courseLesson .course-stop");
   if (stop && ui.lastVerifiedStop) {
     const lastState = lessonStateFor(ui.lastVerifiedStop.lessonId, ui.lastVerifiedStop.stepId);
     const moved = ui.running || ui.client?.crashed || ui.snapshot?.cpu?.position?.cycles !== ui.lastVerifiedStop.position || ui.snapshot?.cpu?.position?.cycles !== lastState.evidence?.position;
     const heading = stop.querySelector("[data-course-stop-status]");
     const summary = stop.querySelector("[data-course-stop-summary]");
+    const handoff = stop.querySelector("[data-course-stop-handoff]");
     if (heading) heading.textContent = ui.running ? "xv6 is running; this earlier evidence is historical" : ui.client?.crashed ? "Worker unavailable; this evidence is historical" : moved ? "Earlier evidence — xv6 has moved" : "xv6 is paused here";
     const lastConfig = Object.values(COURSE_WALKTHROUGHS).flatMap((route) => route.steps).find((item) => item.stepId === ui.lastVerifiedStop.stepId);
     if (summary) summary.textContent = `${lastConfig?.title || "Walkthrough question"}: ${ui.lastVerifiedStop.position}. ${moved ? "This evidence is historical; switching views does not rewind xv6." : "Explorer can inspect this current position."}`;
+    if (handoff) handoff.textContent = moved ? "Explorer is the full workbench and opens at xv6’s current position, not this earlier evidence. It does not run or rewind xv6." : "Explorer is the full workbench. It opens at this same paused position and does not run xv6.";
     stop.classList.toggle("current", !moved);
     stop.classList.toggle("historical", moved);
   }
@@ -4965,6 +5001,14 @@ function updateCourseObservationStatus() {
 
 function canRunCourseAction() {
   return Boolean(ui.client && ui.initReady && !ui.client.crashed && !ui.running && !ui.lessonActionInFlight);
+}
+
+function courseActionBlockedReason() {
+  if (ui.client?.crashed) return "The xv6 worker is unavailable. Open Explorer (the full workbench) and choose “Restart from clean image”; the previous live state was lost.";
+  if (!ui.initReady) return "xv6 is still starting. Wait for its initial stop before running this check.";
+  if (ui.lessonActionInFlight) return "Another Course check is already running. Wait for it to finish.";
+  if (ui.running) return "xv6 is running. Pause it before running this question’s check.";
+  return "";
 }
 
 function actionIdentity(actions) {
@@ -4989,7 +5033,7 @@ async function runCourseLessonAction(lesson, step, action) {
   const actionHadFocus = document.activeElement?.matches("[data-course-action]");
   let requestStatusNode = null;
   ui.lessonActionInFlight = token;
-  ui.courseActionStatus = { chapter: expectedChapter, lessonId: lesson.id, stepId: step.id, identity, kind: "running", text: "Running live check… waiting for the guest response." };
+  ui.courseActionStatus = { chapter: expectedChapter, lessonId: lesson.id, stepId: step.id, identity, kind: "running", text: "Running this check in xv6… waiting for the guest to respond." };
   updateLessonActionControls();
   if (ui.layoutMode === "course" && viewVersion === ui.courseUiVersion) {
     renderCourse({ focus: false });
@@ -5004,15 +5048,22 @@ async function runCourseLessonAction(lesson, step, action) {
     const state = await verifyLessonStep(lesson, step, context);
     assertLessonActionCurrent(context);
     if (state.done) {
-      ui.courseActionStatus = { chapter: expectedChapter, lessonId: lesson.id, stepId: step.id, identity, kind: "success", text: "Live check complete. Recorded evidence is shown with this question." };
+      ui.courseActionStatus = { chapter: expectedChapter, lessonId: lesson.id, stepId: step.id, identity, kind: "success", text: "Check complete. The recorded result is shown with this question." };
     } else {
-      ui.courseActionStatus = { chapter: expectedChapter, lessonId: lesson.id, stepId: step.id, identity, kind: "failure", text: `Check did not verify: ${state.message} Retry this live check when ready.` };
+      ui.courseActionStatus = { chapter: expectedChapter, lessonId: lesson.id, stepId: step.id, identity, kind: "failure", text: "This check did not confirm the requested result." };
     }
   } catch (error) {
     if (context.client === ui.client && context.epoch === ui.lessonEpoch && context.generation === ui.client?.generation) {
-      ui.courseActionStatus = { chapter: expectedChapter, lessonId: lesson.id, stepId: step.id, identity, kind: "failure", text: `Live check failed: ${error.message || error}. Retry this live check when ready.` };
+      const cancelled = /cancelled/i.test(error.message || "");
+      ui.courseActionStatus = {
+        chapter: expectedChapter, lessonId: lesson.id, stepId: step.id, identity, kind: cancelled ? "cancelled" : "failure",
+        text: cancelled
+          ? (error.courseStateUnchanged ? "Restart declined; xv6 was not changed." : "Check cancelled before completion. Its current state is not confirmed; inspect xv6 in Explorer before continuing.")
+          : "Check did not complete. Inspect xv6 in Explorer before deciding whether to try again or reset.",
+        details: error.message || String(error),
+      };
     } else if (ui.lessonActionInFlight === token) {
-      ui.courseActionStatus = { chapter: expectedChapter, lessonId: lesson.id, stepId: step.id, identity, kind: "failure", text: "Live check cancelled because the guest was reset or replaced. Start the check again when ready." };
+      ui.courseActionStatus = { chapter: expectedChapter, lessonId: lesson.id, stepId: step.id, identity, kind: "cancelled", text: "Check cancelled because xv6 was reset or its worker was replaced. Its earlier live state is no longer available; start the check again from its setup." };
     }
   } finally {
     if (ui.lessonActionInFlight === token) ui.lessonActionInFlight = null;
@@ -5041,7 +5092,7 @@ function updateLessonActionControls() {
 
 async function restartCourseWalkthrough() {
   if (ui.lessonActionInFlight) return;
-  if (!confirm("Restart from a clean guest and run to the shell? This clears guest history and all walkthrough evidence.")) return;
+  if (!confirm("Restart xv6 from a clean disk and run to the shell? This restores the pristine disk, discards current live state and disk changes, clears timeline/history and all recorded Course results, and does not restore an earlier checkpoint.")) return;
   const chapter = ui.courseChapter;
   ui.courseWalkthroughActive[chapter] = true;
   ui.courseStepIndices[chapter] = 0;

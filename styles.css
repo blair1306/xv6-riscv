@@ -492,6 +492,10 @@ main[data-layout="course"] #welcomeCard { display:none !important; }
 .course-live-status.running::before { border-right-color:transparent; animation:course-status-spin .8s linear infinite; }
 .course-live-status.success { border-left-color:var(--ok); }
 .course-live-status.failure { border-left-color:var(--error); }
+.course-live-status.cancelled { border-left-color:var(--muted); }
+.course-action-blocked,.course-explorer-help { margin:.35rem 0 .8rem; color:var(--muted); font-size:.92rem; }
+.course-action-blocked[hidden] { display:none; }
+.course-check-details,.course-action-error { margin:.35rem 0 .8rem; }
 @keyframes course-status-spin { to { transform:rotate(360deg); } }
 .course-end-note { margin-top:24px; color:var(--muted); }
 #courseHeading:focus { outline:3px solid transparent; }
