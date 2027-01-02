@@ -434,6 +434,7 @@ function retainSchedulerObservation(tick, result, source = "passive stop") {
   if (ui.schedulerCaptureStartedAt == null) ui.schedulerCaptureStartedAt = tick;
   const sample = { tick, source, processes: (result.active || []).map(p => ({
     pid: p.pid, name: p.name || "", state: p.state, chan: p.chan ?? null,
+    allocationGeneration: p.allocationGeneration ?? null,
     ownedByHart0: !!p.ownedByHart0, trapframeEpc: p.trapframe?.epc ?? null,
     savedContext: p.savedContext ? { ...p.savedContext } : null,
   })) };
@@ -566,7 +567,8 @@ function renderCpu(cpu) {
   summary.append(
     h("div", { class: "cpu-summary-primary" },
       h("span", {}, h("strong", { text: "PC " }), cpu.pc || "—"),
-      h("span", {}, h("strong", { text: "Priv " }), `${cpu.privilege || "—"} (${cpu.privilegeCode ?? "?"})`)),
+      h("span", { "aria-label": `Current CPU privilege: ${privilegeLabel(cpu.privilege)}` },
+        h("strong", { text: "Current privilege " }), `${String(cpu.privilege || "—").toUpperCase()} · ${privilegeLabel(cpu.privilege)} (${cpu.privilegeCode ?? "?"})`)),
     h("div", { class: "cpu-summary-delta", title: deltaText, text: deltaText }),
   );
 
@@ -658,6 +660,9 @@ function renderCpu(cpu) {
     }
   }
   detail.prepend(h("p", { class: "note changed-legend", "aria-label": "Changed-value highlight legend", text: "Highlighted = value differs from previous observed snapshot; saved process values remain part of these legacy highlights." }));
+}
+function privilegeLabel(mode) {
+  return ({ u: "User", s: "Supervisor", m: "Machine" })[String(mode || "").toLowerCase()] || "unknown mode";
 }
 function kvBlock(obj, changePrefix = "", pointerValues = false) {
   const wrap = h("div", { class: "grid2" });
@@ -1015,7 +1020,7 @@ function renderPageTablesView(w, wrap) {
   else if (w.status === "fault") wrap.append(h("p", { class: "callout warn label-interpretation", text: "Hypothetical read-only interpretation only: no captured hardware fault is implied by this result." }));
 
   const diagram = h("section", { class: "pt-diagram", "aria-label": "Page-table walk diagram" });
-  diagram.append(h("h4", { text: "Root → visited PTEs → result" }));
+  diagram.append(h("h4", { text: "Virtual-address field → selected level → terminal result" }));
   if (w.mode === "Sv39") {
     const fields = h("div", { class: "sv39-bitfield", role: "group", "aria-label": "Sv39 virtual address fields" },
       ...[
@@ -1028,9 +1033,11 @@ function renderPageTablesView(w, wrap) {
     diagram.append(fields);
     const path = h("div", { class: "pt-level-path", "aria-label": "Root to PTE levels" });
     path.append(h("div", { class: "pt-root", text: `${w.source || "Selected root"} · root PA ${w.rootPa || "unavailable"}` }));
+    const terminalLevel = (w.levels || []).find((entry) => entry.leaf || entry.error)?.level ?? (w.levels || []).at(-1)?.level;
     for (const levelNo of [2, 1, 0]) {
       const level = byLevel.get(levelNo);
-      const card = h("article", { class: `pt-level-card vpn${levelNo} ${level ? (level.error ? "fault" : "visited") : "unvisited"}`, "data-level": String(levelNo) });
+      const selected = level?.level === terminalLevel;
+      const card = h("article", { class: `pt-level-card vpn${levelNo} ${level ? (level.error ? "fault" : "visited") : "unvisited"}${selected ? " selected-entry" : ""}`, "data-level": String(levelNo), "data-vpn-index": String(vpn[2 - levelNo]), "aria-current": selected ? "step" : undefined });
       card.append(h("h5", { text: `L${levelNo} · VPN[${levelNo}]` }));
       card.append(h("p", { class: "pt-index-link", text: `Address field: VPN[${levelNo}] index ${vpn[2 - levelNo]}` }));
       card.append(level
@@ -1043,6 +1050,7 @@ function renderPageTablesView(w, wrap) {
     diagram.append(path);
     diagram.append(h("p", { class: "note", text: "Color and field labels connect VPN[2], VPN[1], and VPN[0] to L2, L1, and L0. For an early superpage leaf, remaining lower VPN fields contribute to the page offset; unvisited cards are not invalid PTE observations." }));
   } else {
+    diagram.append(h("p", { class: "note", text: "No Sv39 VPN levels are traversed in this mode; the result below is the mode-specific interpretation." }));
     const identity = w.mode === "Bare" && w.status === "ok" && w.pa
       ? `Bare identity interpretation: VA ${w.va} → PA ${w.pa}.`
       : `${w.mode || "Unknown mode"}: ${w.note || "no translation interpretation available."}`;
@@ -1075,6 +1083,13 @@ function renderPageTablesView(w, wrap) {
 
 if (new URLSearchParams(location.search).has("labUiTest")) {
   globalThis.__XV6_LAB_UI_TEST__ = {
+    renderByteJourney: (journey) => renderByteJourney(journey).outerHTML,
+    renderTrapFilmstrip: (events, cpu) => {
+      const container = h("div");
+      renderTrapFilmstrip(events, cpu, container);
+      return container.outerHTML;
+    },
+    eventBrief,
     renderPageTables: (walk) => {
       const container = h("div");
       renderPageTablesView(walk, container);
@@ -1088,6 +1103,7 @@ async function renderInspector() {
   const body = $("#inspectorBody");
   if (!ui.snapshot) return;
   const tab = ui.inspectorTab;
+  updateInspectorHelp(tab);
   try {
     if (tab === "overview") renderOverview(body);
     else if (tab === "memory" || tab === "page-tables") await renderMemory(body);
@@ -1100,6 +1116,35 @@ async function renderInspector() {
   } catch (e) {
     body.replaceChildren(h("div", { class: "callout error", text: `Inspector unavailable: ${e.message}` }));
   }
+}
+
+let inspectorHelpKey = null;
+function updateInspectorHelp(tab) {
+  if (inspectorHelpKey === tab) return;
+  inspectorHelpKey = tab;
+  const slot = $("#inspectorHelpSlot");
+  if (!slot) return;
+  slot.replaceChildren(inspectorHelp(tab));
+}
+
+// Explanations are local UI only: native <details> works with keyboard and touch,
+// and deliberately makes no debugger/worker request.
+function inspectorHelp(tab) {
+  const explanations = {
+    overview: ["Overview controls", "Run/Pause and stepping change execution; navigation does not. Step attempts one instruction or interrupt entry; Next line runs until a mapped line/event or budget stop. Breakpoints stop before a match; watches stop after a matching write. Trap filters match selected cause and origin privilege. Reset discards this run and disk overlay and returns to _entry. Checkpoints are retained restore points, not guaranteed exact samples of every event."],
+    memory: ["Memory & Sv39", "Root selects the translation table; access is the hypothetical read, write, or execute. Effective privilege is the mode assumed for this read-only permission walk, not necessarily the CPU's current mode. The walk is an interpretation, not proof hardware used that translation. A/D are accessed/dirty; inspection does not set them."],
+    "page-tables": ["Page-table walk", "Root supplies the first table. Access and effective privilege are inputs to a hypothetical read-only permission check, not historical hardware evidence. PTE flags: V valid, R/W/X read/write/execute, U user, G global, A accessed, D dirty. Invalid encodings and permissions can prevent a leaf."],
+    processes: ["Processes", "State and CPU ownership are recorded observations. A channel is a sleep/wakeup key address, not a decoded wake cause. Samples are saved UI observations; clearing them clears samples. Restore is a separate history operation to a retained checkpoint; it does not mean ‘restore this sample’."],
+    traps: ["Traps & calls", "Current CPU privilege is the mode at this stop. ‘From privilege’ is the origin mode recorded for a trap/filter match and may differ after trap entry. Before/after are event boundaries, not inferred intermediate states; filters use origin mode."],
+    files: ["Files & devices", "Buffer-cache bytes are in-memory cached data; logged data belongs to a pending filesystem transaction. ‘Durable’ means the engine reports completed disk writes, not a universal guarantee beyond this modeled device/run. Disk requests, completions, UART, and log are distinct evidence. Reboot starts anew using the selected disk state."],
+    timeline: ["Timeline controls", "Position identifies a history boundary. Seek restores a retained boundary; branch changes the future and may discard it after confirmation. Event rows describe recorded transitions and before/after boundaries; not every range is retained, and no slider movement simulates missing history."],
+    guided: ["Guided investigations", "Opening a step is navigation only. An explicit Run/Step/Walk action does work; evidence status comes from recorded predicates, not simply opening a panel. Returning to a prior verified stop is a history action."],
+    recipe: ["Share recipe", "Preview displays included recipe text and does not execute it. Export shares the recipe; playback is explicit and imported recipes never execute automatically. Reset is a separate destructive guest/disk action, not recipe preview."],
+  };
+  const [title, text] = explanations[tab] || ["Understand this view", "This view presents recorded guest state and read-only interpretations unless a control explicitly says it runs, seeks, resets, or changes the guest."];
+  const details = h("details", { class: "view-help" });
+  details.append(h("summary", { text: `Understand this view: ${title}` }), h("p", { class: "note", text }));
+  return details;
 }
 
 function renderOverview(body) {
@@ -1194,14 +1239,14 @@ function debugControls() {
   box.append(h("div", { class: "field" }, h("label", { text: "Watch:" }), wKind, wAddr, h("label", { text: "bytes" }), wLen, wBtn, wClear));
 
   const tfCause = h("input", { type: "text", placeholder: "8 or any", value: ui.tfCause || "8", style: "width:100px" });
-  const tfPriv = h("select", {}, h("option", { value: "1", text: "U" }), h("option", { value: "2", text: "S" }), h("option", { value: "4", text: "M" }), h("option", { value: "15", text: "U/S/M" }));
+  const tfPriv = h("select", { "aria-label": "Trap origin privilege filter" }, h("option", { value: "1", text: "U · User" }), h("option", { value: "2", text: "S · Supervisor" }), h("option", { value: "4", text: "M · Machine" }), h("option", { value: "15", text: "Any U/S/M" }));
   const tfBtn = h("button", { class: "btn small", text: "Set trap filter", onclick: async () => {
     ui.tfCause = tfCause.value;
     try { const res = await ui.client.call("trapFilter", { cause: tfCause.value.trim() === "any" ? "any" : tfCause.value.trim(), privMask: Number(tfPriv.value) }); toast(`Trap filter: ${res.trapFilter ? res.trapFilter.cause : "cleared"}`); }
     catch (e) { toast(e.message, 5000); }
   }});
   const tfClear = h("button", { class: "btn small", text: "Clear filter", onclick: async () => { await ui.client.call("trapFilter", { clear: true }); toast("Trap filter cleared"); } });
-  box.append(h("div", { class: "field" }, h("label", { text: "Trap filter cause:" }), tfCause, h("label", { text: "from privilege:" }), tfPriv, tfBtn, tfClear));
+  box.append(h("div", { class: "field" }, h("label", { text: "Trap filter cause:" }), tfCause, h("label", { text: "From (origin) privilege:" }), tfPriv, tfBtn, tfClear));
   box.append(h("p", { class: "note", text: `Checkpoints retained: ${cfg.retained?.length || 0}/${cfg.maxCheckpoints || "?"} · interval ${cfg.interval || "—"} · browsing history is read-only until explicit branch confirmation.` }));
   return box;
 }
@@ -1236,7 +1281,7 @@ async function renderMemory(body) {
   const satpIn = h("input", { type: "text", placeholder: "satp or root PA hex (Bare: satp:0x0)", value: ui.walk?.satpInput || "", style: "min-width:190px" });
   const vaIn = h("input", { type: "text", value: ui.walk?.va || ui.snapshot?.cpu?.pc || "0x0", style: "min-width:160px", "aria-label": "Virtual address" });
   const accessSel = h("select", {}, ...["read", "write", "exec"].map((x) => h("option", { value: x, text: x, selected: (ui.walk?.access || "read") === x ? true : undefined })));
-  const privSel = h("select", {}, ...["U", "S", "M"].map((x) => h("option", { value: x, text: x, selected: (ui.walk?.priv || "U") === x ? true : undefined })));
+  const privSel = h("select", { "aria-label": "Hypothetical effective privilege for read-only walk" }, ...[["U", "User"], ["S", "Supervisor"], ["M", "Machine"]].map(([mode, name]) => h("option", { value: mode, text: `${mode} · ${name}`, selected: (ui.walk?.priv || "U") === mode ? true : undefined })));
   const walkBtn = h("button", { class: "btn primary small", text: "Walk", onclick: async () => {
     const requestSeq = ++ui.memoryRequestSeq;
     const kind = rootSel.value;
@@ -1281,7 +1326,7 @@ async function renderMemory(body) {
   const walkControls = [h("label", { text: "Root:" }), rootSel, procIdx, satpIn,
     h("label", { text: "VA:" }), vaIn, preset("Current PC", currentPc)];
   if (currentSp) walkControls.push(preset("SP", currentSp));
-  walkControls.push(h("label", { text: "access:" }), accessSel, h("label", { text: "effective privilege:" }), privSel, walkBtn);
+  walkControls.push(h("label", { text: "Access to check:" }), accessSel, h("label", { text: "Effective privilege (hypothetical):" }), privSel, walkBtn);
   wrap.append(h("div", { class: "field" }, ...walkControls));
 
   if (pageTables) {
@@ -1455,28 +1500,38 @@ function schedulerLaneChart() {
   const first = samples[0].tick, last = samples.at(-1).tick;
   const firstN = toBN(first), span = toBN(last) - firstN || 1n;
   box.append(h("p", { class: "note label-observed scheduler-boundary", text: `Recording since ${first} ticks (Processes tab capture); ${samples.length} retained stop samples${samples.length === 2000 ? " · oldest samples dropped at the 2000-sample cap" : ""}.` }));
-  box.append(h("p", { class: "note", text: "Each mark is one point sample, not a time span. Gaps between marks are unobserved; no state or wakeup cause is inferred between stops." }));
+  box.append(h("p", { class: "note scheduler-gap-note", text: "Each marker is one observed point, never a state span. Dashed gaps are unobserved; no state or wakeup cause is inferred between stops. ◆ marks hart-0 ownership separately from process state." }));
   box.append(h("p", { class: "note", text: "RUNNING = executing on a hart; RUNNABLE = eligible to run; SLEEPING = waiting on a channel; ZOMBIE = exited, awaiting reaping; UNUSED = free slot. Other/transient states are shown as recorded." }));
   const legend = h("div", { class: "scheduler-legend", "aria-label": "Process state legend" });
   for (const state of ["RUNNING", "RUNNABLE", "SLEEPING", "ZOMBIE"]) legend.append(h("span", { class: `scheduler-key state-${state.toLowerCase()}`, text: state }));
   box.append(legend);
-  const pids = [...new Set(samples.flatMap(s => s.processes.map(p => p.pid)))].sort((a,b) => a-b);
+  const identities = new Map();
+  for (const sample of samples) for (const p of sample.processes) {
+    const identity = `${p.pid}:${p.allocationGeneration ?? "unknown"}`;
+    if (!identities.has(identity)) identities.set(identity, { pid: p.pid, generation: p.allocationGeneration ?? null, name: p.name });
+  }
+  const lanes = [...identities.entries()].sort((a,b) => a[1].pid - b[1].pid || String(a[1].generation).localeCompare(String(b[1].generation)));
   const plot = h("div", { class: "scheduler-plot", role: "group", "aria-label": "Process state lanes over observed ticks" });
-  for (const pid of pids) {
-    const laneSamples = samples.map(s => ({ tick: s.tick, process: s.processes.find(p => p.pid === pid) })).filter(x => x.process);
+  for (const [identity, laneIdentity] of lanes) {
+    const { pid, generation } = laneIdentity;
+    const laneSamples = samples.map(s => ({ tick: s.tick, process: s.processes.find(p => p.pid === pid && (p.allocationGeneration ?? null) === generation) })).filter(x => x.process);
     if (!laneSamples.length) continue;
-    const row = h("div", { class: "scheduler-lane", "data-lane-pid": String(pid), role: "group", "aria-label": `PID ${pid} ${laneSamples[0].process.name} lane` });
-    row.append(h("span", { class: "scheduler-lane-name", text: `${laneSamples[0].process.name || "proc"} · pid ${pid}` }));
+    const identityLabel = generation == null ? "allocation identity unavailable" : `allocation ${generation}`;
+    const row = h("div", { class: "scheduler-lane", "data-lane-pid": String(pid), "data-lane-generation": generation == null ? "" : String(generation), "data-lane-key": identity, role: "group", "aria-label": `PID ${pid} ${laneSamples[0].process.name} ${identityLabel} lane` });
+    row.append(h("span", { class: "scheduler-lane-label" },
+      h("span", { class: "scheduler-lane-name", text: laneSamples[0].process.name || "proc" }),
+      h("span", { class: "scheduler-lane-identity", text: `pid ${pid} · ${generation == null ? "gen unavailable" : `alloc gen ${generation}`}` })));
     const track = h("div", { class: "scheduler-track" });
     laneSamples.forEach((entry, i) => {
       const x = Number((toBN(entry.tick) - firstN) * 10000n / span) / 100;
       const p = entry.process;
       const segment = h("button", { type: "button", class: `scheduler-segment state-${String(p.state).toLowerCase()}`, style: `left:${Math.min(99.2,x)}%`,
         "data-pid": String(pid), "data-tick": entry.tick, "data-state": p.state,
+        "data-generation": generation == null ? "" : String(generation),
         "data-source": samples.find(s => s.tick === entry.tick)?.source || "observed",
         "data-owned": String(p.ownedByHart0), "data-chan": p.chan == null ? "" : String(p.chan),
-        title: `${p.name} pid ${pid} · ${p.state} at ${entry.tick}${p.chan == null ? "" : ` · chan ${p.chan}`}${p.ownedByHart0 ? " · hart 0 owner" : ""}`,
-        "aria-label": `Select PID ${pid} ${p.state} sample at ${entry.tick}${p.chan == null ? "" : ` channel ${p.chan}`}`,
+        title: `${p.name} pid ${pid}${generation == null ? "" : ` allocation ${generation}`} · ${p.state} at ${entry.tick}${p.chan == null ? "" : ` · chan ${p.chan}`}${p.ownedByHart0 ? " · hart 0 owner" : ""}`,
+        "aria-label": `Select PID ${pid}${generation == null ? "" : ` allocation ${generation}`} ${p.state} point sample at ${entry.tick}${p.chan == null ? "" : ` channel ${p.chan}`}`,
         "aria-pressed": String(ui.schedulerSelected?.pid === pid && ui.schedulerSelected?.tick === entry.tick),
         onclick: async () => {
           ui.schedulerSelected = { pid, tick: entry.tick };
@@ -1486,20 +1541,21 @@ function schedulerLaneChart() {
         }
       });
       track.append(segment);
-      if (p.ownedByHart0) track.append(h("span", { class: "scheduler-owner", style: `left:${Math.min(99.2,x)}%`, "data-pid": String(pid), "data-tick": entry.tick, "data-owned": "true", title: `Hart 0 owns PID ${pid} at ${entry.tick}`, "aria-label": `Hart 0 owns PID ${pid} at ${entry.tick}` }));
+      if (p.ownedByHart0) track.append(h("span", { class: "scheduler-owner", style: `left:${Math.min(99.2,x)}%`, "data-pid": String(pid), "data-tick": entry.tick, "data-owned": "true", title: `Hart 0 owns PID ${pid} at ${entry.tick}`, "aria-label": `Hart 0 owns PID ${pid} at ${entry.tick}`, text: "◆" }));
     });
     row.append(track); plot.append(row);
   }
   box.append(plot);
-  const selected = ui.schedulerSelected && samples.find(s => s.tick === ui.schedulerSelected.tick)?.processes.find(p => p.pid === ui.schedulerSelected.pid);
+  const selectedSample = ui.schedulerSelected && samples.find(s => s.tick === ui.schedulerSelected.tick);
+  const selected = selectedSample?.processes.find(p => p.pid === ui.schedulerSelected.pid);
   if (selected) {
     const sample = samples.find(s => s.tick === ui.schedulerSelected.tick);
     const detail = h("div", { class: "scheduler-selection", "data-selected-tick": sample.tick, "data-selected-pid": String(selected.pid) });
     detail.tabIndex = -1;
-    detail.append(h("strong", { text: `Selected sample · ${selected.name || "proc"} · pid ${selected.pid}` }),
+    detail.append(h("strong", { text: `Selected point sample · ${selected.name || "proc"} · pid ${selected.pid}${selected.allocationGeneration == null ? "" : ` · allocation ${selected.allocationGeneration}`}` }),
       h("p", { text: `At tick ${sample.tick}: ${selected.state}; wait channel ${selected.chan == null ? "none" : selected.chan}; hart 0 ownership ${selected.ownedByHart0 ? "yes" : "no"}.` }),
       h("p", { text: `Recorded stop provenance: ${sample.source}. This label identifies how the sample was collected; it is not a process state-change event or inferred wakeup cause. ${selected.savedContext ? `Saved context observed: ${Object.entries(selected.savedContext).map(([k,v])=>`${k}=${v}`).join(", ")}.` : "No saved-context labels recorded at this sample."}` }));
-    const processSamples = samples.flatMap(s => s.processes.filter(p => p.pid === selected.pid).map(p => ({ tick: s.tick, process: p })));
+    const processSamples = samples.flatMap(s => s.processes.filter(p => p.pid === selected.pid && (p.allocationGeneration ?? null) === (selected.allocationGeneration ?? null)).map(p => ({ tick: s.tick, process: p })));
     const picker = h("select", { class: "scheduler-sample-picker", "aria-label": `Follow PID ${selected.pid} samples`, onchange: async event => {
       const tick = event.target.value;
       ui.schedulerSelected = { pid: selected.pid, tick };
@@ -1508,7 +1564,7 @@ function schedulerLaneChart() {
       next?.focus({ preventScroll: true });
     } });
     for (const item of processSamples) picker.append(h("option", { value: item.tick, selected: item.tick === sample.tick,
-      text: `${item.tick} · ${item.process.state}${item.process.chan == null ? "" : ` · channel ${item.process.chan}`}` }));
+       text: `${item.tick} · ${item.process.state}${item.process.chan == null ? "" : ` · channel ${item.process.chan}`}${item.process.allocationGeneration == null ? "" : ` · generation ${item.process.allocationGeneration}`}` }));
     detail.append(h("label", { text: `Follow PID ${selected.pid} samples: ` }, picker));
     detail.append(h("button", { class: "btn small", text: `Restore execution to tick ${sample.tick}`, onclick: async event => {
       const res = await callMaybeBranch("seek", { position: sample.tick }, `Restore position ${sample.tick}?`);
@@ -1595,13 +1651,21 @@ function renderTrapFilmstrip(events, cpu, wrap) {
     wrap.append(h("p", { class: "note label-interpretation", text: "Fewer than two retained trap-transition events are available in this observed window; no strip is shown." }));
     return;
   }
-  const strip = h("div", { class: "trap-filmstrip", role: "list", "aria-label": "Observed events in the current trap episode" });
+  wrap.append(h("h3", { text: "Where did control enter, and where did it return?" }));
+  wrap.append(h("p", { class: "note", text: "Ordered recorded events; spacing is not proportional to elapsed time. Sequence numbers and before/after boundaries are evidence, not inferred intermediate execution." }));
+  const strip = h("div", { class: "trap-filmstrip", role: "list", "aria-label": "Ordered recorded trap and return events (not time proportional)" });
   for (const event of episode) {
     const active = event === anchor;
-    const priv = event.kind === "trap" ? `${["U", "S", "M"][event.fromPriv] || event.fromPriv || "unavailable"} → ${["U", "S", "M"][event.toPriv] || event.toPriv || "unavailable"}` : event.kind === "ecall" ? (event.syscallName || `syscall ${event.syscall ?? "unavailable"}`) : event.kind === "trap_return" ? `to ${["U", "S", "M"][event.toPriv] || event.toPriv || "unavailable"}` : "breakpoint stop";
+    const mode = privilegeModeLabel;
+    const priv = event.kind === "trap" ? `${mode(event.fromPriv)} → ${mode(event.toPriv)}` : event.kind === "ecall" ? (event.syscallName || `syscall ${event.syscall ?? "unavailable"}`) : event.kind === "trap_return" ? `return to ${mode(event.toPriv)}` : "breakpoint stop";
+    const role = event.kind === "trap" ? "ENTRY" : event.kind === "trap_return" ? "RETURN" : event.kind === "ecall" ? "ECALL" : "STOP";
     const pc = event.pc || event.address || event.target || "unavailable";
-    const chip = h("article", { class: `trap-event-chip${active ? " current" : ""}`, role: "listitem", dataset: { seq: event.seq || "", kind: event.kind, current: String(active) } },
-      h("strong", { text: event.kind }), h("span", { text: priv }), h("span", { text: `tick ${event.before || "unavailable"}` }), h("code", { text: `PC ${pc}` }));
+    const chip = h("article", { class: `trap-event-chip kind-${event.kind}${active ? " current" : ""}`, role: "listitem", dataset: { seq: event.seq || "", kind: event.kind, current: String(active) } },
+      h("span", { class: "trap-event-role", text: role }),
+      h("strong", { class: "trap-event-sequence", text: `Event #${event.seq ?? "unavailable"} · ${event.kind}` }),
+      h("span", { class: "trap-event-privilege", text: priv }),
+      h("span", { class: "trap-event-boundary", text: `${event.before ?? "before unavailable"} → ${event.after ?? "after unavailable"}` }),
+      h("code", { text: `PC ${pc}` }));
     for (const edge of ["before", "after"]) {
       const boundary = event[edge];
       if (boundary == null) continue;
@@ -1618,9 +1682,9 @@ function renderTrapFilmstrip(events, cpu, wrap) {
 }
 
 function eventBrief(e) {
-  if (e.kind === "trap") return `${e.interrupt ? "IRQ" : "EXC"} ${e.code} ${e.description || ""} from ${["U", "S", "M"][e.fromPriv] || e.fromPriv} to ${["U", "S", "M"][e.toPriv] || e.toPriv}${e.tval && e.tval !== "0x0" ? " tval=" + e.tval : ""}`;
+  if (e.kind === "trap") return `${e.interrupt ? "IRQ" : "EXC"} ${e.code} ${e.description || ""} from ${privilegeModeLabel(e.fromPriv)} to ${privilegeModeLabel(e.toPriv)}${e.tval && e.tval !== "0x0" ? " tval=" + e.tval : ""}`;
   if (e.kind === "ecall") return `${e.syscallName}(${e.syscall}) args=[${(e.args || []).join(", ")}]`;
-  if (e.kind === "trap_return") return `return to ${["U", "S", "M"][e.toPriv] || e.toPriv} pc=${e.target}`;
+  if (e.kind === "trap_return") return `return to ${privilegeModeLabel(e.toPriv)} pc=${e.target}`;
   if (e.kind === "uart_tx" || e.kind === "uart_rx") return `${e.kind === "uart_tx" ? "TX" : "RX"} '${e.char === "\n" ? "\\n" : (e.char === "\r" ? "\\r" : e.char)}' (0x${Number(e.byte).toString(16)})`;
   if (e.kind === "disk_req" || e.kind === "disk_done") return `${e.kind} ${e.direction} block ${e.block} sector ${e.sector} len ${e.length}`;
   if (e.kind === "watch") return `${e.space} ${e.origin} watch ${e.address} size ${e.size} old ${e.oldBytes} new ${e.newBytes}`;
@@ -1632,21 +1696,38 @@ function eventBrief(e) {
   return "";
 }
 
-function renderByteJourney() {
+function privilegeModeLabel(value) {
+  if (value === null || value === undefined || value === "") return "unavailable";
+  const key = typeof value === "string" && /^[USM]$/i.test(value) ? value.toUpperCase() : Number(value);
+  return ({ 0: "U · User", 1: "S · Supervisor", 3: "M · Machine", U: "U · User", S: "S · Supervisor", M: "M · Machine" })[key] || `unknown mode (${value})`;
+}
+
+function renderByteJourney(journey = ui.byteJourney) {
   const wrap = h("section", { class: "byte-journey", "aria-label": "Observed hello byte journey" });
-  wrap.append(h("h3", { text: "Where did hello go? — byte journey" }));
-  wrap.append(h("p", { class: "note label-interpretation", text: "Aligned byte positions are compared only when each stage was read from live guest memory, event history, or output inspection. The kernel stage is sampled at uartwrite entry; the source identifies its buffer as consolewrite's copied stack buffer." }));
-  const stages = ui.byteJourney?.stages || {};
+  wrap.append(h("h3", { text: "Where did the five hello bytes go?" }));
+  wrap.append(h("p", { class: "callout label-interpretation", text: "Four ordered snapshots, not continuous tracing. Each row is sampled evidence at a distinct stage; an unavailable stage is not filled in from the others." }));
+  wrap.append(h("p", { class: "note", text: "The kernel bytes are sampled at uartwrite entry; source identifies the buffer as consolewrite's copied stack buffer. Compare byte index 0–4 across these observations." }));
+  const stages = journey?.stages || {};
   const grid = h("div", { class: "byte-journey-grid" });
-  for (const [key, label] of [["user-buffer", "User buffer at a1"], ["kernel-copy", "Kernel buffer at uartwrite"], ["uart-tx", "UART transmit events"], ["terminal-output", "Terminal output"]]) {
+  const journeyStages = [["user-buffer", "User buffer at a1"], ["kernel-copy", "Kernel copy at uartwrite"], ["uart-tx", "UART transmit"], ["terminal-output", "Terminal output"]];
+  for (const [ordinal, [key, label]] of journeyStages.entries()) {
     const stage = stages[key];
-    const column = h("section", { class: `byte-stage${stage?.bytesHex === "68656c6c6f" ? " bytes-match" : ""}`, dataset: { stage: key, bytes: stage?.bytesHex || "" } });
-    column.append(h("h4", { text: label }));
-    column.append(h("p", { class: stage?.observed ? "note label-observed" : "note label-interpretation", text: stage?.observed ? `${stage.point || "observed"} · ${stage.pc || "PC unavailable"} · tick ${stage.tick || "unavailable"}${stage.seq ? ` · seq ${stage.seq}` : ""}` : (stage?.gap || "Not observed at this stage.") }));
-    if (stage?.observed && stage.bytesHex) {
-      const bytes = hexToBytes(stage.bytesHex);
-      column.append(h("div", { class: "byte-cells", role: "list", "aria-label": `${label} bytes` }, [...bytes].map((b, i) => h("span", { class: "byte-cell hello-byte", role: "listitem", dataset: { index: i, byte: b.toString(16).padStart(2, "0") }, text: `${b.toString(16).padStart(2, "0")} ${asciiSafe([b])}` }))));
-    } else column.append(h("p", { class: "byte-gap", text: "Observation unavailable; no bytes inferred." }));
+    const isObserved = !!stage?.observed && !!stage?.bytesHex;
+    const column = h("section", { class: `byte-stage${stage?.bytesHex === "68656c6c6f" ? " bytes-match" : ""}${isObserved ? "" : " stage-unavailable"}`, dataset: { stage: key, ordinal: String(ordinal + 1), bytes: stage?.bytesHex || "", observed: String(isObserved) } });
+    column.append(h("h4", {}, h("span", { class: "byte-stage-number", text: String(ordinal + 1).padStart(2, "0") }), ` ${label}`));
+    const sampleNote = isObserved
+      ? `${stage.point || "sampled"} · ${stage.pc || "PC unavailable"} · tick ${stage.tick || "unavailable"}${stage.seq ? ` · seq ${stage.seq}` : ""}`
+      : stage?.observed ? "A sample was recorded, but its byte values are unavailable." : (stage?.gap || "Not observed at this stage.");
+    column.append(h("p", { class: `note ${isObserved ? "label-observed" : "label-interpretation"}`, text: sampleNote }));
+    const bytes = isObserved ? hexToBytes(stage.bytesHex) : [];
+    const cells = h("div", { class: "byte-cells", role: "list", "aria-label": `${label} byte indices 0 through 4` });
+    for (let i = 0; i < 5; i++) {
+      const byte = bytes[i];
+      cells.append(byte == null
+        ? h("span", { class: "byte-cell byte-unavailable", role: "listitem", dataset: { index: String(i), unavailable: "true" }, "aria-label": `index ${i}: ${isObserved ? "not present in this sampled value" : "observation unavailable"}` }, h("small", { text: `i${i}` }), "—")
+        : h("span", { class: "byte-cell hello-byte", role: "listitem", dataset: { index: String(i), byte: byte.toString(16).padStart(2, "0") } }, h("small", { text: `i${i}` }), `${byte.toString(16).padStart(2, "0")} ${asciiSafe([byte])}`));
+    }
+    column.append(cells);
     grid.append(column);
   }
   wrap.append(grid);
@@ -1688,9 +1769,8 @@ async function renderTraps(body) {
         $("#inspectorHeading")?.focus({ preventScroll: true });
     } catch (e) { if (stillOwnsTraps()) toast(`Fault walk unavailable: ${e.message}`, 5000); }
   } }));
-  if (ui.byteJourney) wrap.append(renderByteJourney());
   const causeIn = h("input", { type: "text", placeholder: "cause (8, 13, 15, any)", value: ui.trapCause || "8", style: "width:180px" });
-  const privSel = h("select", {}, h("option", { value: "1", text: "from U" }), h("option", { value: "2", text: "from S" }), h("option", { value: "15", text: "any" }));
+  const privSel = h("select", { "aria-label": "Trap origin privilege filter" }, h("option", { value: "1", text: "From User (U)" }), h("option", { value: "2", text: "From Supervisor (S)" }), h("option", { value: "15", text: "Any origin (U/S/M)" }));
   const setBtn = h("button", { class: "btn small", text: "Stop on matching trap", onclick: async () => {
     ui.trapCause = causeIn.value;
     const c = causeIn.value.trim() === "any" ? "any" : causeIn.value.trim();
@@ -1698,9 +1778,10 @@ async function renderTraps(body) {
     toast("Trap filter set; press Run to continue");
   }});
   const clearBtn = h("button", { class: "btn small", text: "Clear trap filter", onclick: async () => { await ui.client.call("trapFilter", { clear: true }); toast("Trap filter cleared"); } });
-  wrap.append(h("div", { class: "field" }, h("label", { text: "Trap filter:" }), causeIn, privSel, setBtn, clearBtn));
   const evRes = await ui.client.call("inspect", { kind: "events", limit: 500 });
   renderTrapFilmstrip(evRes.events, ui.snapshot.cpu, wrap);
+  if (ui.byteJourney) wrap.append(renderByteJourney());
+  wrap.append(h("div", { class: "field trap-filter-controls" }, h("label", { text: "Trap filter:" }), causeIn, privSel, setBtn, clearBtn));
   const all = evRes.events.filter((e) => ["trap", "trap_return", "ecall", "timer", "watch", "breakpoint"].includes(e.kind));
   const rows = all.slice(-150).reverse().map((e) => [e.seq, e.kind, e.before, e.after, e.pc, eventBrief(e)]);
   wrap.append(table(["seq", "kind", "before", "after", "pc", "evidence"], rows));
@@ -1866,7 +1947,8 @@ async function renderTimeline(body) {
       }, h("span", { class: "timeline-event-seq", text: `#${e.seq}` }), h("span", { class: "timeline-event-kind", text: e.kind })));
     }
   }
-  wrap.append(h("h4", { text: "Recent event strip" }), strip);
+  wrap.append(h("h4", { text: "Recent ordered event strip (sequence, not time-proportional)" }),
+    h("p", { class: "note", text: "Events are arranged by recorded sequence number; horizontal spacing does not represent elapsed guest time." }), strip);
   const targetIn = h("input", { type: "text", placeholder: "target position (hex or decimal)", value: ui.seekTarget || "", style: "min-width:190px" });
   const seekBtn = h("button", { class: "btn small", text: "Seek / restore boundary", onclick: async () => {
     ui.seekTarget = targetIn.value.trim();
@@ -3368,6 +3450,7 @@ const actionHandlers = {
       for (const p of procRes.active) {
         const obs = {
           tick: res.position.cycles, pid: p.pid, name: p.name, state: p.state,
+          allocationGeneration: p.allocationGeneration ?? null,
           chan: p.chan ? "set" : null, slot: p.index,
           trapframeEpc: p.trapframe?.epc || null,
           trapframeSp: p.trapframe?.regs?.sp ?? p.trapframe?.raw?.sp ?? null,
@@ -3376,7 +3459,7 @@ const actionHandlers = {
           ctxSp: p.savedContext?.sp || null,
           ctxRa: p.savedContext?.ra || null,
         };
-        if (!processObs.some((x) => x.tick === obs.tick && x.pid === obs.pid && x.state === obs.state)) processObs.push(obs);
+        if (!processObs.some((x) => x.tick === obs.tick && x.pid === obs.pid && x.allocationGeneration === obs.allocationGeneration && x.state === obs.state)) processObs.push(obs);
       }
       const evRes = await ui.client.call("inspect", { kind: "events", sinceSeq: lastSeq, limit: 200 });
       if (evRes.events.length) {
