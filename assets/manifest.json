@@ -13,11 +13,11 @@
     "metadata": {
       "bytes": 2565555,
       "path": "assets/metadata.json",
-      "sha256": "790f3039e2014844a2176b3fd8e45e28e4e44a6ba28f34be61dd48043695e93e"
+      "sha256": "8e3ed6e784ac2fdca040f1bb8e6c6463adb7424b738628cc5cc83687d761be1c"
     }
   },
-  "buildId": "54d2d0b12ae3fb71b1eddb8e21aa29b160c0b21943d7f27adcbeda24fa802f20",
-  "buildSeconds": 2.4,
+  "buildId": "954e937889969b260744a966dbddb4c1041f17d08b0b4c97f620ac8401d2df10",
+  "buildSeconds": 2.486,
   "engine": {
     "apiVersion": 2,
     "javascript": "assets/engine.js",
@@ -33,14 +33,14 @@
     "qemu": "-machine virt -bios none -m 128M -smp 1 -nographic -global virtio-mmio.force-legacy=false -drive file=<fresh fs.img>,if=none,format=raw,id=x0 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0"
   },
   "nativeBoot": {
-    "command": "qemu-system-riscv64 -machine virt -bios none -kernel /tmp/opencode/xv6-lab-build-pts8iz89/kernel/kernel -m 128M -smp 1 -nographic -global virtio-mmio.force-legacy=false -drive file=/tmp/opencode/xv6-native-fm3eo1t2/fs.img,if=none,format=raw,id=x0 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0",
+    "command": "qemu-system-riscv64 -machine virt -bios none -kernel /tmp/opencode/xv6-lab-build-nuy2z4pm/kernel/kernel -m 128M -smp 1 -nographic -global virtio-mmio.force-legacy=false -drive file=/tmp/opencode/xv6-native-dghaonu9/fs.img,if=none,format=raw,id=x0 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0",
     "log": "assets/logs/native-boot.log",
     "passed": true,
     "runs": 2
   },
   "nativeFixture": {
-    "buildId": "54d2d0b12ae3fb71b1eddb8e21aa29b160c0b21943d7f27adcbeda24fa802f20",
-    "command": "qemu-system-riscv64 -machine virt -bios none -kernel /tmp/opencode/xv6-lab-build-pts8iz89/kernel/kernel -m 128M -smp 1 -nographic -global virtio-mmio.force-legacy=false -d int -D /tmp/opencode/xv6-lazy-native-gzdhsjkv/qemu-int.log -drive file=/tmp/opencode/xv6-lazy-native-gzdhsjkv/fs.img,if=none,format=raw,id=x0 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0",
+    "buildId": "954e937889969b260744a966dbddb4c1041f17d08b0b4c97f620ac8401d2df10",
+    "command": "qemu-system-riscv64 -machine virt -bios none -kernel /tmp/opencode/xv6-lab-build-nuy2z4pm/kernel/kernel -m 128M -smp 1 -nographic -global virtio-mmio.force-legacy=false -d int -D /tmp/opencode/xv6-lazy-native-l9ex3jjs/qemu-int.log -drive file=/tmp/opencode/xv6-lazy-native-l9ex3jjs/fs.img,if=none,format=raw,id=x0 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0",
     "diskSha256": "43613e6b32296dc2bc6a962ed347fc85b9b34e3cc44db34d388ca74e65e60e5b",
     "faultInstruction": "4b06:\te39c                \tsd\ta5,0(a5)",
     "kernelSha256": "6ca1c72e9f967b3e00973415270f373e15c3b3f233662e7f0757a3b2a3d4246b",
@@ -63,7 +63,7 @@
   },
   "schemaVersion": 1,
   "sourceBaseline": "fa2ddcb7ca87a77af579380a6eafd5aff163b44f",
-  "sourceRevision": "048cc70783dca63c6bfd51f98f88a8bc2bc5c3b6",
+  "sourceRevision": "511f2b0ed514e929a451fa458d1ab3befff436e3",
   "toolchain": {
     "cc": "riscv64-linux-gnu-gcc (Debian 14.2.0-19) 14.2.0",
     "emcc": "emcc (Emscripten gcc/clang-like replacement + linker emulating GNU ld) 3.1.69 ()",
@@ -73,7 +73,7 @@
     "python": "3.13.5",
     "qemu": "QEMU emulator version 10.0.13 (Debian 1:10.0.13+ds-0+deb13u1)"
   },
-  "upstreamTreeDigest": "64e86704f6053bfdb830a40ebb8697b95cecb31da5e162ba86ec36980259579c",
+  "upstreamTreeDigest": "f8e4a5eeedc1a0158a53ef9b104aaaa789baa645b11d7b0b324220ee8aa46bd4",
   "userElfs": {
     "cat": "3c9afb34b10dd3bcff73b1172beac32159327de421268d38724602a6d480e0ee",
     "dorphan": "6231e23e4fdc3bc46b7e724ed918b7d5f59260d2cb4443301357f00bd3b00667",
