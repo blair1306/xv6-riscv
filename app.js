@@ -234,6 +234,9 @@ const ui = {
   memoryRequestSeq: 0,
   trapsRenderSeq: 0,
   trapsFaultRequestSeq: 0,
+  timelineFocus: null,
+  trapFocus: null,
+  timelineRenderSeq: 0,
   memResult: null,
   memKind: "physical",
   memAddr: "0x80000000",
@@ -1821,55 +1824,78 @@ function eventBoundaryMatches(event, position) {
   return [event.before, event.after].some((boundary) => boundary != null && toBN(boundary) === toBN(position));
 }
 
-function renderTrapFilmstrip(events, cpu, wrap) {
+function renderTrapFilmstrip(events, cpu, wrap, setOverviewVisible = () => {}) {
   const position = cpu.position?.cycles;
-  const reason = String(cpu.stop?.reason || "").toLowerCase();
   const atStop = events.filter((event) => ["trap", "trap_return", "ecall", "breakpoint"].includes(event.kind) && eventBoundaryMatches(event, position));
-  const anchor = atStop.findLast((event) => event.kind === "breakpoint" && (!event.address || event.address === cpu.pc)) || atStop.at(-1);
-  const privilegeChanged = !!ui.cpuChanges?.privilege;
-  const trapRelated = reason.includes("trap") || privilegeChanged || (reason.includes("breakpoint") && anchor?.kind === "breakpoint");
-  if (!trapRelated) return;
-  wrap.append(h("h3", { text: "Observed trap episode" }));
+  const currentAnchor = atStop.findLast((event) => event.kind === "breakpoint" && (!event.address || event.address === cpu.pc)) || atStop.at(-1);
+  const anchor = currentAnchor || events.findLast((event) => ["trap", "trap_return", "ecall", "breakpoint"].includes(event.kind));
   if (!anchor) {
-    wrap.append(h("p", { class: "note label-interpretation", text: "This stop is trap-related, but no matching retained transition event is available for a filmstrip." }));
+    wrap.append(h("h3", { text: "Observed trap episode" }),
+      h("p", { class: "note label-interpretation", text: "No retained trap-transition event is available; no episode or return is inferred." }));
     return;
   }
+  wrap.append(h("h3", { text: currentAnchor ? "Observed trap episode at this stop" : "Recent retained trap episode" }));
+  if (!currentAnchor) wrap.append(h("p", { class: "note label-interpretation", text: "This recorded episode is not matched to the current execution marker; selecting it only opens retained evidence." }));
   const anchorIndex = events.indexOf(anchor);
   let startIndex = events.findLastIndex((event, index) => index < anchorIndex && event.kind === "trap_return");
   if (startIndex < 0) startIndex = 0;
   const episode = events.slice(startIndex, anchorIndex + 1).filter((event) => ["trap", "trap_return", "ecall", "breakpoint"].includes(event.kind)).slice(-24);
+  const generation = ui.client?.generation;
+  let selectedSeq = ui.trapFocus?.generation === generation ? ui.trapFocus.seq : null;
+  const focusUnavailable = ui.trapFocus != null &&
+    (ui.trapFocus.generation !== generation || !episode.some((event) => String(event.seq) === String(selectedSeq)));
+  if (focusUnavailable) {
+    selectedSeq = null;
+    ui.trapFocus = null;
+    wrap.append(h("p", { class: "note label-interpretation", role: "status", text: "Selected trap event is unavailable in retained history or this session generation; selection cleared." }));
+  }
   if (episode.length < 2) {
     wrap.append(h("p", { class: "note label-interpretation", text: "Fewer than two retained trap-transition events are available in this observed window; no strip is shown." }));
     return;
   }
-  wrap.append(h("h3", { text: "Where did control enter, and where did it return?" }));
-  wrap.append(h("p", { class: "note", text: "Ordered recorded events; spacing is not proportional to elapsed time. Sequence numbers and before/after boundaries are evidence, not inferred intermediate execution." }));
-  const strip = h("div", { class: "trap-filmstrip", role: "list", "aria-label": "Ordered recorded trap and return events (not time proportional)" });
-  for (const event of episode) {
-    const active = event === anchor;
-    const mode = privilegeModeLabel;
-    const priv = event.kind === "trap" ? `${mode(event.fromPriv)} → ${mode(event.toPriv)}` : event.kind === "ecall" ? (event.syscallName || `syscall ${event.syscall ?? "unavailable"}`) : event.kind === "trap_return" ? `return to ${mode(event.toPriv)}` : "breakpoint stop";
-    const role = event.kind === "trap" ? "ENTRY" : event.kind === "trap_return" ? "RETURN" : event.kind === "ecall" ? "ECALL" : "STOP";
-    const pc = event.pc || event.address || event.target || "unavailable";
-    const chip = h("article", { class: `trap-event-chip kind-${event.kind}${active ? " current" : ""}`, role: "listitem", dataset: { seq: event.seq || "", kind: event.kind, current: String(active) } },
+  const film = h("section", { class: "trap-semantic-zoom" });
+  wrap.append(film);
+  const paint = (returnSeq = null) => {
+    film.replaceChildren();
+    const focused = episode.find((event) => String(event.seq) === String(selectedSeq));
+    setOverviewVisible(!focused);
+    if (focused) {
+      const back = h("button", { class: "btn small", type: "button", text: "Back to event strip", onclick: () => { selectedSeq = null; ui.trapFocus = null; paint(focused.seq); } });
+      const section = h("section", { class: "trap-event-focus", "aria-label": `Focused trap event ${focused.seq}` },
+        h("h3", { tabindex: "-1", class: "focus-heading", text: `Event #${focused.seq} · ${focused.kind}` }),
+        h("p", { class: "note label-observed", text: eventBrief(focused) }),
+        h("p", { class: "note", text: `Recorded boundary: ${focused.before ?? "unavailable"} → ${focused.after ?? "unavailable"} · PC ${focused.pc || focused.address || focused.target || "unavailable"}` }));
+      for (const edge of ["before", "after"]) if (focused[edge] != null)
+        section.append(h("button", { class: "btn small", type: "button", text: `Restore ${edge} ${hxToDec(focused[edge])}`, onclick: () => restoreObservedBoundary(focused[edge], `event ${focused.seq} ${edge}`) }));
+      film.append(back, section);
+      film.querySelector(".focus-heading")?.focus({ preventScroll: true });
+      return;
+    }
+    film.append(h("h3", { text: "Where did control enter, and where did it return?" }),
+      h("p", { class: "note", text: "Ordered recorded events; spacing is not proportional to elapsed time. Sequence numbers and before/after boundaries are evidence, not inferred intermediate execution." }),
+      h("p", { class: "note label-interpretation", text: "Observed organization: user-side call or trap → recorded kernel entry and saved-state evidence (when present) → recorded return. Missing links stay unavailable; an ECALL or trap entry alone does not prove a return." }));
+    const strip = h("div", { class: "trap-filmstrip", role: "group", "aria-label": "Ordered recorded trap and return events (not time proportional)" });
+    for (const event of episode) {
+      const active = !!currentAnchor && event === anchor;
+      const mode = privilegeModeLabel;
+      const priv = event.kind === "trap" ? `${mode(event.fromPriv)} → ${mode(event.toPriv)}` : event.kind === "ecall" ? (event.syscallName || `syscall ${event.syscall ?? "unavailable"}`) : event.kind === "trap_return" ? `return to ${mode(event.toPriv)}` : "breakpoint stop";
+      const role = event.kind === "trap" ? "ENTRY" : event.kind === "trap_return" ? "RETURN" : event.kind === "ecall" ? "ECALL" : "STOP";
+      const pc = event.pc || event.address || event.target || "unavailable";
+      strip.append(h("button", { class: `trap-event-chip kind-${event.kind}${active ? " current" : ""}`, type: "button", "aria-label": `View event ${event.seq} ${event.kind}`, dataset: { seq: event.seq || "", kind: event.kind, current: String(active) }, onclick: () => {
+        selectedSeq = event.seq;
+        ui.trapFocus = { seq: event.seq, generation };
+        paint();
+      } },
       h("span", { class: "trap-event-role", text: role }),
       h("strong", { class: "trap-event-sequence", text: `Event #${event.seq ?? "unavailable"} · ${event.kind}` }),
       h("span", { class: "trap-event-privilege", text: priv }),
       h("span", { class: "trap-event-boundary", text: `${event.before ?? "before unavailable"} → ${event.after ?? "after unavailable"}` }),
-      h("code", { text: `PC ${pc}` }));
-    for (const edge of ["before", "after"]) {
-      const boundary = event[edge];
-      if (boundary == null) continue;
-      chip.append(h("button", { class: "btn small", type: "button", text: `${edge} ${hxToDec(boundary)}`, title: `Seek to observed ${edge} boundary ${boundary}`, onclick: async () => {
-        const res = await callMaybeBranch("seek", { position: boundary }, `Seek to event ${event.seq} ${edge} boundary?`);
-        if (!res) return;
-        await refreshSnapshot();
-        await syncOutputFromWorker();
-      }}));
+      h("code", { text: `PC ${pc}` })));
     }
-    strip.append(chip);
-  }
-  wrap.append(strip);
+    film.append(strip);
+    if (returnSeq != null) strip.querySelector(`[data-seq="${CSS.escape(String(returnSeq))}"]`)?.focus({ preventScroll: true });
+  };
+  paint();
 }
 
 function eventBrief(e) {
@@ -1885,6 +1911,42 @@ function eventBrief(e) {
   if (e.kind === "idle") return `idle ${e.noEvent ? "no eligible event" : "wakeup boundary"}`;
   if (e.kind === "reset") return "reset";
   return "";
+}
+
+function reportRestoreFailure(error) {
+  if (error.reply?.error?.cancelled && error.reply.error.preservedPreviousState) {
+    setStatus("seek cancelled — state preserved at last consistent stop", "warn");
+    toast("Seek cancelled; previous stop was preserved");
+  } else toast(`Seek failed: ${error.message}`, 6000);
+}
+
+async function restoreObservedBoundary(position, label) {
+  if (ui.running || ui.lessonActionInFlight || !ui.client) return;
+  const client = ui.client;
+  const generation = client?.generation;
+  const stillOwnsSession = () => ui.client === client && client?.generation === generation;
+  setRunning(true);
+  try {
+    let result;
+    try {
+      result = await client.call("seek", { position });
+    } catch (error) {
+      if (error.code !== "needs_branch_confirmation") throw error;
+      if (!stillOwnsSession() || !confirm(`Restore ${label} at ${position}?\nThis position is in history; continuing will branch and abandon the old future. Continue?`)) return;
+      result = await client.call("seek", { position, confirmBranch: true });
+    }
+    if (!result || !stillOwnsSession()) return;
+    ui.outputText.reset();
+    await syncOutputFromWorker();
+    if (!stillOwnsSession()) return;
+    await refreshSnapshot();
+    if (!stillOwnsSession()) return;
+    toast(`Restored ${result.stop?.position?.cycles ?? result.restored?.target ?? position}`);
+  } catch (error) {
+    if (stillOwnsSession()) reportRestoreFailure(error);
+  } finally {
+    if (stillOwnsSession()) setRunning(false);
+  }
 }
 
 function privilegeModeLabel(value) {
@@ -1928,12 +1990,16 @@ function renderByteJourney(journey = ui.byteJourney) {
 async function renderTraps(body) {
   const renderToken = ++ui.trapsRenderSeq;
   const renderSnapshot = ui.snapshot;
+  const renderClient = ui.client;
+  const renderGeneration = ui.client?.generation;
   const wrap = h("div", {});
   wrap.append(h("h3", { text: "Traps and system calls" }));
   wrap.append(h("p", { class: "note", text: "ECALL rows are observed user/kernel call boundaries, not a scripted transcript. Select a call’s PC and arguments, then compare the same process across later stops; blocking and return are only established when the recording contains that evidence." }));
   const trapNote = h("p", { class: "note label-observed" }); trapNote.append(glossaryFragment("Exceptions and interrupts are separated by scause bit 63; user and kernel entries are separated by recorded privilege before/after trap. ECALL events retain the trapping instruction even though it does not retire.")); wrap.append(trapNote);
+  const overview = h("section", { class: "trap-episode-overview" });
+  wrap.append(overview);
   const faultEvent = currentObservedUmodeFault(renderSnapshot);
-  if (faultEvent) wrap.append(h("button", { class: "btn small", text: "Open matching fault walk in Memory", onclick: async () => {
+  if (faultEvent) overview.append(h("button", { class: "btn small", text: "Open matching fault walk in Memory", onclick: async () => {
     const snapshot = renderSnapshot;
     const client = ui.client;
     const worker = client?.worker;
@@ -1969,21 +2035,24 @@ async function renderTraps(body) {
     toast("Trap filter set; press Run to continue");
   }});
   const clearBtn = h("button", { class: "btn small", text: "Clear trap filter", onclick: async () => { await ui.client.call("trapFilter", { clear: true }); toast("Trap filter cleared"); } });
-  const evRes = await ui.client.call("inspect", { kind: "events", limit: 500 });
-  renderTrapFilmstrip(evRes.events, ui.snapshot.cpu, wrap);
-  if (ui.byteJourney) wrap.append(renderByteJourney());
-  wrap.append(h("div", { class: "field trap-filter-controls" }, h("label", { text: "Trap filter:" }), causeIn, privSel, setBtn, clearBtn));
+  const evRes = await renderClient.call("inspect", { kind: "events", limit: 500 });
+  if (renderToken !== ui.trapsRenderSeq || ui.client !== renderClient || ui.client?.generation !== renderGeneration ||
+      ui.snapshot !== renderSnapshot || ui.inspectorTab !== "traps" || !body.isConnected) return;
+  renderTrapFilmstrip(evRes.events, renderSnapshot.cpu, wrap, (visible) => { overview.hidden = !visible; });
+  if (ui.byteJourney) overview.append(renderByteJourney());
+  overview.append(h("div", { class: "field trap-filter-controls" }, h("label", { text: "Trap filter:" }), causeIn, privSel, setBtn, clearBtn));
   const all = evRes.events.filter((e) => ["trap", "trap_return", "ecall", "timer", "watch", "breakpoint"].includes(e.kind));
   const rows = all.slice(-150).reverse().map((e) => [e.seq, e.kind, e.before, e.after, e.pc, eventBrief(e)]);
-  wrap.append(table(["seq", "kind", "before", "after", "pc", "evidence"], rows));
+  overview.append(table(["seq", "kind", "before", "after", "pc", "evidence"], rows));
   const ecalls = evRes.events.filter((e) => e.kind === "ecall");
-  wrap.append(h("h3", { text: "Observed calls (from recorded ECALL evidence)" }));
-  wrap.append(table(["seq", "time", "priv", "number", "name", "args a0..a4", "return evidence"], ecalls.slice(-60).reverse().map((e) => {
+  overview.append(h("h3", { text: "Observed calls (from recorded ECALL evidence)" }));
+  overview.append(table(["seq", "time", "priv", "number", "name", "args a0..a4", "return evidence"], ecalls.slice(-60).reverse().map((e) => {
     const notable = ["exec", "exit"].includes(e.syscallName);
     return [e.seq, e.before, ["U", "S", "M"][e.priv] || e.priv, e.syscall, e.syscallName, (e.args || []).join(", "), notable ? "no return to old user PC inferred" : "see later sret/stop evidence"];
   })));
-  wrap.append(h("p", { class: "note label-interpretation", text: "Successful exec replaces the process image; exit terminates it. The workbench does not invent a return to the old user PC. Arguments are associated when observed at the trapping ECALL; blocking and return require recorded stops across the context switch." }));
+  overview.append(h("p", { class: "note label-interpretation", text: "Successful exec replaces the process image; exit terminates it. The workbench does not invent a return to the old user PC. Arguments are associated when observed at the trapping ECALL; blocking and return require recorded stops across the context switch." }));
   body.replaceChildren(wrap);
+  body.querySelector(".trap-event-focus .focus-heading")?.focus({ preventScroll: true });
 }
 
 async function renderFilesDevices(body) {
@@ -2080,96 +2149,105 @@ async function renderFilesDevices(body) {
 }
 
 async function renderTimeline(body) {
-  const evRes = await ui.client.call("inspect", { kind: "events", limit: 400 });
-  const cpInfo = await ui.client.call("inspect", { kind: "checkpoints" });
-  const wrap = h("div", {});
-  wrap.append(h("h3", { text: "Shared timeline, history, and checkpoints" }));
-  wrap.append(h("p", { class: "note", text: "The strip and table show recorded events at trace positions. Choosing before/after or seeking restores a position; it does not merely open evidence. Confirm branch explicitly before continuing from history, because that abandons the recorded future." }));
-  wrap.append(h("p", { class: "note label-observed", text: "Events carry ordered sequence numbers, before/after execution positions, and evidence. Browsing history is read-only; continuing with new input requires explicit branch confirmation." }));
-  wrap.append(kvBlock({
-    retainedEvents: `${evRes.retainedRange.firstSeq || "none"} .. ${evRes.retainedRange.lastSeq || "none"} (dropped before ${evRes.retainedRange.droppedBefore})`,
-    retainedRange: `${cpInfo.retainedRange.from} .. ${cpInfo.retainedRange.to}`,
-    currentPosition: cpInfo.current, furthestPosition: cpInfo.furthest,
-    retainedCheckpoints: `${cpInfo.retained.length}/${cpInfo.maxCheckpoints}`, checkpointInterval: cpInfo.interval,
-    replayCostHint: cpInfo.replayCostHint, browsing: cpInfo.browsing, inputEvents: cpInfo.inputEvents, outputBytes: cpInfo.outputBytes,
-  }));
-  const seekToBoundary = async (position) => {
-    if (ui.running) return;
-    setRunning(true);
-    strip.querySelectorAll(".timeline-event").forEach((button) => { button.disabled = true; });
-    try {
-      try {
-        const res = await callMaybeBranch("seek", { position }, `Restore position ${position}?`);
-        if (res) {
-          ui.outputText.reset();
-          await syncOutputFromWorker();
-          await refreshSnapshot();
-          const restored = res.stop?.position?.cycles ?? res.restored?.target ?? position;
-          toast(`Restored ${restored}${res.restored?.fromCheckpoint ? ` (from ${res.restored.fromCheckpoint})` : ""}`);
-        }
-      } catch (e) {
-        if (e.reply?.error?.cancelled && e.reply.error.preservedPreviousState) {
-          setStatus("seek cancelled — state preserved at last consistent stop", "warn");
-          toast("Seek cancelled; previous stop was preserved");
-        } else {
-          toast(`Seek failed: ${e.message}`, 6000);
-        }
-      }
-    } finally {
-      strip.querySelectorAll(".timeline-event").forEach((button) => { button.disabled = false; });
-      setRunning(false);
+  const token = ++ui.timelineRenderSeq;
+  const client = ui.client;
+  const generation = client?.generation;
+  const snapshot = ui.snapshot;
+  const [evRes, cpInfo] = await Promise.all([
+    client.call("inspect", { kind: "events", limit: 400 }),
+    client.call("inspect", { kind: "checkpoints" }),
+  ]);
+  if (token !== ui.timelineRenderSeq || ui.client !== client || client?.generation !== generation ||
+      ui.snapshot !== snapshot || ui.inspectorTab !== "timeline" || !body.isConnected) return;
+  let selectedSeq = ui.timelineFocus?.generation === generation ? ui.timelineFocus.seq : null;
+  const selectionUnavailable = ui.timelineFocus != null &&
+    (ui.timelineFocus.generation !== generation || !evRes.events.some((event) => String(event.seq) === String(selectedSeq)));
+  if (selectionUnavailable) {
+    selectedSeq = null;
+    ui.timelineFocus = null;
+  }
+  const paint = (returnSeq = null) => {
+    const selectedEvent = evRes.events.find((event) => String(event.seq) === String(selectedSeq));
+    const view = h("div", {});
+    if (selectedEvent) {
+      const back = h("button", { class: "btn small", type: "button", text: "Back to event strip", onclick: () => {
+        const seq = selectedEvent.seq;
+        selectedSeq = null;
+        ui.timelineFocus = null;
+        paint(seq);
+      } });
+      const detail = h("section", { class: "timeline-event-focus", "aria-label": `Focused event ${selectedEvent.seq}` },
+        h("h3", { class: "focus-heading", tabindex: "-1", text: `Event #${selectedEvent.seq} · ${selectedEvent.kind}` }),
+        h("p", { class: "note label-observed", text: eventBrief(selectedEvent) }),
+        h("p", { class: "note", text: `Observed boundary ${selectedEvent.before ?? "unavailable"} → ${selectedEvent.after ?? "unavailable"} · PC ${selectedEvent.pc || selectedEvent.address || "unavailable"}` }));
+      for (const edge of ["before", "after"]) if (selectedEvent[edge] != null)
+        detail.append(h("button", { class: "btn small", type: "button", text: `Restore ${edge} ${hxToDec(selectedEvent[edge])}`, onclick: () => restoreObservedBoundary(selectedEvent[edge], `event ${selectedEvent.seq} ${edge}`) }));
+      view.append(back, detail);
+      body.replaceChildren(view);
+      body.querySelector(".focus-heading")?.focus({ preventScroll: true });
+      return;
     }
-  };
-  const stripEvents = evRes.events.slice(-120);
-  const strip = h("div", { class: "timeline-strip", role: "group", "aria-label": "Recent observed timeline events" });
-  if (!stripEvents.length) {
-    strip.append(h("p", { class: "note", text: "No retained events are available for the timeline strip." }));
-  } else {
-    for (const e of stripEvents) {
-      const atCurrent = String(cpInfo.current) === String(e.after);
+    view.append(h("h3", { text: "Shared timeline, history, and checkpoints" }),
+      h("p", { class: "note", text: "The ordered strip is view-only: select one event to focus its recorded evidence. Restore before/after is an explicit history operation; confirm branch before continuing from history, because that abandons the recorded future." }),
+      h("p", { class: "note label-observed", text: "Events carry ordered sequence numbers, before/after execution positions, and evidence. Browsing history is read-only; continuing with new input requires explicit branch confirmation." }),
+      kvBlock({
+        retainedEvents: `${evRes.retainedRange.firstSeq || "none"} .. ${evRes.retainedRange.lastSeq || "none"} (dropped before ${evRes.retainedRange.droppedBefore})`,
+        retainedRange: `${cpInfo.retainedRange.from} .. ${cpInfo.retainedRange.to}`,
+        currentPosition: cpInfo.current, furthestPosition: cpInfo.furthest,
+        retainedCheckpoints: `${cpInfo.retained.length}/${cpInfo.maxCheckpoints}`, checkpointInterval: cpInfo.interval,
+        replayCostHint: cpInfo.replayCostHint, browsing: cpInfo.browsing, inputEvents: cpInfo.inputEvents, outputBytes: cpInfo.outputBytes,
+      }));
+    if (selectionUnavailable) view.append(h("p", { class: "note label-interpretation", role: "status", text: "Selected event is unavailable in retained history or this session generation; selection cleared to the event overview." }));
+    const strip = h("div", { class: "timeline-strip", role: "group", "aria-label": "Recent observed timeline events" });
+    const stripEvents = evRes.events.slice(-120);
+    if (!stripEvents.length) strip.append(h("p", { class: "note", text: "No retained events are available for the timeline strip." }));
+    for (const event of stripEvents) {
+      const atCurrent = String(cpInfo.current) === String(event.after);
+      const selected = String(selectedSeq) === String(event.seq);
       strip.append(h("button", {
         class: `timeline-event${atCurrent ? " current" : ""}`,
-        type: "button",
-        title: `Event ${e.seq}: ${e.kind}, ${e.before} to ${e.after}`,
-        "data-position": e.after,
-        "aria-label": `Seek to event ${e.seq} ${e.kind}, after position ${e.after}${atCurrent ? ", current position" : ""}`,
+        type: "button", title: `Event ${event.seq}: ${event.kind}, ${event.before} to ${event.after}`,
+        "data-position": event.after, "data-seq": event.seq,
+        "aria-label": `View event ${event.seq} ${event.kind}${atCurrent ? ", current execution event" : ""}`,
         "aria-current": atCurrent ? "step" : undefined,
-        onclick: () => seekToBoundary(e.after),
-      }, h("span", { class: "timeline-event-seq", text: `#${e.seq}` }), h("span", { class: "timeline-event-kind", text: e.kind })));
+        "aria-pressed": selected ? "true" : "false",
+        onclick: () => {
+          selectedSeq = event.seq;
+          ui.timelineFocus = { seq: event.seq, generation };
+          paint();
+        },
+      }, h("span", { class: "timeline-event-seq", text: `#${event.seq}` }), h("span", { class: "timeline-event-kind", text: event.kind })));
     }
-  }
-  wrap.append(h("h4", { text: "Recent ordered event strip (sequence, not time-proportional)" }),
-    h("p", { class: "note", text: "Events are arranged by recorded sequence number; horizontal spacing does not represent elapsed guest time." }), strip);
-  const targetIn = h("input", { type: "text", placeholder: "target position (hex or decimal)", value: ui.seekTarget || "", style: "min-width:190px" });
-  const seekBtn = h("button", { class: "btn small", text: "Seek / restore boundary", onclick: async () => {
-    ui.seekTarget = targetIn.value.trim();
-    await seekToBoundary(ui.seekTarget);
-  }});
-  const branchBtn = h("button", { class: "btn small", text: "Confirm branch (abandon future)", onclick: async () => {
-    if (!confirm("Branch from this historical position and abandon the old future?")) return;
-    await ui.client.call("branch", {});
-    await refreshSnapshot();
-    toast("Branched: old future abandoned");
-  }});
-  wrap.append(h("div", { class: "field" }, h("label", { text: "Seek target:" }), targetIn, seekBtn, branchBtn));
-
-  const rows = evRes.events.slice(-220).reverse().map((e) => {
-    const seekBefore = h("button", { class: "link", text: "before", onclick: async () => {
-      const res = await callMaybeBranch("seek", { position: e.before }, `Restore to position ${e.before}?`);
-      if (res) { ui.outputText.reset(); await syncOutputFromWorker(); await refreshSnapshot(); toast(`Restored ${e.before}`); }
-    }});
-    const seekAfter = h("button", { class: "link", text: "after", onclick: async () => {
-      const res = await callMaybeBranch("seek", { position: e.after }, `Restore to position ${e.after}?`);
-      if (res) { ui.outputText.reset(); await syncOutputFromWorker(); await refreshSnapshot(); toast(`Restored ${e.after}`); }
-    }});
-    return [e.seq, `${e.before} → ${e.after}`, e.kind, eventBrief(e), h("span", {}, seekBefore, " / ", seekAfter)];
-  });
-  wrap.append(table(["seq", "position", "kind", "evidence", "seek"], rows));
-  // Text equivalent of timeline diagram: summary by kind.
-  const counts = {};
-  for (const e of evRes.events) counts[e.kind] = (counts[e.kind] || 0) + 1;
-  wrap.append(h("p", { class: "note", text: "Timeline counts (text equivalent of diagram): " + Object.entries(counts).map(([k, v]) => `${k}=${v}`).join(", ") }));
-  body.replaceChildren(wrap);
+    view.append(h("h4", { text: "Recent ordered event strip (sequence, not time-proportional)" }),
+      h("p", { class: "note", text: "Events are arranged by recorded sequence number; spacing does not represent elapsed guest time. Gaps are unobserved." }), strip);
+    const targetIn = h("input", { type: "text", placeholder: "target position (hex or decimal)", value: ui.seekTarget || "", style: "min-width:190px" });
+    const seekBtn = h("button", { class: "btn small", text: "Seek / restore boundary", onclick: () => {
+      ui.seekTarget = targetIn.value.trim();
+      restoreObservedBoundary(ui.seekTarget, "manual timeline boundary");
+    } });
+    const branchBtn = h("button", { class: "btn small", text: "Confirm branch (abandon future)", onclick: async () => {
+      const requestClient = ui.client;
+      const requestGeneration = requestClient?.generation;
+      if (!confirm("Branch from this historical position and abandon the old future?")) return;
+      await requestClient.call("branch", {});
+      if (ui.client !== requestClient || requestClient?.generation !== requestGeneration || !body.isConnected || ui.inspectorTab !== "timeline") return;
+      await refreshSnapshot();
+      toast("Branched: old future abandoned");
+    } });
+    view.append(h("div", { class: "field" }, h("label", { text: "Seek target:" }), targetIn, seekBtn, branchBtn));
+    const rows = evRes.events.slice(-220).reverse().map((event) => {
+      const before = h("button", { class: "link", text: "before", onclick: () => restoreObservedBoundary(event.before, `event ${event.seq} before`) });
+      const after = h("button", { class: "link", text: "after", onclick: () => restoreObservedBoundary(event.after, `event ${event.seq} after`) });
+      return [event.seq, `${event.before} → ${event.after}`, event.kind, eventBrief(event), h("span", {}, before, " / ", after)];
+    });
+    view.append(table(["seq", "position", "kind", "evidence", "restore"], rows));
+    const counts = {};
+    for (const event of evRes.events) counts[event.kind] = (counts[event.kind] || 0) + 1;
+    view.append(h("p", { class: "note", text: "Timeline counts (text equivalent of diagram): " + Object.entries(counts).map(([kind, count]) => `${kind}=${count}`).join(", ") }));
+    body.replaceChildren(view);
+    if (returnSeq != null) strip.querySelector(`[data-seq="${CSS.escape(String(returnSeq))}"]`)?.focus({ preventScroll: true });
+  };
+  paint();
 }
 
 function renderRecipe(body) {
