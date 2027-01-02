@@ -156,7 +156,8 @@ try {
   assert.match(await page.locator("#courseLesson .course-live-status").innerText(), /Live check complete.*shown with this question/i);
   assert.equal(await page.locator("#courseLesson .course-live-status").evaluate((node) => node === window.__liveStatusNode), true, "live status node remains stable through the outcome update");
   assert.match(await page.locator(".course-observation").innerText(), /echo child PID \d+, distinct from observed shell PID \d+/i);
-  assert.match(await page.locator("#courseLesson").innerText(), /Observed at the current guest stop/);
+  assert.match(await page.locator("#courseLesson").innerText(), /What xv6 showed/);
+  assert.match(await page.locator(".course-observation-status").innerText(), /xv6 is paused here/);
 
   // Exact worker stop, terminal, and Explorer inspector survive view switches.
   const beforeSwitch = await page.evaluate(() => ({ position: document.querySelector("#positionLabel").innerText, terminal: document.querySelector("#terminal").textContent, calls: window.__workerCalls }));
@@ -179,7 +180,7 @@ try {
   const beforeMove = await page.locator("#positionLabel").innerText();
   await page.locator("#btnStep").click();
   await page.waitForFunction((old) => document.querySelector("#positionLabel")?.innerText !== old, beforeMove, { timeout: 10_000 });
-  assert.match(await page.locator("#courseLesson").innerText(), /Previously observed live; guest has moved/, "toolbar Step immediately refreshes the visible observation to historical");
+  assert.match(await page.locator(".course-observation-status").innerText(), /Recorded earlier — xv6 has moved/, "toolbar Step immediately refreshes the visible observation to historical");
   await page.once("dialog", (dialog) => dialog.accept());
   await page.locator("#courseLesson").getByRole("button", { name: /Restart walkthrough from shell/ }).click();
   await page.waitForFunction(() => (document.querySelector("#terminal")?.innerText || "").includes("init: starting sh") && /\$ $/.test(document.querySelector("#terminal")?.innerText || "") && document.querySelector("#statusBadge")?.innerText !== "running to shell", null, { timeout });
@@ -213,6 +214,8 @@ try {
     await page.locator("#courseLesson .course-action-controls button").click();
     await page.waitForFunction(() => document.querySelector("#courseLesson")?.innerText.includes("Next question"), null, { timeout });
     assert.match(await page.locator(".course-observation").innerText(), item.evidence);
+    if (item.id === "B2") assert.match(await page.locator(".course-observation").innerText(), /paused just before the write system call.*read the program.s registers for the buffer address and length.*read those bytes from its memory/i);
+    if (item.id === "B2") assert.match(await page.locator(".course-observation").innerText(), /paused just before the write system call.*read the program.s registers for the buffer address and length.*read those bytes from its memory/i);
     assert.equal(await page.locator("#courseLesson details.course-raw").count(), 1, "raw evidence is optional/collapsible");
   }
   const beforeB3b = await page.evaluate(() => window.__workerCalls);
@@ -236,12 +239,12 @@ try {
   await page.evaluate(() => { window.__holdWorkerType = "run"; });
   await page.locator("#btnRun").click();
   await page.waitForFunction(() => window.__heldWorkerMessage?.message?.type === "run", null, { timeout: 10_000 });
-  assert.match(await page.locator(".course-observation").innerText(), /guest is running/i);
-  assert.match(await page.locator(".course-stop").innerText(), /Guest is running since the last verified stop/);
-  assert.doesNotMatch(await page.locator(".course-stop").innerText(), /current live stop/i);
+  assert.match(await page.locator(".course-observation-status").innerText(), /xv6 is running.*earlier stop/i);
+  assert.match(await page.locator(".course-stop").innerText(), /xv6 is running; this earlier evidence is historical/);
+  assert.doesNotMatch(await page.locator(".course-stop").innerText(), /Explorer can inspect this current position/i);
   await page.evaluate(() => window.__workers.at(-1).onerror?.({ message: "test worker failure path" }));
   await page.locator("#crashBanner").waitFor({ state: "visible", timeout: 5_000 });
-  assert.match(await page.locator(".course-observation").innerText(), /worker unavailable/i);
+  assert.match(await page.locator(".course-observation-status").innerText(), /Worker unavailable.*earlier stop/i);
   await page.evaluate(() => { window.__heldWorkerMessage = null; window.__holdWorkerType = null; });
   await page.locator("#btnRestartWorker").click();
   await page.waitForFunction(() => /paused at entry/i.test(document.querySelector("#statusBadge")?.innerText || "") && document.querySelector("#crashBanner")?.hidden, null, { timeout });

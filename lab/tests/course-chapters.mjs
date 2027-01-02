@@ -79,7 +79,7 @@ try {
       await page.locator("#courseLesson .course-action-controls button").click();
       await page.waitForFunction(()=>{const b=document.querySelector("#courseLesson .course-action-controls button");return !b||!b.disabled;},null,{timeout});
       let lessonText=await page.locator("#courseLesson").innerText();
-      if (!lessonText.includes("Observed at the current guest stop")) {
+      if (!lessonText.includes("xv6 is paused here")) {
         await page.locator("details.course-raw summary").click().catch(()=>{});
         lessonText=await page.locator("#courseLesson").innerText();
         console.error(lessonText.slice(-5000), "TOAST:", await page.locator("#toast").innerText());
@@ -136,7 +136,7 @@ try {
         await page.locator("#courseLesson").getByRole("button",{name:"Next question"}).click();
         await page.locator("#courseLesson .course-action-controls button").click();
         await page.waitForFunction(()=>{const b=document.querySelector("#courseLesson .course-action-controls button");return !b||!b.disabled;},null,{timeout});
-        assert.doesNotMatch(await page.locator("#courseLesson").innerText(),/Observed at the current guest stop/);
+        assert.match(await page.locator(".course-observation-status").innerText(),/Recorded earlier — xv6 has moved/);
         assert.match(await page.locator("#toast").innerText(),/Guest moved since the verified F51 uartintr stop/);
         console.log("PASS stale F52 rejected after a real guest step moved PC/position");
         break;
