@@ -1,6 +1,8 @@
 import { TerminalText } from "./terminal.js";
 import { LESSONS } from "./lessons.js";
-import { COURSE_EDITION, BOOK_CHAPTERS, OFFICIAL_LABS, LIVE_WALKTHROUGH } from "./course.js";
+import { COURSE_EDITION, BOOK_CHAPTERS, OFFICIAL_LABS, COURSE_WALKTHROUGHS } from "./course.js";
+import { tokenizeCWindow, tokenizeDisasm, appendTokens } from "./syntax.js";
+import { explainInstruction } from "./disasm-explain.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -13,6 +15,7 @@ function h(tag, attrs = {}, ...children) {
     else if (k === "text") node.textContent = String(v);
     else if (k === "html") node.innerHTML = v; // static, non-guest markup only
     else if (k === "onclick") node.addEventListener("click", v);
+    else if (k === "onkeydown") node.addEventListener("keydown", v);
     else if (k === "onchange") node.addEventListener("change", v);
     else if (k === "onsubmit") node.addEventListener("submit", v);
     else if (k === "dataset") Object.assign(node.dataset, v);
@@ -217,11 +220,17 @@ const ui = {
   selectedFile: null,
   selectedLine: null,
   sourceSelection: null,
+  selectedDisasm: null,
+  focusedDisasm: null,
   sourceMode: "source",
   cpuTab: "registers",
   inspectorTab: "overview",
   walk: null,
   walkResult: null,
+  memoryRenderSeq: 0,
+  memoryRequestSeq: 0,
+  trapsRenderSeq: 0,
+  trapsFaultRequestSeq: 0,
   memResult: null,
   memKind: "physical",
   memAddr: "0x80000000",
@@ -235,8 +244,8 @@ const ui = {
   lessonId: null,
   layoutMode: "explorer",
   courseChapter: "start",
-  courseStepIndex: 0,
-  courseWalkthroughActive: false,
+  courseStepIndices: {},
+  courseWalkthroughActive: {},
   courseUiVersion: 0,
   lessonActionInFlight: null,
   lessonState: {},
@@ -258,6 +267,10 @@ const ui = {
   workerGeneration: 0,
   schedulerSamples: [],
   schedulerCaptureStartedAt: null,
+  schedulerSelected: null,
+  schedulerLastClient: null,
+  schedulerLastGeneration: null,
+  schedulerLastTick: null,
   initReady: false,
   initPromise: null,
   previousCpuValues: null,
@@ -369,7 +382,21 @@ async function syncOutputFromWorker() {
 }
 
 async function refreshSnapshot({ preserveSourceSelection = true, refreshInspector = true } = {}) {
+  ui.memoryRenderSeq++;
   const snap = await ui.client.call("inspect", { kind: "snapshot", eventLimit: 100 });
+  const tick = snap.cpu?.position?.cycles ?? null;
+  const discontinuity = (ui.schedulerLastClient !== null && ui.schedulerLastClient !== ui.client) ||
+    (ui.schedulerLastGeneration !== null && ui.schedulerLastGeneration !== ui.client.generation) ||
+    ["reset", "restore"].includes(snap.cpu?.stop?.reason) ||
+    (ui.schedulerLastTick != null && tick != null && toBN(tick) < toBN(ui.schedulerLastTick));
+  if (discontinuity) {
+    ui.schedulerSamples = [];
+    ui.schedulerCaptureStartedAt = null;
+    ui.schedulerSelected = null;
+  }
+  ui.schedulerLastClient = ui.client;
+  ui.schedulerLastGeneration = ui.client.generation;
+  ui.schedulerLastTick = tick;
   ui.snapshot = snap;
   updateCpuChangeComparison(snap);
   if (ui.inspectorTab === "processes" && !ui.running) await captureSchedulerSample(snap);
@@ -380,8 +407,20 @@ async function refreshSnapshot({ preserveSourceSelection = true, refreshInspecto
   renderCpu(snap.cpu);
   renderSourceAndDisasm(snap.cpu);
   if (ui.inspectorTab === "memory" && ui.walk && refreshInspector) {
-    try { ui.walkResult = await ui.client.call("inspect", walkRequest(ui.walk)); }
-    catch (e) { ui.walkResult = { error: e.message }; }
+    const context = ui.walk.faultContext;
+    const slot = context ? snap.processes?.slots?.[context.processIndex] : null;
+    const sameFaultProcess = !context || (slot?.used && Number(slot.pid) === context.processPid &&
+      slot.pagetable === context.savedRoot);
+    if (sameFaultProcess) {
+      try {
+        const nextResult = await ui.client.call("inspect", walkRequest(ui.walk));
+        if (ui.snapshot === snap && ui.walk?.faultContext === context) {
+          ui.walkResult = nextResult;
+          if (context) context.walkPosition = snap.position.cycles;
+        }
+      }
+      catch (e) { if (ui.snapshot === snap && ui.walk?.faultContext === context) ui.walkResult = { error: e.message }; }
+    }
   }
   if (refreshInspector) await renderInspector();
   return snap;
@@ -393,10 +432,14 @@ function retainSchedulerObservation(tick, result, source = "passive stop") {
   const sample = { tick, source, processes: (result.active || []).map(p => ({
     pid: p.pid, name: p.name || "", state: p.state, chan: p.chan ?? null,
     ownedByHart0: !!p.ownedByHart0, trapframeEpc: p.trapframe?.epc ?? null,
+    savedContext: p.savedContext ? { ...p.savedContext } : null,
   })) };
   if (ui.schedulerSamples.at(-1)?.tick !== tick) {
     ui.schedulerSamples.push(sample);
-    if (ui.schedulerSamples.length > 2000) ui.schedulerSamples.splice(0, ui.schedulerSamples.length - 2000);
+    if (ui.schedulerSamples.length > 2000) {
+      const dropped = ui.schedulerSamples.splice(0, ui.schedulerSamples.length - 2000);
+      if (dropped.some(s => s.tick === ui.schedulerSelected?.tick)) ui.schedulerSelected = null;
+    }
   }
 }
 
@@ -704,6 +747,11 @@ async function openPointerPopover(anchor, target) {
 // ------------------------------------------------------------------ source/disassembly
 
 function currentImage() {
+  if (ui.selectedDisasm) {
+    const name = ui.selectedDisasm.image;
+    if (name === "kernel") return { name, img: ui.meta.kernel, lookupBase: 0n };
+    if (ui.meta.userImages[name]) return { name, img: ui.meta.userImages[name], lookupBase: 0n };
+  }
   const ins = ui.snapshot?.cpu?.instruction;
   if (!ins) return null;
   if (ins.image.kind === "kernel" || ins.image.kind === "trampoline") return { name: "kernel", img: ui.meta.kernel, lookupBase: 0n };
@@ -736,12 +784,13 @@ function findLineRangesInImage(file, line, imgName = null) {
 }
 
 function renderSourceAndDisasm(cpu, keepSelection = true) {
-  if (!cpu || !ui.meta) return;
-  const cur = cpu.instruction;
+  if (!ui.meta) return;
+  const cur = cpu?.instruction || null;
   const selectedFile = ui.selectedFile || cur?.line?.file || null;
   const selectedLine = ui.selectedLine || cur?.line?.line || null;
   const sourceView = $("#sourceView");
   const disasmView = $("#disasmView");
+  const disasmHadFocus = disasmView.contains(document.activeElement);
   const isDisasm = ui.sourceMode === "disasm";
   sourceView.hidden = isDisasm;
   disasmView.hidden = !isDisasm;
@@ -751,7 +800,7 @@ function renderSourceAndDisasm(cpu, keepSelection = true) {
   $("#tabDisasm").setAttribute("aria-selected", String(isDisasm));
   $("#sourceLocation").textContent = cur
     ? `${cur.pc} · ${cur.image.kind}${cur.image.name ? ":" + cur.image.name : ""}${cur.line ? " · " + cur.line.file + ":" + cur.line.line : " · unmapped"}`
-    : "no instruction selected";
+    : "no live instruction available";
 
   if (selectedFile && ui.meta.sources[selectedFile]) {
     const lines = ui.meta.sources[selectedFile].split("\n");
@@ -760,13 +809,19 @@ function renderSourceAndDisasm(cpu, keepSelection = true) {
     const currentLine = cur?.line?.line;
     const start = Math.max(1, (selectedLine || 1) - 160);
     const end = Math.min(lines.length, (selectedLine || 1) + 160);
+    const isCSource = /\.(?:c|h)$/i.test(selectedFile);
+    const sourceTokens = isCSource
+      ? tokenizeCWindow(lines, start - 1, end - 1)
+      : lines.slice(start - 1, end).map((text) => [{ kind: "", text }]);
     for (let i = start; i <= end; i++) {
+      const code = document.createElement("span");
+      appendTokens(code, sourceTokens[i - start]);
       const lineNode = h("div", {
         class: "code-line selectable" + (i === currentLine && currentFile ? " current" : "") + (i === selectedLine ? " selected-source" : ""),
         "data-source-line": String(i),
         onclick: () => selectSourceLine(selectedFile, i),
         title: "Click to highlight corresponding instructions without moving the execution cursor",
-      }, h("span", { class: "ln", text: i }), h("span", { text: lines[i - 1] ?? "" }));
+      }, h("span", { class: "ln", text: i }), code);
       frag.append(lineNode);
     }
     sourceView.replaceChildren(frag);
@@ -776,12 +831,22 @@ function renderSourceAndDisasm(cpu, keepSelection = true) {
 
   // Disassembly window around current instruction from the resolved image.
   const imgInfo = currentImage();
+  const liveName = cur
+    ? (cur.image.kind === "user" ? cur.image.name : (cur.image.kind === "kernel" || cur.image.kind === "trampoline" ? "kernel" : null))
+    : null;
+  const isOtherImage = !!ui.selectedDisasm && !!liveName && ui.selectedDisasm.image !== liveName;
+  $("#followInstruction").hidden = !ui.selectedDisasm || !isDisasm;
+  $("#disasmContext").textContent = !isDisasm ? "" : isOtherImage
+    ? `Viewing ${ui.selectedDisasm.image} image · live PC is ${cur.pc} in ${liveName}`
+    : (ui.selectedDisasm ? "Pinned disassembly selection" : "Following live instruction");
   if (imgInfo) {
     const img = imgInfo.img;
-    let key = cur.pc;
-    if (cur.image.kind === "trampoline" && cur.lookupPc) key = cur.lookupPc;
+    let currentKey = cur?.pc || null;
+    if (cur?.image.kind === "trampoline" && cur.lookupPc) currentKey = cur.lookupPc;
+    const selection = ui.selectedDisasm || (currentKey ? { address: currentKey, image: imgInfo.name } : null);
+    const key = selection?.image === imgInfo.name ? selection.address : currentKey;
     const allKeys = Object.keys(img.disasm || {}).sort((a, b) => BigInt(a) < BigInt(b) ? -1 : 1);
-    let idx = allKeys.findIndex((k) => toBN(k) >= toBN(key));
+    let idx = key ? allKeys.findIndex((k) => toBN(k) >= toBN(key)) : 0;
     if (idx < 0) idx = allKeys.length - 1;
     const startIdx = Math.max(0, idx - 28);
     const endIdx = Math.min(allKeys.length, idx + 42);
@@ -794,17 +859,36 @@ function renderSourceAndDisasm(cpu, keepSelection = true) {
       const k = allKeys[i];
       const entry = img.disasm[k];
       const addr = toBN(k);
-      const isCur = addr === toBN(key);
+      const isCur = !!currentKey && addr === toBN(currentKey) && imgInfo.name === liveName;
       const isFocus = focusRanges.some(([s, e]) => addr >= s && addr < e);
+      const isSelected = !!selection && k === selection.address && selection.image === imgInfo.name;
+      const explanation = isSelected ? explainInstruction(entry[1]) : null;
       const line = h("div", {
-        class: "code-line disasm" + (isCur ? " current" : "") + (isFocus ? " focus-insn" : ""),
+        class: "code-line disasm selectable" + (isCur ? " current" : "") + (isFocus ? " focus-insn" : "") + (isSelected ? " selected-source" : ""),
+        tabindex: (k === (ui.focusedDisasm || selection?.address || currentKey)) ? "0" : "-1",
+        role: "button",
+        "aria-pressed": String(isSelected),
+        "aria-label": `${hx(k)} ${entry[1]}${isSelected ? explanation ? ". " + explanation : ". No explanation available." : ""}`,
         onclick: () => {
-          ui.selectedFile = cur?.line?.file || ui.selectedFile;
-          // clicking an instruction selects it visually only
+          ui.selectedDisasm = { address: k, image: imgInfo.name };
+          ui.focusedDisasm = k;
           ui.sourceSelection = k;
           renderSourceAndDisasm(ui.snapshot.cpu, false);
         },
-      }, h("span", { class: "ln", text: hx(k) }), h("span", { text: `${entry[0].padEnd(10)} ${entry[1]}` }));
+        onkeydown: (event) => {
+          const rows = [...disasmView.querySelectorAll(".code-line.disasm")];
+          const at = rows.indexOf(event.currentTarget);
+          if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+            event.preventDefault();
+            const next = Math.max(0, Math.min(rows.length - 1, at + (event.key === "ArrowDown" ? 1 : -1)));
+            ui.focusedDisasm = rows[next]?.dataset.address || null;
+            rows.forEach((row, index) => row.tabIndex = index === next ? 0 : -1);
+            rows[next]?.focus();
+          } else if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.currentTarget.click(); }
+        },
+      }, h("span", { class: "ln", text: hx(k) }), (() => { const code = document.createElement("span"); const raw = `${entry[0].padEnd(10)} ${entry[1]}`; appendTokens(code, tokenizeDisasm(raw)); return code; })(),
+      isSelected ? h("span", { class: "note label-interpretation disasm-explanation", text: explanation || "Interpretation unavailable for this instruction form; raw disassembly is shown without guessing." }) : null);
+      line.dataset.address = k;
       frag.append(line);
     }
     disasmView.replaceChildren(frag);
@@ -815,9 +899,10 @@ function renderSourceAndDisasm(cpu, keepSelection = true) {
   const requestedSource = !isDisasm && selectedFile === ui.selectedFile && selectedLine
     ? sourceView.querySelector(`[data-source-line="${Number(selectedLine)}"]`)
     : null;
-  const current = requestedSource || activeView.querySelector(".current");
+  const current = requestedSource || (isDisasm ? activeView.querySelector(".selected-source") : null) || activeView.querySelector(".current");
   if (current) {
     current.scrollIntoView({ block: "nearest", behavior: "instant" });
+    if (isDisasm && disasmHadFocus) current.focus({ preventScroll: true });
     const viewRect = activeView.getBoundingClientRect();
     const currentRect = current.getBoundingClientRect();
     const visibleTop = viewRect.top + activeView.clientTop;
@@ -844,17 +929,55 @@ function walkRequest(st) {
   if (st.rootKind === "active" || st.rootKind === "kernel") return { ...common, rootKind: st.rootKind };
   if (st.rootKind === "process") return { ...common, rootKind: "process", procIndex: st.procIndex };
   const raw = st.satpInput || "0";
-  return { ...common, root: (toBN(raw) >> 60n) === 8n ? { satp: raw, label: "explicit satp" } : { pagetable: raw, label: "explicit root PA" } };
+  const explicitSatp = /^satp\s*:/i.test(raw);
+  const value = explicitSatp ? raw.replace(/^satp\s*:/i, "").trim() : raw;
+  return { ...common, root: explicitSatp || (toBN(value) >> 60n) === 8n ? { satp: value, label: "explicit satp" } : { pagetable: value, label: "explicit root PA" } };
+}
+
+function currentObservedUmodeFault(snapshot) {
+  const fault = snapshot?.cpu?.csrs;
+  const stop = snapshot?.cpu?.stop;
+  return snapshot?.events?.events?.find((event) =>
+    event.kind === "trap" && !event.interrupt &&
+    event.after === snapshot?.position?.cycles &&
+    stop?.reason === "trap_filter" &&
+    event.cause === fault?.scause?.raw && event.tval === fault?.stval?.raw &&
+    [12, 13, 15].includes(event.code) && event.fromPriv === 0) || null;
+}
+
+async function inspectObservedFault(snapshot, event, client = ui.client) {
+  const current = snapshot?.cpu?.currentProcess;
+  if (!current || current.index === undefined) throw new Error("No current process is verified for this fault.");
+  const slot = snapshot.processes?.slots?.[current.index];
+  if (!slot?.used || Number(slot.pid) !== current.pid || !slot.pagetable)
+    throw new Error("The current process slot or saved page-table root did not validate.");
+  const context = {
+    kind: "current-observed-fault", eventSeq: event.seq, stopPosition: snapshot.position.cycles,
+    cause: event.cause, stval: event.tval, fromPriv: "U", processIndex: current.index,
+    processPid: Number(slot.pid), savedRoot: slot.pagetable,
+  };
+  const st = {
+    kind: "walk", rootKind: "process", procIndex: current.index, va: event.tval,
+    access: event.code === 12 ? "exec" : (event.code === 15 ? "write" : "read"),
+    priv: "U", faultContext: context,
+  };
+  const result = await client.call("inspect", {
+    kind: "walk", va: st.va, access: st.access, priv: st.priv,
+    rootKind: "process", procIndex: st.procIndex,
+  });
+  context.walkPosition = context.stopPosition;
+  return { st, result };
 }
 
 function switchInspector(tab) {
   ui.inspectorTab = tab;
   setWorkbenchPane("inspector");
   for (const b of $$("[data-inspector]")) b.classList.toggle("active", b.dataset.inspector === tab);
-  renderInspector();
+  return renderInspector();
 }
 
 async function renderInspector() {
+  ui.memoryRenderSeq++;
   const body = $("#inspectorBody");
   if (!ui.snapshot) return;
   const tab = ui.inspectorTab;
@@ -879,6 +1002,31 @@ function renderOverview(body) {
   const cur = cpu.currentProcess;
   const wrap = h("div", {});
   wrap.append(
+    h("h3", { text: "A practical first route" }),
+    h("p", { class: "note", text: "Chapter 4’s live walkthrough follows a real system call through the saved user trapframe; it ends there, not at syscall return. Investigation B (Guided) continues the hello-byte journey. Open Memory to walk a virtual address, or Processes to compare retained scheduler samples. These links only change panes." }),
+    h("div", { class: "field", "aria-label": "Suggested starting points" },
+      h("button", { class: "btn small", text: "Open Course Companion Chapter 4", onclick: () => {
+        setLayoutMode("course", { focus: false });
+        selectCourseChapter(4, { focus: true });
+      } }),
+      h("button", { class: "btn small", text: "Open Memory & Sv39", onclick: async () => {
+        setLayoutMode("explorer", { focus: false });
+        const client = ui.client, worker = ui.client?.worker, generation = ui.client?.generation;
+        await switchInspector("memory");
+        if (ui.layoutMode === "explorer" && ui.inspectorTab === "memory" &&
+            document.querySelector("main")?.dataset.mobilePane === "inspector" &&
+            ui.client === client && ui.client?.worker === worker && ui.client?.generation === generation)
+          $("#inspectorHeading")?.focus({ preventScroll: true });
+      } }),
+      h("button", { class: "btn small", text: "Open Processes", onclick: async () => {
+        setLayoutMode("explorer", { focus: false });
+        const client = ui.client, worker = ui.client?.worker, generation = ui.client?.generation;
+        await switchInspector("processes");
+        if (ui.layoutMode === "explorer" && ui.inspectorTab === "processes" &&
+            document.querySelector("main")?.dataset.mobilePane === "inspector" &&
+            ui.client === client && ui.client?.worker === worker && ui.client?.generation === generation)
+          $("#inspectorHeading")?.focus({ preventScroll: true });
+      } })),
     h("div", { class: "callout label-observed" },
       h("strong", { text: "Observed stop: " }),
       `${stopReasonLabel(cpu.stop?.reason)} at ${cpu.pc} (${cpu.privilege}) · build ${ui.manifest.buildId.slice(0, 16)}`),
@@ -952,20 +1100,30 @@ function debugControls() {
 }
 
 async function renderMemory(body) {
+  const renderSeq = ++ui.memoryRenderSeq;
+  const renderClient = ui.client, renderWorker = ui.client?.worker;
+  const renderGeneration = ui.client?.generation, renderSnapshot = ui.snapshot;
+  const renderPosition = ui.snapshot?.position?.cycles;
+  const stillOwned = () => renderSeq === ui.memoryRenderSeq && ui.client === renderClient &&
+    ui.client?.worker === renderWorker && ui.client?.generation === renderGeneration &&
+    ui.snapshot === renderSnapshot && ui.snapshot?.position?.cycles === renderPosition &&
+    ui.inspectorTab === "memory" && ui.layoutMode === "explorer";
   const wrap = h("div", {});
-  wrap.append(h("h3", { text: "Physical memory & Sv39 translation" }));
+  wrap.append(h("h3", { id: "inspectorHeading", tabindex: "-1", text: "Physical memory & Sv39 translation" }));
+  wrap.append(h("p", { class: "note", text: "Choose a page-table root, virtual address, access, and effective privilege, then Walk. A process’s saved root is not necessarily the currently active satp root. Use Current PC or SP as a starting address; a walk is inspection, not execution." }));
   const walkNote = h("p", { class: "note label-readonly" }); walkNote.append(glossaryFragment("The Sv39 walk below is a read-only software walk; it is not an observed hardware translation and never sets A/D bits. Observed page faults appear in the timeline with scause/stval evidence.")); wrap.append(walkNote);
   const rootSel = h("select", {},
-    h("option", { value: "active", text: "active satp" }),
-    h("option", { value: "kernel", text: "kernel_pagetable" }),
-    h("option", { value: "process", text: "current process saved root" }),
-    h("option", { value: "satp", text: "explicit satp/root" }));
+    h("option", { value: "active", text: "active satp", selected: (ui.walk?.rootKind || "active") === "active" ? true : undefined }),
+    h("option", { value: "kernel", text: "kernel_pagetable", selected: ui.walk?.rootKind === "kernel" ? true : undefined }),
+    h("option", { value: "process", text: "current process saved root", selected: ui.walk?.rootKind === "process" ? true : undefined }),
+    h("option", { value: "satp", text: "explicit satp/root", selected: ui.walk?.rootKind === "satp" ? true : undefined }));
   const procIdx = h("input", { type: "number", placeholder: "slot", value: ui.walk?.procIndex ?? "", style: "width:80px" });
-  const satpIn = h("input", { type: "text", placeholder: "satp or root PA hex", value: ui.walk?.satpInput || "", style: "min-width:190px" });
+  const satpIn = h("input", { type: "text", placeholder: "satp or root PA hex (Bare: satp:0x0)", value: ui.walk?.satpInput || "", style: "min-width:190px" });
   const vaIn = h("input", { type: "text", value: ui.walk?.va || ui.snapshot?.cpu?.pc || "0x0", style: "min-width:160px", "aria-label": "Virtual address" });
   const accessSel = h("select", {}, ...["read", "write", "exec"].map((x) => h("option", { value: x, text: x, selected: (ui.walk?.access || "read") === x ? true : undefined })));
   const privSel = h("select", {}, ...["U", "S", "M"].map((x) => h("option", { value: x, text: x, selected: (ui.walk?.priv || "U") === x ? true : undefined })));
   const walkBtn = h("button", { class: "btn primary small", text: "Walk", onclick: async () => {
+    const requestSeq = ++ui.memoryRequestSeq;
     const kind = rootSel.value;
     const st = { kind: "walk", rootKind: kind, procIndex: procIdx.value !== "" ? Number(procIdx.value) : undefined, satpInput: satpIn.value.trim(), va: vaIn.value.trim(), access: accessSel.value, priv: privSel.value };
     try {
@@ -975,23 +1133,55 @@ async function renderMemory(body) {
       else if (kind === "process") args = { kind: "walk", va: vaIn.value.trim(), access: accessSel.value, priv: privSel.value, rootKind: "process", procIndex: procIdx.value !== "" ? Number(procIdx.value) : undefined };
       else {
         const raw = satpIn.value.trim();
-        const b = toBN(raw);
-        const isSatp = (b >> 60n) === 8n;
-        args = { kind: "walk", va: vaIn.value.trim(), access: accessSel.value, priv: privSel.value, root: isSatp ? { satp: raw, label: "explicit satp" } : { pagetable: raw, label: "explicit root PA" } };
+        const explicitSatp = /^satp\s*:/i.test(raw);
+        const value = explicitSatp ? raw.replace(/^satp\s*:/i, "").trim() : raw;
+        const isSatp = explicitSatp || (toBN(value) >> 60n) === 8n;
+        args = { kind: "walk", va: vaIn.value.trim(), access: accessSel.value, priv: privSel.value, root: isSatp ? { satp: value, label: "explicit satp" } : { pagetable: value, label: "explicit root PA" } };
       }
       const res = await ui.client.call("inspect", args);
+      if (!stillOwned() || requestSeq !== ui.memoryRequestSeq) return;
       ui.walk = st;
       ui.walkResult = res;
       await renderMemory(body);
-    } catch (e) { toast(`Walk failed: ${e.message}`, 5000); }
+    } catch (e) { if (stillOwned() && requestSeq === ui.memoryRequestSeq) toast(`Walk failed: ${e.message}`, 5000); }
   }});
+  const faultEvent = currentObservedUmodeFault(ui.snapshot);
+  if (faultEvent && ui.snapshot?.cpu?.currentProcess?.index !== undefined) {
+    const faultBtn = h("button", { class: "btn small", text: "Walk this observed U-mode fault", onclick: async () => {
+      const requestSeq = ++ui.memoryRequestSeq;
+      const snapshot = ui.snapshot;
+      try {
+        const { st, result } = await inspectObservedFault(snapshot, faultEvent);
+        if (!stillOwned() || requestSeq !== ui.memoryRequestSeq) return;
+        ui.walk = st;
+        ui.walkResult = result;
+        await renderMemory(body);
+      } catch (e) { if (stillOwned() && requestSeq === ui.memoryRequestSeq) toast(`Fault walk failed: ${e.message}`, 5000); }
+    }});
+    wrap.append(faultBtn);
+  }
   const preset = (label, value) => h("button", { class: "btn small", text: label, onclick: () => { vaIn.value = value; } });
   const currentPc = ui.snapshot?.cpu?.pc || "0x0";
-  const currentSp = ui.snapshot?.cpu?.registers?.sp || ui.snapshot?.cpu?.regs?.sp || currentPc;
-  wrap.append(h("div", { class: "field" }, h("label", { text: "Root:" }), rootSel, procIdx, satpIn, h("label", { text: "VA:" }), vaIn, preset("Current PC", currentPc), preset("SP", currentSp), h("label", { text: "access:" }), accessSel, h("label", { text: "effective privilege:" }), privSel, walkBtn));
+  const currentSp = ui.snapshot?.cpu?.registers?.find?.((reg) => reg.abi === "sp")?.value || ui.snapshot?.cpu?.regs?.sp || null;
+  const walkControls = [h("label", { text: "Root:" }), rootSel, procIdx, satpIn,
+    h("label", { text: "VA:" }), vaIn, preset("Current PC", currentPc)];
+  if (currentSp) walkControls.push(preset("SP", currentSp));
+  walkControls.push(h("label", { text: "access:" }), accessSel, h("label", { text: "effective privilege:" }), privSel, walkBtn);
+  wrap.append(h("div", { class: "field" }, ...walkControls));
 
   if (ui.walkResult?.walk) {
     const w = ui.walkResult.walk;
+    if (ui.walk?.faultContext) {
+      const current = ui.snapshot?.position?.cycles === ui.walk.faultContext.stopPosition &&
+        ui.snapshot?.cpu?.stop?.reason === "trap_filter";
+      wrap.append(h("p", { class: "callout warn label-observed", text: current
+        ? `Observed U-mode page fault at current stop (event ${ui.walk.faultContext.eventSeq}): scause ${ui.walk.faultContext.cause}, stval ${ui.walk.faultContext.stval}. Read-only walk of PID ${ui.walk.faultContext.processPid}'s saved root ${ui.walk.faultContext.savedRoot}; it does not replay the access or prove that hardware used this mapping.`
+        : `Historical observed U-mode page fault (event ${ui.walk.faultContext.eventSeq}, stop ${ui.walk.faultContext.stopPosition}): scause ${ui.walk.faultContext.cause}, stval ${ui.walk.faultContext.stval}. The software walk was sampled at ${ui.walk.faultContext.walkPosition || ui.walk.faultContext.stopPosition}, using PID ${ui.walk.faultContext.processPid}'s saved root ${ui.walk.faultContext.savedRoot}; this is not current privilege/active-root evidence and does not replay the fault.` }));
+    }
+    const summary = h("section", { class: `sv39-final ${w.status === "ok" ? "ok" : "fault"}`, "aria-label": "Translation result" });
+    summary.append(h("strong", { text: w.status === "ok" ? `${w.va} → ${w.pa}` : `No translation: ${w.note || w.causeName || "walk failed"}` }),
+      h("span", { text: `Root: ${w.source} (${w.rootPa}) · ${w.mode} · ${w.access} · effective ${w.priv}` }));
+    wrap.append(summary);
     wrap.append(h("div", { class: "callout " + (w.status === "ok" ? "ok" : "warn") },
       h("strong", { text: `Read-only walk: ${w.status.toUpperCase()} ` }),
       `${w.mode} · root ${w.rootPa} · va ${w.va} · access ${w.access} · effective priv ${w.priv}`,
@@ -1005,13 +1195,15 @@ async function renderMemory(body) {
         l.error || "",
       ],
     }));
-    if (rows.length) wrap.append(table(["level", "VPN idx", "PTE address", "raw PTE", "flags", "PPN", "next/leaf", "fault note"], rows));
+    const rawDetails = h("details", { class: "sv39-raw-details" }, h("summary", { text: `Raw PTE details (${rows.length} walked entries)` }));
+    if (rows.length) rawDetails.append(table(["level", "VPN idx", "PTE address", "raw PTE", "flags", "PPN", "next/leaf", "fault note"], rows));
     const pteCards = h("div", { class: "sv39-pte-cards" });
     for (const level of (w.levels || [])) {
       const flags = "VRWXUGAD".split("").map((name) => h("span", { class: `sv39-flag ${level.flags?.[name] ? "set" : "clear"}`, text: `${name} ${level.flags?.[name] ? 1 : 0}` }));
       pteCards.append(h("article", { class: `sv39-pte-card ${level.flags?.V ? "" : "invalid"}` }, h("strong", { text: `L${level.level} · PTE @ ${level.pteAddr}` }), h("code", { class: "sv39-raw", text: level.pte }), h("div", { class: "sv39-flags" }, ...flags), h("span", { class: "mono", text: `PPN ${level.ppn}` })));
     }
-    if (pteCards.childNodes.length) wrap.append(pteCards);
+    if (pteCards.childNodes.length) rawDetails.append(pteCards);
+    wrap.append(rawDetails);
     const va = toBN(w.va), vpnParts = [Number((va >> 30n) & 0x1ffn), Number((va >> 21n) & 0x1ffn), Number((va >> 12n) & 0x1ffn)], offset = va & 0xfffn;
     const bitPart = (name, range, value, cls) => h("div", { class: `sv39-bit ${cls}` }, h("strong", { text: name }), h("span", { text: `bits ${range}` }), h("code", { text: value }));
     wrap.append(h("section", { class: "sv39-walk-visual", "aria-label": "Sv39 translation walk" },
@@ -1025,6 +1217,7 @@ async function renderMemory(body) {
       const idx = Number(level.vpnIndex), tablePa = toBN(level.pteAddr) - BigInt(idx * 8), start = Math.max(0, idx - 8), count = Math.min(17, 512 - start);
       try {
         const read = await ui.client.call("inspect", { kind: "memory", memKind: "physical", pa: hx(tablePa + BigInt(start * 8)), length: count * 8 });
+        if (!stillOwned()) return;
         const raw = read.bytesHex || "";
         const cells = [];
         for (let i = 0; i < count; i++) {
@@ -1037,6 +1230,7 @@ async function renderMemory(body) {
         const fullBtn = h("button", { class: "btn small", text: "Expand to all 512 entries", onclick: async () => {
           try {
             const full = await ui.client.call("inspect", { kind: "memory", memKind: "physical", pa: hx(tablePa), length: 4096 });
+            if (!stillOwned()) return;
             const all = [];
             for (let n = 0; n < 512; n++) {
               let pte = 0n;
@@ -1061,6 +1255,7 @@ async function renderMemory(body) {
       const readBtn = h("button", { class: "btn small", text: "Read physical bytes at resulting PA", onclick: async () => {
         ui.memKind = "physical"; ui.memAddr = w.pa; ui.memLen = "64";
         const res = await ui.client.call("inspect", { kind: "memory", memKind: "physical", pa: w.pa, length: 64 });
+        if (!stillOwned()) return;
         ui.memResult = res;
         await renderMemory(body);
       }});
@@ -1080,6 +1275,7 @@ async function renderMemory(body) {
       const res = await ui.client.call("inspect", mKind.value === "virtual"
         ? { kind: "memory", memKind: "virtual", va: mAddr.value.trim(), length: Number(mLen.value), rootKind: "active", priv: "U" }
         : { kind: "memory", memKind: mKind.value, ...(mKind.value === "disk" ? { offset: mAddr.value.trim() } : { pa: mAddr.value.trim() }), length: Number(mLen.value) });
+      if (!stillOwned()) return;
       ui.memResult = res;
       await renderMemory(body);
     } catch (e) { toast(`Read failed: ${e.message}`, 5000); }
@@ -1093,19 +1289,22 @@ async function renderMemory(body) {
     } else wrap.append(h("p", { class: "note", text: ui.memResult.note || ui.memResult.error || "no bytes available" }));
     if (ui.memResult.readOnlyWalk) wrap.append(h("p", { class: "note label-readonly", text: "Virtual read used a read-only walk: " + (ui.memResult.readOnlyWalk.note || ui.memResult.readOnlyWalk.status) }));
   }
-  body.replaceChildren(wrap);
+  if (stillOwned()) body.replaceChildren(wrap);
 }
 
 function schedulerLaneChart() {
-  const box = h("section", { class: "scheduler-lanes", "aria-label": "Scheduler process lanes" });
+  const box = h("section", { class: "scheduler-lanes", "aria-label": "Scheduler process lanes", tabindex: "-1" });
   const controls = h("div", { class: "scheduler-lanes-controls" });
   const clear = h("button", { class: "btn small", text: "Clear samples", onclick: () => {
-    ui.schedulerSamples = []; ui.schedulerCaptureStartedAt = ui.snapshot?.cpu?.position?.cycles ?? null;
+    ui.schedulerSamples = []; ui.schedulerCaptureStartedAt = ui.snapshot?.cpu?.position?.cycles ?? null; ui.schedulerSelected = null;
     captureSchedulerSample(ui.snapshot).then(() => renderInspector());
   } });
   controls.append(clear);
   box.append(controls);
   const samples = ui.schedulerSamples;
+  const currentOwner = ui.snapshot?.processes?.active?.find(p => p.ownedByHart0);
+  if (!ui.running) box.append(h("p", { class: "scheduler-current-owner", "aria-live": "polite",
+    text: `At the last observed stop, hart 0 owner: ${currentOwner ? `${currentOwner.name || "proc"} · pid ${currentOwner.pid} · ${currentOwner.state}` : "none observed"}` }));
   if (!samples.length) {
     box.append(h("p", { class: "note label-observed", text: "No lane samples yet. Samples begin when this tab is opened and the guest reaches a stop." }));
     return box;
@@ -1113,7 +1312,8 @@ function schedulerLaneChart() {
   const first = samples[0].tick, last = samples.at(-1).tick;
   const firstN = toBN(first), span = toBN(last) - firstN || 1n;
   box.append(h("p", { class: "note label-observed scheduler-boundary", text: `Recording since ${first} ticks (Processes tab capture); ${samples.length} retained stop samples${samples.length === 2000 ? " · oldest samples dropped at the 2000-sample cap" : ""}.` }));
-  box.append(h("p", { class: "note", text: "State is observed at sample stops; each segment spans between observations. Missing intervals and processes are not reconstructed." }));
+  box.append(h("p", { class: "note", text: "Each mark is one point sample, not a time span. Gaps between marks are unobserved; no state or wakeup cause is inferred between stops." }));
+  box.append(h("p", { class: "note", text: "RUNNING = executing on a hart; RUNNABLE = eligible to run; SLEEPING = waiting on a channel; ZOMBIE = exited, awaiting reaping; UNUSED = free slot. Other/transient states are shown as recorded." }));
   const legend = h("div", { class: "scheduler-legend", "aria-label": "Process state legend" });
   for (const state of ["RUNNING", "RUNNABLE", "SLEEPING", "ZOMBIE"]) legend.append(h("span", { class: `scheduler-key state-${state.toLowerCase()}`, text: state }));
   box.append(legend);
@@ -1126,18 +1326,21 @@ function schedulerLaneChart() {
     row.append(h("span", { class: "scheduler-lane-name", text: `${laneSamples[0].process.name || "proc"} · pid ${pid}` }));
     const track = h("div", { class: "scheduler-track" });
     laneSamples.forEach((entry, i) => {
-      const next = laneSamples[i + 1];
       const x = Number((toBN(entry.tick) - firstN) * 10000n / span) / 100;
-      const w = next ? Math.max(0.7, Number((toBN(next.tick) - toBN(entry.tick)) * 10000n / span) / 100) : 1.2;
       const p = entry.process;
-      const segment = h("button", { type: "button", class: `scheduler-segment state-${String(p.state).toLowerCase()}`, style: `left:${Math.min(99.2,x)}%;width:${Math.min(100-Math.min(99.2,x),w)}%`,
+      const segment = h("button", { type: "button", class: `scheduler-segment state-${String(p.state).toLowerCase()}`, style: `left:${Math.min(99.2,x)}%`,
         "data-pid": String(pid), "data-tick": entry.tick, "data-state": p.state,
-        "data-from": p.state, "data-to": next?.process?.state || p.state,
         "data-source": samples.find(s => s.tick === entry.tick)?.source || "observed",
         "data-owned": String(p.ownedByHart0), "data-chan": p.chan == null ? "" : String(p.chan),
         title: `${p.name} pid ${pid} · ${p.state} at ${entry.tick}${p.chan == null ? "" : ` · chan ${p.chan}`}${p.ownedByHart0 ? " · hart 0 owner" : ""}`,
-        "aria-label": `Seek PID ${pid} ${p.state} sample at ${entry.tick}${p.chan == null ? "" : ` channel ${p.chan}`}`,
-        onclick: async () => { const res = await callMaybeBranch("seek", { position: entry.tick }, `Restore position ${entry.tick}?`); if (res) await refreshSnapshot(); else if (ui.lastError) toast(ui.lastError, 6000); }
+        "aria-label": `Select PID ${pid} ${p.state} sample at ${entry.tick}${p.chan == null ? "" : ` channel ${p.chan}`}`,
+        "aria-pressed": String(ui.schedulerSelected?.pid === pid && ui.schedulerSelected?.tick === entry.tick),
+        onclick: async () => {
+          ui.schedulerSelected = { pid, tick: entry.tick };
+          await renderInspector();
+          const replacement = $("#inspectorBody .scheduler-lanes")?.querySelector(`.scheduler-segment[data-pid="${pid}"][data-tick="${entry.tick}"]`);
+          replacement?.focus({ preventScroll: true });
+        }
       });
       track.append(segment);
       if (p.ownedByHart0) track.append(h("span", { class: "scheduler-owner", style: `left:${Math.min(99.2,x)}%`, "data-pid": String(pid), "data-tick": entry.tick, "data-owned": "true", title: `Hart 0 owns PID ${pid} at ${entry.tick}`, "aria-label": `Hart 0 owns PID ${pid} at ${entry.tick}` }));
@@ -1145,6 +1348,37 @@ function schedulerLaneChart() {
     row.append(track); plot.append(row);
   }
   box.append(plot);
+  const selected = ui.schedulerSelected && samples.find(s => s.tick === ui.schedulerSelected.tick)?.processes.find(p => p.pid === ui.schedulerSelected.pid);
+  if (selected) {
+    const sample = samples.find(s => s.tick === ui.schedulerSelected.tick);
+    const detail = h("div", { class: "scheduler-selection", "data-selected-tick": sample.tick, "data-selected-pid": String(selected.pid) });
+    detail.tabIndex = -1;
+    detail.append(h("strong", { text: `Selected sample · ${selected.name || "proc"} · pid ${selected.pid}` }),
+      h("p", { text: `At tick ${sample.tick}: ${selected.state}; wait channel ${selected.chan == null ? "none" : selected.chan}; hart 0 ownership ${selected.ownedByHart0 ? "yes" : "no"}.` }),
+      h("p", { text: `Recorded stop provenance: ${sample.source}. This label identifies how the sample was collected; it is not a process state-change event or inferred wakeup cause. ${selected.savedContext ? `Saved context observed: ${Object.entries(selected.savedContext).map(([k,v])=>`${k}=${v}`).join(", ")}.` : "No saved-context labels recorded at this sample."}` }));
+    const processSamples = samples.flatMap(s => s.processes.filter(p => p.pid === selected.pid).map(p => ({ tick: s.tick, process: p })));
+    const picker = h("select", { class: "scheduler-sample-picker", "aria-label": `Follow PID ${selected.pid} samples`, onchange: async event => {
+      const tick = event.target.value;
+      ui.schedulerSelected = { pid: selected.pid, tick };
+      await renderInspector();
+      const next = $("#inspectorBody .scheduler-sample-picker");
+      next?.focus({ preventScroll: true });
+    } });
+    for (const item of processSamples) picker.append(h("option", { value: item.tick, selected: item.tick === sample.tick,
+      text: `${item.tick} · ${item.process.state}${item.process.chan == null ? "" : ` · channel ${item.process.chan}`}` }));
+    detail.append(h("label", { text: `Follow PID ${selected.pid} samples: ` }, picker));
+    detail.append(h("button", { class: "btn small", text: `Restore execution to tick ${sample.tick}`, onclick: async event => {
+      const res = await callMaybeBranch("seek", { position: sample.tick }, `Restore position ${sample.tick}?`);
+      if (res) {
+        await refreshSnapshot();
+        $("#inspectorBody .scheduler-lanes")?.focus({ preventScroll: true });
+      } else if (ui.lastError) {
+        toast(ui.lastError, 6000);
+        event.currentTarget.focus({ preventScroll: true });
+      }
+    } }));
+    box.append(detail);
+  }
   box.append(h("div", { class: "scheduler-axis", text: `first ${first}  →  last ${last} ticks` }));
   return box;
 }
@@ -1152,7 +1386,8 @@ function schedulerLaneChart() {
 function renderProcesses(body) {
   const procs = ui.snapshot.processes;
   const wrap = h("div", {});
-  wrap.append(h("h3", { text: "Scheduler lanes · observed sample stops" }));
+  wrap.append(h("h3", { id: "inspectorHeading", tabindex: "-1", text: "Scheduler lanes · observed sample stops" }));
+  wrap.append(h("p", { class: "note", text: "Use the sample picker to compare observed stops across time. A sleeping process has a wait-channel address; that address is not a measured wakeup cause. Expand a process below for its saved kernel context and user trapframe." }));
   wrap.append(schedulerLaneChart());
   wrap.append(h("p", { class: "note label-interpretation", text: "Debugger chain tracing is not enabled here. The D lesson can install function breakpoints; these lanes remain passive sample-stop observations only." }));
   wrap.append(h("h3", { text: "Process table, contexts, and trapframes" }));
@@ -1164,9 +1399,11 @@ function renderProcesses(body) {
   }));
   const activeRows = procs.active.map((p) => ({
     __class: p.ownedByHart0 ? "changed" : "",
-    cells: [p.index, p.pid, p.allocationGeneration, p.name || "(unnamed)", p.state, p.parent || "—", p.chan || "—", p.kstack, p.sz, p.pagetable || "—", p.trapframePointer || "—", p.ownedByHart0 ? "hart 0 running" : "owned elsewhere", p.lockLocked ? "lock held" : ""],
+    cells: [p.index, p.pid, p.allocationGeneration, p.name || "(unnamed)", p.state, p.parent || "—", p.chan || "—", p.kstack, p.sz, p.pagetable || "—", p.trapframePointer || "—", p.ownedByHart0 ? "hart 0 owner" : "not currently running", p.lockLocked ? "lock held" : ""],
   }));
-  wrap.append(table(["slot", "pid", "alloc gen", "name", "state", "parent", "wait chan", "kstack", "sz", "pagetable", "trapframe", "CPU ownership", "lock/transient"], activeRows));
+  const processTable = h("div", { class: "process-table-scroll", tabindex: "0", role: "region", "aria-label": "Process table; horizontally scrollable on narrow screens" });
+  processTable.append(table(["slot", "pid", "alloc gen", "name", "state", "parent", "wait chan", "kstack", "sz", "pagetable", "trapframe", "CPU ownership", "lock/transient"], activeRows));
+  wrap.append(processTable);
   if (!procs.active.length) wrap.append(h("p", { class: "note", text: "No active process slots currently." }));
   if (procs.cpu.schedulerContext) {
     const ctxRows = Object.entries(procs.cpu.schedulerContext).map(([k, v]) => ({ __class: ["ra", "sp", "s0", "s1"].includes(k) ? "changed" : "", cells: ["scheduler", k, v] }));
@@ -1274,9 +1511,40 @@ function renderByteJourney() {
 }
 
 async function renderTraps(body) {
+  const renderToken = ++ui.trapsRenderSeq;
+  const renderSnapshot = ui.snapshot;
   const wrap = h("div", {});
   wrap.append(h("h3", { text: "Traps and system calls" }));
+  wrap.append(h("p", { class: "note", text: "ECALL rows are observed user/kernel call boundaries, not a scripted transcript. Select a call’s PC and arguments, then compare the same process across later stops; blocking and return are only established when the recording contains that evidence." }));
   const trapNote = h("p", { class: "note label-observed" }); trapNote.append(glossaryFragment("Exceptions and interrupts are separated by scause bit 63; user and kernel entries are separated by recorded privilege before/after trap. ECALL events retain the trapping instruction even though it does not retire.")); wrap.append(trapNote);
+  const faultEvent = currentObservedUmodeFault(renderSnapshot);
+  if (faultEvent) wrap.append(h("button", { class: "btn small", text: "Open matching fault walk in Memory", onclick: async () => {
+    const snapshot = renderSnapshot;
+    const client = ui.client;
+    const worker = client?.worker;
+    const generation = client?.generation;
+    const position = snapshot?.position?.cycles;
+    const requestToken = ++ui.trapsFaultRequestSeq;
+    const stillOwnsTraps = () => requestToken === ui.trapsFaultRequestSeq &&
+      renderToken === ui.trapsRenderSeq && ui.layoutMode === "explorer" &&
+      ui.inspectorTab === "traps" && ui.snapshot === snapshot &&
+      document.querySelector("main")?.dataset.mobilePane === "inspector" &&
+      ui.snapshot?.position?.cycles === position && ui.client === client &&
+      ui.client?.worker === worker && ui.client?.generation === generation;
+    try {
+      if (!stillOwnsTraps()) return;
+      const { st, result } = await inspectObservedFault(snapshot, faultEvent, client);
+      if (!stillOwnsTraps()) return;
+      ui.walk = st;
+      ui.walkResult = result;
+      await switchInspector("memory");
+      if (requestToken === ui.trapsFaultRequestSeq && ui.layoutMode === "explorer" &&
+          ui.inspectorTab === "memory" && document.querySelector("main")?.dataset.mobilePane === "inspector" &&
+          ui.snapshot === snapshot &&
+          ui.client === client && ui.client?.worker === worker && ui.client?.generation === generation)
+        $("#inspectorHeading")?.focus({ preventScroll: true });
+    } catch (e) { if (stillOwnsTraps()) toast(`Fault walk unavailable: ${e.message}`, 5000); }
+  } }));
   if (ui.byteJourney) wrap.append(renderByteJourney());
   const causeIn = h("input", { type: "text", placeholder: "cause (8, 13, 15, any)", value: ui.trapCause || "8", style: "width:180px" });
   const privSel = h("select", {}, h("option", { value: "1", text: "from U" }), h("option", { value: "2", text: "from S" }), h("option", { value: "15", text: "any" }));
@@ -1310,6 +1578,7 @@ async function renderFilesDevices(body) {
   const dev = ui.devResult.snapshot;
   const wrap = h("div", {});
   wrap.append(h("h3", { text: "Filesystem, descriptors, and devices" }));
+  wrap.append(h("p", { class: "note", text: "Begin with the current process’s descriptor chain to identify a file, pipe, or device. Inspect a disk block only after checking its range and distinguish cached, logged, and durable views; saving or booting a disk branch is an explicit state-changing action." }));
   wrap.append(h("p", { class: "note label-observed", text: "Filesystem structure is decoded from the live disposable fs.img and live kernel structures. Cached, logged, and durable bytes are shown separately; a console write does not imply a file data block write." }));
   if (fs.superblock) {
     wrap.append(h("h4", { text: "Superblock (disk block 1)" }));
@@ -1400,6 +1669,7 @@ async function renderTimeline(body) {
   const cpInfo = await ui.client.call("inspect", { kind: "checkpoints" });
   const wrap = h("div", {});
   wrap.append(h("h3", { text: "Shared timeline, history, and checkpoints" }));
+  wrap.append(h("p", { class: "note", text: "The strip and table show recorded events at trace positions. Choosing before/after or seeking restores a position; it does not merely open evidence. Confirm branch explicitly before continuing from history, because that abandons the recorded future." }));
   wrap.append(h("p", { class: "note label-observed", text: "Events carry ordered sequence numbers, before/after execution positions, and evidence. Browsing history is read-only; continuing with new input requires explicit branch confirmation." }));
   wrap.append(kvBlock({
     retainedEvents: `${evRes.retainedRange.firstSeq || "none"} .. ${evRes.retainedRange.lastSeq || "none"} (dropped before ${evRes.retainedRange.droppedBefore})`,
@@ -1687,7 +1957,7 @@ async function doResetFromUI(quiet = false, context = null) {
   if (!quiet && ui.snapshot && ui.snapshot.cpu.position.cycles !== "0x0" && !confirm("Reset to _entry, restore the pristine disk, and clear history?")) return;
   if (context) assertLessonActionCurrent(context);
   invalidateLessonProgress(context);
-  if (ui.courseWalkthroughActive) ui.courseStepIndex = 0;
+  ui.courseStepIndices = {};
   const client = ui.client;
   setRunning(false);
   clearCpuChangeBaseline();
@@ -2103,8 +2373,11 @@ async function ensureAtShellPrompt(context = null) {
   const snap = await ui.client.call("inspect", { kind: "snapshot", eventLimit: 1 });
   const out = await ui.client.call("inspect", { kind: "output" });
   const text = new TextDecoder().decode(hexToBytes(out.bytesHex));
-  if (text.includes("$ ") && snap.cpu.stop?.reason !== "reset") return true;
-  // Explicitly boot to shell as part of this bounded action.
+  // Only a prompt at the very end of current output is accepted; a prompt
+  // earlier in the transcript may belong to a finished shell session.
+  if (text.endsWith("$ ") && snap.cpu.stop?.reason !== "reset") return true;
+  // A route may need a pristine shell. Never silently discard a live guest.
+  if (!confirm("This action needs a shell prompt. Restart the guest and discard its current state/history?")) throw new Error("Restart cancelled; guest state was preserved.");
   if (context) assertLessonActionCurrent(context);
   invalidateLessonProgress(context);
   const client = ui.client;
@@ -2165,6 +2438,217 @@ async function setBreakpointsAndRun(addresses, runOpts = {}) {
   return await ui.client.call("run", { budget: runOpts.budget ?? 900000000n, ...runOpts }, { timeoutMs: 180000 });
 }
 
+async function withTemporaryBreakpoints(context, addresses, action) {
+  assertLessonActionCurrent(context);
+  const client = context.client;
+  const generation = context.generation;
+  const listed = await client.call("breakpoint", { action: "list" });
+  const before = new Set((listed.breakpoints || []).map((bp) => "0x" + toBN(bp.addr).toString(16)));
+  const added = [];
+  try {
+    for (const addr of [...new Set(addresses.map((value) => "0x" + toBN(value).toString(16)))]) {
+      assertLessonActionCurrent(context);
+      if (before.has(addr)) continue;
+      await client.call("breakpoint", { action: "set", addr, image: "kernel" });
+      added.push(addr);
+    }
+    assertLessonActionCurrent(context);
+    return await action();
+  } finally {
+    // A reset may invalidate the lesson epoch while this cleanup is pending;
+    // still remove our own breakpoints if this is the same live worker.
+    if (client === ui.client && client.generation === generation) {
+      const cleanupErrors = [];
+      for (const addr of added) {
+        try { await client.call("breakpoint", { action: "remove", addr }); }
+        catch (error) { cleanupErrors.push(`${addr}: ${error.message}`); }
+      }
+      if (cleanupErrors.length) throw new Error(`Temporary breakpoint cleanup failed (${cleanupErrors.join("; ")}).`);
+    }
+  }
+}
+
+function courseKernelSymbol(name) {
+  const symbol = ui.meta?.kernel?.symbols?.[name];
+  if (!symbol?.addr) throw new Error(`Matching kernel metadata is missing symbol ${name}.`);
+  return { ...symbol, address: toBN(symbol.addr), end: toBN(symbol.addr) + BigInt(symbol.size || 0) };
+}
+
+function resolveClockintrStops() {
+  const kernel = ui.meta?.kernel;
+  const clock = courseKernelSymbol("clockintr");
+  const ticks = courseKernelSymbol("ticks");
+  const lock = courseKernelSymbol("tickslock");
+  const source = String(ui.meta?.sources?.["kernel/trap.c"] || "").split(/\r?\n/);
+  const inside = kernel.line_ranges.filter((range) => range.file === "kernel/trap.c" && toBN(range.start) >= clock.address && toBN(range.start) < clock.end);
+  const exactLine = (text) => {
+    const line = source.findIndex((item) => item.trim() === text) + 1;
+    if (!line || !inside.some((range) => range.line === line)) throw new Error(`clockintr source/line metadata did not bind ${text}`);
+    return line;
+  };
+  const instructions = (line) => {
+    const ranges = inside.filter((range) => range.line === line);
+    return Object.entries(kernel.disasm || {}).map(([addr, words]) => ({ address: toBN(addr), words, text: String(words?.[1] || "") }))
+      .filter((item) => ranges.some((range) => item.address >= toBN(range.start) && item.address < toBN(range.end)))
+      .sort((a, b) => a.address < b.address ? -1 : a.address > b.address ? 1 : 0);
+  };
+  const insnLength = (item) => {
+    const encoded = String(item.words?.[0] || "");
+    if (encoded.length !== 4 && encoded.length !== 8) throw new Error(`unknown instruction encoding length at 0x${item.address.toString(16)}`);
+    return encoded.length === 4 ? 2n : 4n;
+  };
+  const acquireLine = exactLine("acquire(&tickslock);");
+  const ticksLine = exactLine("ticks++;");
+  const releaseLine = exactLine("release(&tickslock);");
+  const acquireCall = instructions(acquireLine).find((item) => /^jal\s/.test(item.text) && item.text.includes("<acquire>"));
+  const releaseCall = instructions(releaseLine).find((item) => /^jal\s/.test(item.text) && item.text.includes("<release>"));
+  const ticksInstructions = instructions(ticksLine);
+  const ticksPointerResolved = ticksInstructions.some((item) => item.text.includes(`<${ticks.name}>`) || item.text.toLowerCase().includes(`0x${ticks.address.toString(16)}`));
+  const tickStores = ticksInstructions.filter((item) => /^sw\s/.test(item.text));
+  const tickStore = tickStores.length === 1 && ticksPointerResolved ? tickStores[0] : null;
+  if (!acquireCall || !releaseCall || !tickStore) throw new Error("clockintr acquire, ticks pointer/store, or release call was not resolved in matching DWARF line ranges and disassembly");
+  const stops = {
+    beforeAcquire: acquireCall.address,
+    afterAcquire: acquireCall.address + insnLength(acquireCall),
+    afterStore: tickStore.address + insnLength(tickStore),
+    afterRelease: releaseCall.address + insnLength(releaseCall),
+  };
+  for (const [label, address] of Object.entries(stops)) {
+    if (address < clock.address || address >= clock.end || !kernel.disasm?.["0x" + address.toString(16)]) throw new Error(`resolved ${label} is outside clockintr disassembly`);
+  }
+  const spinlock = kernel.structs?.spinlock;
+  const lockedMember = spinlock?.members?.find((member) => member.name === "locked");
+  if (!lockedMember || Number(lockedMember.size) !== 4) throw new Error("target DWARF metadata is missing the 32-bit spinlock.locked layout");
+  return { stops, clock, ticks, lock, lockedOffset: BigInt(lockedMember.offset), lines: { acquireLine, ticksLine, releaseLine }, encodings: { acquire: acquireCall.text, store: tickStore.text, release: releaseCall.text } };
+}
+
+async function readCoursePhysicalU32(context, address) {
+  assertLessonActionCurrent(context);
+  const result = await context.client.call("inspect", { kind: "memory", memKind: "physical", pa: "0x" + toBN(address).toString(16), length: 4 });
+  assertLessonActionCurrent(context);
+  if (!result.available || !/^[0-9a-f]{8}$/i.test(result.bytesHex || "")) throw new Error(`Read-only physical memory sample unavailable at 0x${toBN(address).toString(16)}`);
+  const hex = result.bytesHex;
+  return Number.parseInt(hex.slice(6, 8) + hex.slice(4, 6) + hex.slice(2, 4) + hex.slice(0, 2), 16);
+}
+
+async function runToCourseBreakpoint(context, expectedAddress, budget = 200000000n) {
+  assertLessonActionCurrent(context);
+  const stop = await context.client.call("run", { budget }, { timeoutMs: 180000 });
+  assertLessonActionCurrent(context);
+  const cpu = await context.client.call("inspect", { kind: "cpu" });
+  assertLessonActionCurrent(context);
+  const pc = toBN(cpu.pc);
+  if (stop.reason !== "breakpoint" || pc !== expectedAddress) throw new Error(`Expected verified temporary stop at 0x${expectedAddress.toString(16)}; observed ${stop.reason} at 0x${pc.toString(16)}. Restart explicitly if prerequisites diverged.`);
+  return { stop, cpu };
+}
+
+async function resetCourseGuestToShell(context, confirmationText) {
+  const client = context.client;
+  const listed = await client.call("breakpoint", { action: "list" });
+  assertLessonActionCurrent(context);
+  const savedBreakpoints = listed.breakpoints || [];
+  if (savedBreakpoints.some((bp) => bp.enabled === false)) throw new Error("Cannot safely preserve a disabled user breakpoint across a clean boot; enable/remove it first.");
+  if (!confirm(`${confirmationText} Reset the guest, disk, and retained history? Existing breakpoints will be restored.`)) throw new Error("Clean boot cancelled; guest state was preserved.");
+  await doResetFromUI(true, context);
+  const generation = context.generation;
+  let bootError = null;
+  try {
+    const boot = await client.call("boot", { mode: "shell", budget: 800000000n }, { timeoutMs: 180000 });
+    assertLessonActionCurrent(context);
+    if (!boot.promptSeen) bootError = new Error("Clean boot did not reach the shell prompt; existing breakpoints were restored.");
+  } catch (error) {
+    bootError = error;
+  } finally {
+    // Restore only into the same still-valid guest; a worker replacement or
+    // subsequent reset owns its own breakpoint state.
+    if (client === ui.client && client.generation === generation) {
+      for (const bp of savedBreakpoints) {
+        const source = /^(.+):(\d+)$/.exec(bp.source || "");
+        await client.call("breakpoint", { action: "set", addr: bp.addr, image: bp.image || undefined, ...(source ? { file: source[1], line: Number(source[2]) } : {}) });
+      }
+      const restored = await client.call("breakpoint", { action: "list" });
+      const normalize = (bp) => ({ addr: "0x" + toBN(bp.addr).toString(16), image: bp.image || null, source: bp.source || null, enabled: bp.enabled !== false });
+      const expected = savedBreakpoints.map(normalize).sort((a, b) => a.addr.localeCompare(b.addr));
+      const actual = (restored.breakpoints || []).map(normalize).sort((a, b) => a.addr.localeCompare(b.addr));
+      if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error("Pre-existing breakpoints were not restored with matching address, image, source, and enabled state.");
+    }
+  }
+  if (bootError) throw bootError;
+  assertLessonActionCurrent(context);
+  await syncOutputFromWorker();
+  await refreshSnapshot();
+}
+
+async function observeF51(context, store, id) {
+  await resetCourseGuestToShell(context, "Chapter 5 needs a clean boot to the shell before capturing fresh UART input.");
+  const uart = courseKernelSymbol("uartintr");
+  const eventResult = await context.client.call("inspect", { kind: "events", limit: 1 });
+  assertLessonActionCurrent(context);
+  const cursor = eventResult.retainedRange?.lastSeq ?? eventResult.events?.at(-1)?.seq ?? "0x0";
+  await withTemporaryBreakpoints(context, [uart.address], async () => {
+    if (ui.snapshot?.checkpoints?.browsing) {
+      if (!confirm("Queue this newline from history and branch, abandoning the old future?")) throw new Error("Branch cancelled; guest state was preserved.");
+      await context.client.call("branch", {});
+    }
+    const queued = await context.client.call("input", { text: "\n" });
+    assertLessonActionCurrent(context);
+    const { stop, cpu } = await runToCourseBreakpoint(context, uart.address);
+    const fresh = await context.client.call("inspect", { kind: "events", sinceSeq: cursor, limit: 2000 });
+    assertLessonActionCurrent(context);
+    const events = (fresh.events || []).filter((event) => toBN(event.seq || "0x0") > toBN(cursor));
+    const rx = events.find((event) => event.kind === "uart_rx" && Number(event.byte) === 10);
+    const scause = cpu.csrs?.scause;
+    store[id] = { cursor, queued, stop, uartPc: cpu.pc, scause: { raw: scause?.raw, name: scause?.name, interrupt: scause?.interrupt, code: scause?.code }, rx, events: events.map((event) => ({ seq: event.seq, kind: event.kind, byte: event.byte, before: event.before, after: event.after, cause: event.code ?? event.cause })) , position: cpu.position.cycles };
+  });
+}
+
+async function observeF52(context, store, id) {
+  const prior = store["F5.F51"];
+  if (!prior?.rx || prior.scause?.code !== 9 || toBN(prior.uartPc) !== courseKernelSymbol("uartintr").address) throw new Error("Chapter 5 question 1 live UART evidence is missing; restart the route.");
+  const cpuBefore = await context.client.call("inspect", { kind: "cpu" });
+  assertLessonActionCurrent(context);
+  if (toBN(cpuBefore.pc) !== toBN(prior.uartPc) || cpuBefore.position.cycles !== prior.position) throw new Error("Guest moved since the verified F51 uartintr stop; restart Chapter 5 to capture a fresh newline.");
+  const consoleintr = courseKernelSymbol("consoleintr");
+  await withTemporaryBreakpoints(context, [consoleintr.address], async () => {
+    const { stop, cpu } = await runToCourseBreakpoint(context, consoleintr.address);
+    const a0 = toBN(cpu.registers.find((register) => register.abi === "a0")?.value || "0x0");
+    store[id] = { stop, pc: cpu.pc, a0: "0x" + a0.toString(16), a0Decimal: Number(a0), scause: cpu.csrs?.scause, position: cpu.position.cycles };
+  });
+}
+
+async function observeF61(context, store, id) {
+  await resetCourseGuestToShell(context, "Chapter 6 needs a clean boot to the shell for a fresh single-hart lock observation.");
+  const resolved = resolveClockintrStops();
+  const addresses = [resolved.stops.beforeAcquire, resolved.stops.afterAcquire, resolved.stops.afterStore];
+  const samples = {};
+  await withTemporaryBreakpoints(context, addresses, async () => {
+    for (const label of ["beforeAcquire", "afterAcquire", "afterStore"]) {
+      const target = resolved.stops[label];
+      const { stop, cpu } = await runToCourseBreakpoint(context, target);
+      const ticks = await readCoursePhysicalU32(context, resolved.ticks.address);
+      const locked = await readCoursePhysicalU32(context, resolved.lock.address + resolved.lockedOffset);
+      samples[label] = { pc: cpu.pc, position: cpu.position.cycles, stop: stop.reason, ticks, locked };
+    }
+  });
+  store[id] = { resolved: { clockintr: "0x" + resolved.clock.address.toString(16), ticks: "0x" + resolved.ticks.address.toString(16), tickslock: "0x" + resolved.lock.address.toString(16), lockedOffset: "0x" + resolved.lockedOffset.toString(16), lines: resolved.lines, disassembly: resolved.encodings, stops: Object.fromEntries(Object.entries(resolved.stops).map(([name, addr]) => [name, "0x" + addr.toString(16)])) }, samples };
+}
+
+async function observeF62(context, store, id) {
+  const critical = store["F6.F61"];
+  if (!critical?.samples?.afterStore || !critical.resolved?.stops?.afterRelease) throw new Error("Chapter 6 acquire/store evidence is missing; restart the route.");
+  const expectedStart = toBN(critical.samples.afterStore.pc);
+  const cpuBefore = await context.client.call("inspect", { kind: "cpu" });
+  assertLessonActionCurrent(context);
+  if (toBN(cpuBefore.pc) !== expectedStart || cpuBefore.position.cycles !== critical.samples.afterStore.position) throw new Error("Guest moved since the verified after-store stop; explicitly restart Chapter 6.");
+  const target = toBN(critical.resolved.stops.afterRelease);
+  await withTemporaryBreakpoints(context, [target], async () => {
+    const { stop, cpu } = await runToCourseBreakpoint(context, target);
+    const ticks = await readCoursePhysicalU32(context, toBN(critical.resolved.ticks));
+    const locked = await readCoursePhysicalU32(context, toBN(critical.resolved.tickslock) + toBN(critical.resolved.lockedOffset));
+    store[id] = { pc: cpu.pc, position: cpu.position.cycles, stop: stop.reason, ticks, locked };
+  });
+}
+
 async function runLessonAction(lesson, step, action, context) {
   assertLessonActionCurrent(context);
   const id = `${lesson.id}.${step.id}`;
@@ -2181,6 +2665,26 @@ async function runLessonAction(lesson, step, action, context) {
 }
 
 const actionHandlers = {
+  async observeF51({ store, id, context }) {
+    await observeF51(context, store, id);
+    await refreshSnapshot();
+    return { toast: "Observed fresh UART input at uartintr" };
+  },
+  async observeF52({ store, id, context }) {
+    await observeF52(context, store, id);
+    await refreshSnapshot();
+    return { toast: "Observed the received byte at consoleintr" };
+  },
+  async observeF61({ store, id, context }) {
+    await observeF61(context, store, id);
+    await refreshSnapshot();
+    return { toast: "Observed tickslock across acquire and tick update" };
+  },
+  async observeF62({ store, id, context }) {
+    await observeF62(context, store, id);
+    await refreshSnapshot();
+    return { toast: "Observed tickslock released after the same update" };
+  },
   async resetEntry({ context }) {
     await doResetFromUI(true, context);
     return { toast: "Paused at _entry" };
@@ -3194,6 +3698,52 @@ async function evaluateLessonPredicate(lesson, step) {
 }
 
 const lessonPredicates = {
+  async "F51"({ cpu, store, met }) {
+    const evidence = store["F5.F51"] || {};
+    const uartintr = courseKernelSymbol("uartintr");
+    const freshRx = evidence.rx && toBN(evidence.rx.seq) > toBN(evidence.cursor) && evidence.rx.kind === "uart_rx" && Number(evidence.rx.byte) === 10;
+    const current = toBN(cpu.pc) === uartintr.address && cpu.position.cycles === evidence.position;
+    const interrupt = evidence.scause?.interrupt === true && Number(evidence.scause?.code) === 9;
+    return met(Boolean(freshRx && current && interrupt),
+      "Expected a fresh UART_RX byte 10 after the captured event cursor and a live uartintr stop with supervisor external interrupt cause 9.",
+      { cursor: evidence.cursor || null, freshRx: evidence.rx || null, uartintr: evidence.uartPc || null, scause: evidence.scause || null, currentStop: cpu.pc, currentPosition: cpu.position.cycles, matched: { freshRx: !!freshRx, interrupt, current } });
+  },
+  async "F52"({ cpu, store, met }) {
+    const evidence = store["F5.F52"] || {};
+    const consoleintr = courseKernelSymbol("consoleintr");
+    const a0 = toBN(evidence.a0 || "0x0");
+    const current = toBN(cpu.pc) === consoleintr.address && cpu.position.cycles === evidence.position;
+    return met(current && a0 === 10n,
+      "Expected a current consoleintr stop with a0=10 (the queued newline).",
+      { consoleintr: evidence.pc || null, a0: evidence.a0 || null, a0Decimal: evidence.a0Decimal ?? null, currentStop: cpu.pc, currentPosition: cpu.position.cycles, matched: current && a0 === 10n });
+  },
+  async "F61"({ cpu, store, met }) {
+    const evidence = store["F6.F61"] || {};
+    const samples = evidence.samples || {};
+    const resolved = evidence.resolved || {};
+    const before = samples.beforeAcquire, acquired = samples.afterAcquire, stored = samples.afterStore;
+    const pcOk = before && acquired && stored && [before.pc, acquired.pc, stored.pc].every((pc) => pc) &&
+      toBN(before.pc) === toBN(resolved.stops?.beforeAcquire || "0x0") &&
+      toBN(acquired.pc) === toBN(resolved.stops?.afterAcquire || "0x0") &&
+      toBN(stored.pc) === toBN(resolved.stops?.afterStore || "0x0");
+    const valuesOk = before?.locked === 0 && acquired?.locked === 1 && stored?.locked === 1 &&
+      acquired?.ticks === before?.ticks && stored?.ticks === acquired?.ticks + 1;
+    const current = stored && toBN(cpu.pc) === toBN(stored.pc) && cpu.position.cycles === stored.position;
+    return met(Boolean(pcOk && valuesOk && current),
+      "Expected DWARF/disassembly-resolved clockintr stops to show locked 0→1→1 and ticks increasing by one while held, at the current after-store stop.",
+      { resolved, samples, currentStop: cpu.pc, currentPosition: cpu.position.cycles, matched: { pcOk: !!pcOk, valuesOk: !!valuesOk, current: !!current }, noContentionClaim: true });
+  },
+  async "F62"({ cpu, store, met }) {
+    const held = store["F6.F61"] || {};
+    const evidence = store["F6.F62"] || {};
+    const afterStore = held.samples?.afterStore;
+    const releaseAddress = held.resolved?.stops?.afterRelease;
+    const current = evidence.pc && toBN(cpu.pc) === toBN(evidence.pc) && cpu.position.cycles === evidence.position;
+    const ok = afterStore && releaseAddress && toBN(evidence.pc || "0x0") === toBN(releaseAddress) && evidence.locked === 0 && evidence.ticks === afterStore.ticks && current;
+    return met(Boolean(ok),
+      "Expected the same critical section to return from release with locked=0, ticks unchanged, and the current stop at the resolved after-release boundary.",
+      { beforeReleaseSample: afterStore || null, afterReleaseSample: evidence, resolvedAfterRelease: releaseAddress || null, currentStop: cpu.pc, currentPosition: cpu.position.cycles, matched: !!ok, noContentionClaim: true });
+  },
   async "A1"({ cpu, store, met }) {
     const rec = store["A.A1"] || {};
     const entryOk = rec.entry?.pc === "0x80000000" && rec.entry?.privilege === "M" && rec.entry?.satp?.raw === "0x0" && rec.entry?.satp?.mode === "Bare";
@@ -3801,6 +4351,7 @@ function handleCommandPaletteKeydown(ev) {
 }
 
 function setLayoutMode(mode, { focus = true } = {}) {
+  ui.memoryRenderSeq++;
   ui.layoutMode = mode;
   ui.courseUiVersion++;
   const course = mode === "course";
@@ -3822,8 +4373,10 @@ function setLayoutMode(mode, { focus = true } = {}) {
 }
 
 function courseChapterByNumber(number) { return BOOK_CHAPTERS.find((chapter) => chapter.number === number); }
-function courseLesson() { return lessonById(LIVE_WALKTHROUGH.lessonId); }
-function courseStep() { return LIVE_WALKTHROUGH.steps[ui.courseStepIndex]; }
+function courseWalkthrough() { return COURSE_WALKTHROUGHS[ui.courseChapter]; }
+function courseLesson() { return lessonById(courseWalkthrough()?.lessonId); }
+function courseStepIndex() { return ui.courseStepIndices[ui.courseChapter] || 0; }
+function courseStep() { return courseWalkthrough()?.steps[courseStepIndex()]; }
 
 function focusCourseQuestion() {
   const main = $("#main");
@@ -3859,12 +4412,12 @@ function renderCourse({ focus = false } = {}) {
   if (ui.lessonActionInFlight) article.append(h("p", { class: "callout warn", role: "status", text: "A bounded live guest action is still running. You can browse chapters; another guest action is locked until it finishes or you reset the guest." }));
 
   if (ui.courseChapter === "start") {
-    article.append(h("p", { class: "course-lead", text: "Use the official chapter index to read the book in order. One short live walkthrough follows a real xv6 system call; the rest of the book and lab links are reading references, not live features." }));
+    article.append(h("p", { class: "course-lead", text: "Use the chapter index to read the book in order. All eight chapters have bounded, chapter-specific live routes backed by existing or newly resolved real-guest predicates; the routes explicitly limit claims to the observed evidence." }));
     article.append(h("p", { text: `${COURSE_EDITION.book}. The chapter list and lab names below are from this specific MIT offering and book edition.` }));
     article.append(courseLink({ url: COURSE_EDITION.courseUrl, title: "Official course home" }, "Official MIT 6.S081 Fall 2020 course site"), courseLink({ url: COURSE_EDITION.bookUrl, title: "Official xv6 book" }, "Official xv6 RISC-V rev. 1 book PDF (August 31, 2020)"));
-    article.append(h("h2", { text: "Live walkthrough: a write system call" }), h("p", { text: "Learning goal: see a user program ask the kernel to write `hello`, then watch the CPU crosses the trap boundary and xv6 saves the return point." }));
-    article.append(h("p", { class: "callout note", text: "This live route uses four existing, predicate-checked Investigation B actions (B1, B2, B3a, B3b). It stops after observing usertrap's saved return address. The later kernel output path and replay steps are not presented as live course support here." }));
-    article.append(h("button", { class: "btn primary", text: "Open Chapter 4 live walkthrough", onclick: () => { selectCourseChapter(4, { focus: false }); ui.courseWalkthroughActive = true; ui.courseStepIndex = 0; renderCourse({ focus: true }); } }));
+    article.append(h("h2", { text: "Live walkthroughs" }), h("p", { text: "Routes are chapter-specific and use only recorded evidence from the real guest." }));
+    article.append(h("p", { class: "callout note", text: "Chapter 4 uses four existing predicate-checked Investigation B actions (B1, B2, B3a, B3b), stopping after usertrap's saved return address. Later kernel output and replay steps are not presented as supported Course Companion steps." }));
+    article.append(h("button", { class: "btn primary", text: "Open Chapter 4 live walkthrough", onclick: () => { selectCourseChapter(4, { focus: false }); ui.courseWalkthroughActive[4] = true; ui.courseStepIndices[4] = 0; renderCourse({ focus: true }); } }));
     renderOfficialLabIndex(article);
     if (focus) $("#courseHeading").focus({ preventScroll: true });
     return;
@@ -3875,11 +4428,12 @@ function renderCourse({ focus = false } = {}) {
   article.append(h("p", { class: "course-goal", text: `Reading goal: ${chapter.goal}` }));
   article.append(courseLink({ url: COURSE_EDITION.bookUrl, title: "Official book PDF" }, `Read Chapter ${chapter.number} · book pages ${chapter.pages}`));
   const related = OFFICIAL_LABS.filter((lab) => lab.chapter === chapter.number);
-  if (chapter.number === 4) {
-    const walkthrough = h("section", { class: "course-walkthrough" }, h("h2", { text: "Live walkthrough · system calls and traps" }), h("p", { text: "Only this chapter has a live walkthrough. Each question reuses an existing guest action and its live-evidence predicate; opening a question does not run the guest." }));
-    if (!ui.courseWalkthroughActive) walkthrough.append(h("button", { class: "btn primary", text: "Begin at question 1", onclick: () => { ui.courseWalkthroughActive = true; ui.courseStepIndex = 0; ui.courseUiVersion++; renderCourse({ focus: true }); } }));
+  const walkthroughConfig = COURSE_WALKTHROUGHS[chapter.number];
+  if (walkthroughConfig) {
+    const walkthrough = h("section", { class: "course-walkthrough" }, h("h2", { text: walkthroughConfig.title }), h("p", { text: "Each question reuses an existing bounded guest action and its live-evidence predicate. Opening or selecting a question never advances the guest; evidence is kept separate by its underlying investigation." }));
+    if (!ui.courseWalkthroughActive[chapter.number]) walkthrough.append(h("button", { class: "btn primary", text: "Begin at question 1", onclick: () => { ui.courseWalkthroughActive[chapter.number] = true; ui.courseStepIndices[chapter.number] = 0; ui.courseUiVersion++; renderCourse({ focus: true }); } }));
     article.append(walkthrough);
-    if (ui.courseWalkthroughActive) renderCourseStep(article);
+    if (ui.courseWalkthroughActive[chapter.number]) renderCourseStep(article);
   } else {
     article.append(h("p", { class: "callout warn", text: "Reading and official assignment links only. This chapter has no live walkthrough or verified progress in this companion." }));
   }
@@ -3911,6 +4465,7 @@ function renderOfficialLabIndex(root) {
 }
 
 function renderCourseStep(article) {
+  const walkthrough = courseWalkthrough();
   const lesson = courseLesson();
   const config = courseStep();
   const step = lesson?.steps.find((candidate) => candidate.id === config.stepId);
@@ -3920,12 +4475,12 @@ function renderCourseStep(article) {
   const evidencePosition = st.evidence?.position;
   const stillAtEvidence = Boolean(st.done && evidencePosition && livePosition === evidencePosition && !ui.running && !ui.client?.crashed);
   article.append(h("section", { class: "course-step" },
-    h("p", { class: "course-step-count", text: `Question ${ui.courseStepIndex + 1} of ${LIVE_WALKTHROUGH.steps.length}` }),
+    h("p", { class: "course-step-count", text: `Question ${courseStepIndex() + 1} of ${walkthrough.steps.length}` }),
     h("h2", { text: config.title }),
     h("p", { class: "course-question", text: config.question }),
     h("p", { class: "course-action", text: `Action: ${config.action}` }),
     st.done ? h("div", { class: `course-observation${stillAtEvidence ? " current" : " historical"}` }, h("h3", { "data-course-observation-status": "true", text: courseObservationStatus(st, evidencePosition) }), h("p", { text: courseObservation(config, st) })) : null,
-    st.done ? h("details", { class: "course-raw" }, h("summary", { text: config.rawLabel }), h("pre", { class: "hexdump", text: JSON.stringify(st.evidence, null, 2) })) : null,
+    st.evidence ? h("details", { class: "course-raw" }, h("summary", { text: st.done ? config.rawLabel : "Predicate evidence (unmet)" }), h("pre", { class: "hexdump", text: JSON.stringify(st.evidence, null, 2) })) : null,
     h("p", { class: "course-interpretation" }, h("strong", { text: "Interpretation · " }), document.createTextNode(config.meaning)),
   ));
   if (step.source) article.append(h("button", { class: "link course-source-link", text: `Open source ${step.source.file}:${step.source.line} in Explorer`, onclick: () => { setLayoutMode("explorer"); openSource(step.source.file, step.source.line); } }));
@@ -3934,14 +4489,15 @@ function renderCourseStep(article) {
     const controls = h("div", { class: "course-action-controls" });
     for (const action of actions) controls.append(h("button", { class: "btn primary", "data-course-action": "true", disabled: !canRunCourseAction(), text: "Run live action", "aria-label": `Run live action: ${config.action}`, onclick: () => runCourseLessonAction(lesson, step, action) }));
     article.append(controls);
+    if (st.message) article.append(h("p", { class: "callout warn course-predicate-message", role: "status", text: st.message }));
   }
-  if (st.done && ui.courseStepIndex < LIVE_WALKTHROUGH.steps.length - 1) {
-    article.append(h("button", { class: "btn primary course-next-button", text: "Next question", onclick: () => { ui.courseStepIndex++; ui.courseUiVersion++; renderCourse(); focusCourseQuestion(); } }));
+  if (st.done && courseStepIndex() < walkthrough.steps.length - 1) {
+    article.append(h("button", { class: "btn primary course-next-button", text: "Next question", onclick: () => { ui.courseStepIndices[ui.courseChapter] = courseStepIndex() + 1; ui.courseUiVersion++; renderCourse(); focusCourseQuestion(); } }));
   }
   if (ui.lastVerifiedStop?.lessonId === lesson.id) {
     const lastStepState = lessonStateFor(lesson.id, ui.lastVerifiedStop.stepId);
     const moved = ui.running || ui.client?.crashed || ui.snapshot?.cpu?.position?.cycles !== ui.lastVerifiedStop.position || ui.snapshot?.cpu?.position?.cycles !== lastStepState.evidence?.position;
-    const lastConfig = LIVE_WALKTHROUGH.steps.find((item) => item.stepId === ui.lastVerifiedStop.stepId);
+    const lastConfig = Object.values(COURSE_WALKTHROUGHS).flatMap((route) => route.steps).find((item) => item.stepId === ui.lastVerifiedStop.stepId);
     article.append(h("section", { class: `course-stop ${moved ? "historical" : "current"}` },
       h("h3", { "data-course-stop-status": "true", text: ui.running ? "Guest is running since the last verified stop" : ui.client?.crashed ? "Worker unavailable since the last verified stop" : moved ? "Guest moved since the last verified stop" : "Latest verified guest stop" }),
       h("p", { "data-course-stop-summary": "true", text: `${lastConfig?.title || "Walkthrough step"}: ${ui.lastVerifiedStop.position}. ${moved ? "This evidence is historical; switching views does not rewind the guest." : "This is the current live stop."}` }),
@@ -3950,11 +4506,15 @@ function renderCourseStep(article) {
       moved ? h("button", { class: "btn", text: "Restart walkthrough from shell…", disabled: Boolean(ui.lessonActionInFlight), onclick: () => restartCourseWalkthrough() }) : null,
     ));
   }
-  if (ui.courseStepIndex === LIVE_WALKTHROUGH.steps.length - 1) article.append(h("p", { class: "course-end-note", text: "The live walkthrough ends here. Investigation B's later UART-write tracing and rewind/replay are not offered as supported Course Companion steps." }));
+  if (courseStepIndex() === walkthrough.steps.length - 1) article.append(h("p", { class: "course-end-note", text: ui.courseChapter === 4 ? "The live walkthrough ends here. Investigation B's later UART-write tracing and rewind/replay are not offered as supported Course Companion steps." : "The walkthrough ends at this verified predicate; further investigation topics are not implied." }));
 }
 
 function courseObservation(config, st) {
   const evidence = st.evidence || {};
+  if (config.stepId === "F51" && evidence.freshRx) return `Fresh UART_RX event ${evidence.freshRx.seq} carried byte ${evidence.freshRx.byte}; uartintr was observed at ${evidence.uartintr} with supervisor external interrupt cause ${evidence.scause?.code}.`;
+  if (config.stepId === "F52") return `consoleintr was observed at ${evidence.consoleintr} with a0=${evidence.a0} (${evidence.a0Decimal}).`;
+  if (config.stepId === "F61" && evidence.samples) return `Read-only samples: locked ${evidence.samples.beforeAcquire?.locked}→${evidence.samples.afterAcquire?.locked}→${evidence.samples.afterStore?.locked}; ticks ${evidence.samples.beforeAcquire?.ticks}→${evidence.samples.afterAcquire?.ticks}→${evidence.samples.afterStore?.ticks}.`;
+  if (config.stepId === "F62" && evidence.afterReleaseSample) return `At ${evidence.afterReleaseSample.pc}: locked=${evidence.afterReleaseSample.locked}, ticks=${evidence.afterReleaseSample.ticks}; the preceding held sample had ticks=${evidence.beforeReleaseSample?.ticks}.`;
   if (config.stepId === "B1" && evidence.current) {
     const process = evidence.current;
     const shellPid = evidence.shellPid;
@@ -3982,7 +4542,7 @@ function updateCourseObservationStatus() {
   if (ui.layoutMode !== "course") return;
   const heading = $("#courseLesson [data-course-observation-status]");
   if (!heading) return;
-  const state = lessonStateFor("B", courseStep()?.stepId);
+  const state = lessonStateFor(courseWalkthrough()?.lessonId, courseStep()?.stepId);
   const status = courseObservationStatus(state);
   heading.textContent = status;
   const observation = heading.closest(".course-observation");
@@ -3995,7 +4555,7 @@ function updateCourseObservationStatus() {
     const heading = stop.querySelector("[data-course-stop-status]");
     const summary = stop.querySelector("[data-course-stop-summary]");
     if (heading) heading.textContent = ui.running ? "Guest is running since the last verified stop" : ui.client?.crashed ? "Worker unavailable since the last verified stop" : moved ? "Guest moved since the last verified stop" : "Latest verified guest stop";
-    const lastConfig = LIVE_WALKTHROUGH.steps.find((item) => item.stepId === ui.lastVerifiedStop.stepId);
+    const lastConfig = Object.values(COURSE_WALKTHROUGHS).flatMap((route) => route.steps).find((item) => item.stepId === ui.lastVerifiedStop.stepId);
     if (summary) summary.textContent = `${lastConfig?.title || "Walkthrough step"}: ${ui.lastVerifiedStop.position}. ${moved ? "This evidence is historical; switching views does not rewind the guest." : "This is the current live stop."}`;
     stop.classList.toggle("current", !moved);
     stop.classList.toggle("historical", moved);
@@ -4012,7 +4572,7 @@ async function runCourseLessonAction(lesson, step, action) {
   const token = Symbol(`${lesson.id}.${step.id}`);
   const viewVersion = ui.courseUiVersion;
   const expectedChapter = ui.courseChapter;
-  const expectedStepIndex = ui.courseStepIndex;
+  const expectedStepIndex = courseStepIndex();
   ui.lessonActionInFlight = token;
   updateLessonActionControls();
   if (ui.layoutMode === "course" && viewVersion === ui.courseUiVersion) renderCourse({ focus: false });
@@ -4028,7 +4588,7 @@ async function runCourseLessonAction(lesson, step, action) {
   } finally {
     if (ui.lessonActionInFlight === token) ui.lessonActionInFlight = null;
     updateLessonActionControls();
-    if (ui.layoutMode === "course" && expectedChapter === ui.courseChapter && expectedStepIndex === ui.courseStepIndex) renderCourse({ focus: false });
+    if (ui.layoutMode === "course" && expectedChapter === ui.courseChapter && expectedStepIndex === courseStepIndex()) renderCourse({ focus: false });
     else if (ui.layoutMode === "explorer" && ui.inspectorTab === "guided") renderGuided($("#inspectorBody"));
   }
 }
@@ -4045,9 +4605,9 @@ function updateLessonActionControls() {
 async function restartCourseWalkthrough() {
   if (ui.lessonActionInFlight) return;
   if (!confirm("Restart from a clean guest and run to the shell? This clears guest history and all walkthrough evidence.")) return;
-  ui.courseChapter = 4;
-  ui.courseWalkthroughActive = true;
-  ui.courseStepIndex = 0;
+  const chapter = ui.courseChapter;
+  ui.courseWalkthroughActive[chapter] = true;
+  ui.courseStepIndices[chapter] = 0;
   ui.courseUiVersion++;
   await doRunToShell();
   if (ui.layoutMode === "course") renderCourse({ focus: true });
@@ -4084,6 +4644,12 @@ function setupEvents() {
   $("#btnRestartWorker").addEventListener("click", restartWorker);
   $("#tabSource").addEventListener("click", () => { ui.sourceMode = "source"; renderSourceAndDisasm(ui.snapshot?.cpu, false); });
   $("#tabDisasm").addEventListener("click", () => { ui.sourceMode = "disasm"; renderSourceAndDisasm(ui.snapshot?.cpu, false); });
+  $("#followInstruction").addEventListener("click", () => {
+    ui.selectedDisasm = null;
+    ui.focusedDisasm = null;
+    renderSourceAndDisasm(ui.snapshot?.cpu, false);
+    $("#disasmView .current")?.focus({ preventScroll: true });
+  });
   $$("[data-cpu-tab]").forEach((b) => b.addEventListener("click", () => {
     ui.cpuTab = b.dataset.cpuTab;
     for (const x of $$("[data-cpu-tab]")) { x.classList.toggle("active", x === b); x.setAttribute("aria-selected", String(x === b)); }
@@ -4153,9 +4719,10 @@ async function restartWorker() {
   setTransportReady(false);
   clearCpuChangeBaseline();
   invalidateLessonProgress();
-  if (ui.courseWalkthroughActive) ui.courseStepIndex = 0;
+  ui.courseStepIndices = {};
   if (ui.running) { try { await ui.client.call("pause", {}, { timeoutMs: 5000 }); } catch {} }
   ui.client.terminate();
+  ui.memoryRenderSeq++;
   ui.client = new WorkerClient();
   wireClient();
   $("#crashBanner").hidden = true;
@@ -4208,6 +4775,7 @@ async function init() {
   setupMobilePaneSwitcher();
   setupEvents();
   setupTerminal();
+  ui.memoryRenderSeq++;
   ui.client = new WorkerClient();
   wireClient();
   try {

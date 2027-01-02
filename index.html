@@ -84,6 +84,10 @@
             <button class="tab active" id="tabSource" role="tab" aria-selected="true">Source</button>
             <button class="tab" id="tabDisasm" role="tab" aria-selected="false">Disassembly</button>
           </div>
+          <div class="disasm-controls">
+            <span class="pane-sub" id="disasmContext" aria-live="polite"></span>
+            <button type="button" class="btn small" id="followInstruction" hidden>Follow current instruction</button>
+          </div>
           <div class="pane-sub" id="sourceLocation">no instruction selected</div>
         </div>
         <div id="sourceView" class="code-view" tabindex="0" aria-label="Source text"></div>
