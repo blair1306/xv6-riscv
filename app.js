@@ -4657,7 +4657,7 @@ function renderCourse({ focus = false } = {}) {
   if (ui.client?.crashed) article.append(h("p", { class: "callout error", role: "alert", text: "The guest worker is unavailable. Its previous state was lost; use the visible Explorer recovery control to restart from a clean image." }));
 
   if (ui.courseChapter === "start") {
-    article.append(h("p", { class: "course-lead", text: "Use the chapter index to read the book in order. All eight chapters have bounded, chapter-specific live routes backed by existing or newly resolved real-guest predicates; the routes explicitly limit claims to the observed evidence." }));
+    article.append(h("p", { class: "course-lead", text: "Use the chapter index to read the book in order. All eight chapters have bounded, chapter-specific live routes backed by existing or newly resolved real-guest predicates; the routes explicitly limit claims to the observed evidence. Here, “guest” means xv6 running in this page." }));
     article.append(h("p", { text: `${COURSE_EDITION.book}. The chapter list and lab names below are from this specific MIT offering and book edition.` }));
     article.append(courseLink({ url: COURSE_EDITION.courseUrl, title: "Official course home" }, "Official MIT 6.S081 Fall 2020 course site"), courseLink({ url: COURSE_EDITION.bookUrl, title: "Official xv6 book" }, "Official xv6 RISC-V rev. 1 book PDF (August 31, 2020)"));
     article.append(h("h2", { text: "Live walkthroughs" }), h("p", { text: "Routes are chapter-specific and use only recorded evidence from the real guest." }));
@@ -4739,7 +4739,11 @@ function renderCourseStep(article, previousLiveStatus = null) {
     h("p", { class: "course-question", text: config.question }),
     h("p", { class: "course-action", text: config.action }),
     !st.done ? controls : null,
-    st.done ? h("div", { class: `course-observation${stillAtEvidence ? " current" : " historical"}` }, h("h3", { "data-course-observation-status": "true", text: courseObservationStatus(st, evidencePosition) }), h("p", { text: courseObservation(config, st) })) : null,
+    st.done ? h("div", { class: `course-observation${stillAtEvidence ? " current" : " historical"}` },
+      h("h3", { text: "What xv6 showed" }),
+      h("p", { "data-course-observation-status": "true", class: "course-observation-status", text: courseObservationStatus(st, evidencePosition) }),
+      h("p", { text: courseObservationHow(config) }),
+      h("p", { text: courseObservation(config, st) })) : null,
     st.done ? renderCourseEvidence(config, st) : null,
     st.evidence ? h("details", { class: "course-raw" }, h("summary", { text: st.done ? config.rawLabel : "Predicate evidence (unmet)" }), h("pre", { class: "hexdump", text: JSON.stringify(st.evidence, null, 2) })) : null,
     h("p", { class: "course-interpretation" }, h("strong", { text: "How to read this · " }), document.createTextNode(config.meaning)),
@@ -4762,8 +4766,8 @@ function renderCourseStep(article, previousLiveStatus = null) {
     const moved = ui.running || ui.client?.crashed || ui.snapshot?.cpu?.position?.cycles !== ui.lastVerifiedStop.position || ui.snapshot?.cpu?.position?.cycles !== lastStepState.evidence?.position;
     const lastConfig = Object.values(COURSE_WALKTHROUGHS).flatMap((route) => route.steps).find((item) => item.stepId === ui.lastVerifiedStop.stepId);
     article.append(h("section", { class: `course-stop ${moved ? "historical" : "current"}` },
-      h("h3", { "data-course-stop-status": "true", text: ui.running ? "Guest is running since the last verified stop" : ui.client?.crashed ? "Worker unavailable since the last verified stop" : moved ? "Guest moved since the last verified stop" : "Latest verified guest stop" }),
-      h("p", { "data-course-stop-summary": "true", text: `${lastConfig?.title || "Walkthrough step"}: ${ui.lastVerifiedStop.position}. ${moved ? "This evidence is historical; switching views does not rewind the guest." : "This is the current live stop."}` }),
+      h("h3", { "data-course-stop-status": "true", text: ui.running ? "xv6 is running; this earlier evidence is historical" : ui.client?.crashed ? "Worker unavailable; this evidence is historical" : moved ? "Earlier evidence — xv6 has moved" : "xv6 is paused here" }),
+      h("p", { "data-course-stop-summary": "true", text: `${lastConfig?.title || "Walkthrough question"}: ${ui.lastVerifiedStop.position}. ${moved ? "This evidence is historical; switching views does not rewind xv6." : "Explorer can inspect this current position."}` }),
       moved ? h("p", { text: "To repeat from known prerequisites, explicitly restart the guest at the shell. This resets guest state and clears walkthrough evidence; no checkpoint restore is offered here." }) : null,
       h("button", { class: "btn", text: "Explore in Explorer", onclick: () => setLayoutMode("explorer") }),
       moved ? h("button", { class: "btn", text: "Restart walkthrough from shell…", disabled: Boolean(ui.lessonActionInFlight), onclick: () => restartCourseWalkthrough() }) : null,
@@ -4907,12 +4911,32 @@ function courseObservation(config, st) {
   return st.message.replace(/^Predicate met by live recorded evidence\.\s*/, "");
 }
 
+function courseObservationHow(config) {
+  const explanations = {
+    A6: "The check matched the real UART shell prompt and recorded open, fork, and exec system-call events.",
+    B1: "The live run submitted `echo hello` and stopped at echo’s entry; it compared the observed child PID with the shell PID.",
+    B2: "xv6 paused just before the write system call. The check read the program’s registers for the buffer address and length, then read those bytes from its memory.",
+    B3a: "The check attempted the write `ecall` once, then read the CPU’s privilege, `scause`, and `sepc` at trap entry.",
+    B3b: "The bounded check continued through `uservec` to `usertrap`’s saved-`epc` update, then compared the saved address with the original `ecall` address.",
+    C1: "After verifying the native fixture, the check stopped at the first store fault and read its cause, address, process, and prior PTE with a read-only walk.",
+    C2: "The check continued through `vmfault`, inspected the mapping, and verified the original store retired for the same process and PC.",
+    F51: "The check queued a fresh newline and matched its recorded UART receive event to the observed interrupt cause and `uartintr` handler.",
+    F52: "Continuing from that UART handler, the check read the `a0` argument at the observed `consoleintr` call.",
+    F61: "At source- and disassembly-resolved `clockintr` positions, the check read lock and tick fields before acquire, after acquire, and after the store; these are samples, not a continuous trace.",
+    F62: "The check sampled the fields at the resolved return from release and compared them with the earlier held sample; it does not claim what happened between samples.",
+    D1: "The check ran the real pipeline and inspected recorded process, pipe, syscall, output, and blocking-stop evidence; it claims only the events captured by the predicate.",
+    E1: "The check captured completed nonempty log transactions and compared their recorded data, header-commit, home-install, and header-clear writes.",
+    E2: "The check rebooted real disk branches from before and after commit and read back the resulting file and home-block evidence.",
+  };
+  return explanations[config.stepId] || "The live check inspected the specific evidence named by this question and its recorded values below.";
+}
+
 function courseObservationStatus(st, evidencePosition = st.evidence?.position) {
-  if (ui.client?.crashed) return "Observation retained; worker unavailable";
-  if (ui.running) return "Previously observed; guest is running";
+  if (ui.client?.crashed) return "Worker unavailable — this evidence is from an earlier stop";
+  if (ui.running) return "xv6 is running — this evidence is from an earlier stop";
   return evidencePosition && ui.snapshot?.cpu?.position?.cycles === evidencePosition
-    ? "Observed at the current guest stop"
-    : "Previously observed live; guest has moved";
+    ? "xv6 is paused here"
+    : "Recorded earlier — xv6 has moved";
 }
 
 function updateCourseObservationStatus() {
@@ -4931,9 +4955,9 @@ function updateCourseObservationStatus() {
     const moved = ui.running || ui.client?.crashed || ui.snapshot?.cpu?.position?.cycles !== ui.lastVerifiedStop.position || ui.snapshot?.cpu?.position?.cycles !== lastState.evidence?.position;
     const heading = stop.querySelector("[data-course-stop-status]");
     const summary = stop.querySelector("[data-course-stop-summary]");
-    if (heading) heading.textContent = ui.running ? "Guest is running since the last verified stop" : ui.client?.crashed ? "Worker unavailable since the last verified stop" : moved ? "Guest moved since the last verified stop" : "Latest verified guest stop";
+    if (heading) heading.textContent = ui.running ? "xv6 is running; this earlier evidence is historical" : ui.client?.crashed ? "Worker unavailable; this evidence is historical" : moved ? "Earlier evidence — xv6 has moved" : "xv6 is paused here";
     const lastConfig = Object.values(COURSE_WALKTHROUGHS).flatMap((route) => route.steps).find((item) => item.stepId === ui.lastVerifiedStop.stepId);
-    if (summary) summary.textContent = `${lastConfig?.title || "Walkthrough step"}: ${ui.lastVerifiedStop.position}. ${moved ? "This evidence is historical; switching views does not rewind the guest." : "This is the current live stop."}`;
+    if (summary) summary.textContent = `${lastConfig?.title || "Walkthrough question"}: ${ui.lastVerifiedStop.position}. ${moved ? "This evidence is historical; switching views does not rewind xv6." : "Explorer can inspect this current position."}`;
     stop.classList.toggle("current", !moved);
     stop.classList.toggle("historical", moved);
   }
