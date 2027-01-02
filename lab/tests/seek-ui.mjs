@@ -141,7 +141,7 @@ try {
   const rows = await page.locator("#inspectorBody table.data tbody tr").evaluateAll((trs) => trs.map((tr) => {
     const cells = [...tr.cells].map((td) => td.textContent.trim());
     const split = cells[1]?.split("→").map((s) => s.trim());
-    return { kind: cells[2], before: split?.[0], after: split?.[1], text: cells.join(" | ") };
+    return { seq: cells[0], kind: cells[2], before: split?.[0], after: split?.[1], text: cells.join(" | ") };
   }).filter((row) => row.kind && row.before && row.after));
   assert(rows.length >= 2, `expected multiple real timeline boundaries, observed ${rows.length}`);
   const currentPosition = await page.locator("#positionLabel").textContent();
@@ -163,29 +163,58 @@ try {
   const stripTarget = stripTargets
     .filter((event) => BigInt(event.position) < BigInt(currentCycles) && BigInt(event.position) > BigInt(successfulTarget))
     .sort((a, b) => BigInt(a.position) < BigInt(b.position) ? 1 : -1)[0];
+  stripTarget.before = rows.find((row) => row.seq === stripTarget.seq)?.before;
   assert(stripTarget, "timeline strip should contain an earlier event boundary after the later manual-seek target");
+  const beforeClickPosition = await page.locator("#positionLabel").textContent();
+  const beforeSelectionRequests = await page.evaluate(() => window.__seekUiTrace.requests.length);
   const stripButton = strip.getByRole("button", {
-    name: `Seek to event ${stripTarget.seq} ${stripTarget.kind}, after position ${stripTarget.position}`,
+    name: `View event ${stripTarget.seq} ${stripTarget.kind}`,
     exact: true,
   });
   await stripButton.click();
-  await page.waitForFunction((target) => {
-    const trace = window.__seekUiTrace;
-    const req = trace.requests.findLast((r) => r.type === "seek" && r.position === target);
-    return req && trace.replies.some((r) => r.requestId === req.requestId);
-  }, stripTarget.position, { timeout: timeoutMs });
-  await page.waitForFunction((target) =>
-    document.querySelector("#inspectorBody .timeline-event[aria-current='step']")?.dataset.position === target,
-  stripTarget.position, { timeout: timeoutMs });
-  const stripSeek = await page.evaluate((target) => {
-    const trace = window.__seekUiTrace;
-    const request = trace.requests.findLast((r) => r.type === "seek" && r.position === target);
-    const reply = request && trace.replies.find((r) => r.requestId === request.requestId);
-    return { request, reply, marker: document.querySelector("#inspectorBody .timeline-event[aria-current='step']")?.dataset.position };
-  }, stripTarget.position);
-  assert.equal(stripSeek.reply?.ok, true, `timeline strip seek failed: ${JSON.stringify(stripSeek)}`);
-  assert.equal(stripSeek.reply.result.restoredTarget, stripTarget.position);
-  assert.equal(stripSeek.marker, stripTarget.position, "timeline strip current marker should follow the restored boundary");
+  await page.waitForSelector("#inspectorBody .timeline-event-focus");
+  assert.match(await page.locator("#inspectorBody .timeline-event-focus").textContent(), new RegExp(`Event #${stripTarget.seq}`));
+  assert.equal(await page.locator("#positionLabel").textContent(), beforeClickPosition, "viewing an event must not move execution");
+  assert.equal(await page.locator("#inspectorBody .timeline-strip").count(), 0, "focus must hide the unrelated event strip");
+  assert.equal(await page.locator("#inspectorBody table.data").count(), 0, "focus must hide unrelated event table");
+  assert.equal(await page.evaluate(() => window.__seekUiTrace.requests.length), beforeSelectionRequests,
+    "viewing an event must issue no worker request");
+  assert.equal(await page.evaluate(() => document.activeElement?.textContent), `Event #${stripTarget.seq} · ${stripTarget.kind}`,
+    "focus should move to the selected event heading");
+  if (process.env.SEMZOOM_TIMELINE_FOCUS_SCREENSHOT) await page.screenshot({ path: resolve(process.env.SEMZOOM_TIMELINE_FOCUS_SCREENSHOT), fullPage: false });
+  const beforeBackRequests = await page.evaluate(() => window.__seekUiTrace.requests.length);
+  await page.getByRole("button", { name: "Back to event strip" }).click();
+  await page.waitForSelector("#inspectorBody .timeline-strip");
+  assert.equal(await page.evaluate(() => window.__seekUiTrace.requests.length), beforeBackRequests,
+    "returning to the overview must issue no worker request");
+  assert.equal(await page.evaluate((seq) => document.activeElement?.dataset?.seq, stripTarget.seq), stripTarget.seq,
+    "Back should restore focus to the initiating event");
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  const beforeMobileSelect = await page.evaluate(() => window.__seekUiTrace.requests.length);
+  await page.locator(`#inspectorBody .timeline-event[data-seq="${stripTarget.seq}"]`).click();
+  await page.waitForSelector("#inspectorBody .timeline-event-focus");
+  assert.equal(await page.evaluate(() => window.__seekUiTrace.requests.length), beforeMobileSelect,
+    "mobile focus selection must remain local");
+  const mobileFocus = await page.locator("#inspectorBody .timeline-event-focus").evaluate((node) => ({
+    clientWidth: node.clientWidth, scrollWidth: node.scrollWidth,
+    heading: node.querySelector(".focus-heading")?.textContent,
+  }));
+  assert(mobileFocus.scrollWidth <= mobileFocus.clientWidth + 1, `focused event overflows at 390px: ${JSON.stringify(mobileFocus)}`);
+  if (process.env.SEMZOOM_TIMELINE_MOBILE_SCREENSHOT) await page.screenshot({ path: resolve(process.env.SEMZOOM_TIMELINE_MOBILE_SCREENSHOT), fullPage: false });
+  await page.getByRole("button", { name: "Back to event strip" }).click();
+  assert.equal(await page.evaluate(() => window.__seekUiTrace.requests.length), beforeMobileSelect,
+    "mobile Back must remain local");
+  await page.setViewportSize({ width: 1280, height: 900 });
+
+  await page.locator(`#inspectorBody .timeline-event[data-seq="${stripTarget.seq}"]`).click();
+  await page.waitForSelector("#inspectorBody .timeline-event-focus");
+  const focusRestoreButton = page.getByRole("button", { name: /^Restore after / }).first();
+  assert(await focusRestoreButton.count(), "focused timeline event should expose its explicit after restore");
+  await focusRestoreButton.click();
+  await page.waitForFunction((target) => window.__seekUiTrace.requests.some((r) => r.type === "seek" && r.position === target), stripTarget.position, { timeout: timeoutMs });
+  await page.waitForFunction((target) => window.__seekUiTrace.replies.some((r) => r.result?.restoredTarget === target), stripTarget.position, { timeout: timeoutMs });
+  await page.getByRole("button", { name: "Back to event strip" }).click();
 
   const targetInput = page.locator("#inspectorBody input[type=text]").first();
   await targetInput.fill(successfulTarget);
@@ -271,6 +300,55 @@ try {
   assert.equal(cancelled.output, beforeCancel.output, "preserved rollback must not change terminal output");
   assert.match(cancelled.status, /seek cancelled.*state preserved/i);
   assert.match(cancelled.toast, /previous stop was preserved/i);
+  await page.locator('[data-inspector="traps"]').click();
+  await page.waitForSelector("#inspectorBody .trap-filmstrip .trap-event-chip");
+  const trapFilmEvents = page.locator("#inspectorBody .trap-filmstrip .trap-event-chip");
+  const beforeTrapSelect = await page.evaluate(() => window.__seekUiTrace.requests.length);
+  const trapChip = trapFilmEvents.first();
+  const trapSeq = await trapChip.getAttribute("data-seq");
+  await trapChip.click();
+  await page.waitForSelector("#inspectorBody .trap-event-focus");
+  assert.equal(await page.evaluate(() => window.__seekUiTrace.requests.length), beforeTrapSelect,
+    "opening a real retained trap event must issue no worker request");
+  assert.equal(await page.locator("#inspectorBody .trap-filmstrip").count(), 0, "trap focus must hide the unrelated episode strip");
+  assert.equal(await page.locator("#inspectorBody table.data").evaluateAll((tables) => tables.filter((table) => table.offsetParent !== null).length), 0,
+    "trap focus must hide unrelated event/call tables");
+  assert.match(await page.locator("#inspectorBody .trap-event-focus").textContent(), new RegExp(`Event #${trapSeq}`));
+  await page.waitForFunction(() => document.querySelector("#toast")?.hidden, null, { timeout: timeoutMs });
+  if (process.env.SEMZOOM_TRAPS_FOCUS_SCREENSHOT) await page.screenshot({ path: resolve(process.env.SEMZOOM_TRAPS_FOCUS_SCREENSHOT), fullPage: false });
+  const trapRestore = page.getByRole("button", { name: /^Restore after / }).first();
+  assert(await trapRestore.count(), "focused trap event should expose explicit restore controls");
+  const trapRestoreDecimal = (await trapRestore.textContent()).match(/(\d+)$/)?.[1];
+  assert(trapRestoreDecimal, "focused trap event restore target should be a recorded boundary");
+  const trapRestoreTarget = `0x${BigInt(trapRestoreDecimal).toString(16)}`;
+  page.once("dialog", (dialog) => dialog.accept());
+  await trapRestore.click();
+  await page.waitForFunction((target) => {
+    const request = window.__seekUiTrace.requests.findLast((entry) => entry.type === "seek" && entry.position === target);
+    return request && window.__seekUiTrace.replies.some((reply) => reply.requestId === request.requestId && reply.ok);
+  }, trapRestoreTarget, { timeout: timeoutMs });
+  await page.waitForFunction(() => window.__seekUiTrace.requests.every((request) => request.finished), null, { timeout: timeoutMs });
+  const beforeTrapBack = await page.evaluate(() => window.__seekUiTrace.requests.length);
+  await page.getByRole("button", { name: "Back to event strip" }).click();
+  assert.equal(await page.evaluate(() => window.__seekUiTrace.requests.length), beforeTrapBack,
+    "Back after an explicit restore must still issue no worker request");
+  assert.equal(await page.evaluate((seq) => document.activeElement?.dataset?.seq, trapSeq), trapSeq,
+    "trap Back should restore focus to the initiating event");
+  await page.setViewportSize({ width: 390, height: 844 });
+  const beforeMobileTrapSelect = await page.evaluate(() => window.__seekUiTrace.requests.length);
+  await page.locator(`#inspectorBody .trap-event-chip[data-seq="${trapSeq}"]`).click();
+  await page.waitForSelector("#inspectorBody .trap-event-focus");
+  const mobileTrapFocus = await page.locator("#inspectorBody .trap-event-focus").evaluate((node) => ({
+    clientWidth: node.clientWidth, scrollWidth: node.scrollWidth,
+  }));
+  assert(mobileTrapFocus.scrollWidth <= mobileTrapFocus.clientWidth + 1, `focused trap event overflows at 390px: ${JSON.stringify(mobileTrapFocus)}`);
+  await page.waitForFunction(() => document.querySelector("#toast")?.hidden, null, { timeout: timeoutMs });
+  if (process.env.SEMZOOM_TRAPS_MOBILE_SCREENSHOT) await page.screenshot({ path: resolve(process.env.SEMZOOM_TRAPS_MOBILE_SCREENSHOT), fullPage: false });
+  assert.equal(await page.evaluate(() => window.__seekUiTrace.requests.length), beforeMobileTrapSelect,
+    "390px trap focus remains local");
+  await page.getByRole("button", { name: "Back to event strip" }).click();
+  assert.equal(await page.evaluate(() => window.__seekUiTrace.requests.length), beforeMobileTrapSelect,
+    "390px trap Back remains local");
   // Pane navigation is presentation-only: verify the new responsive selector leaves
   // the real guest cursor and worker request stream untouched.
   await page.setViewportSize({ width: 390, height: 844 });
