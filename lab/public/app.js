@@ -251,6 +251,7 @@ const ui = {
   courseWalkthroughActive: {},
   courseUiVersion: 0,
   lessonActionInFlight: null,
+  courseActionStatus: null,
   lessonState: {},
   lessonEvidence: {},
   lessonEpoch: 0,
@@ -2478,6 +2479,7 @@ function invalidateLessonProgress(context = null) {
   ui.lessonState = {};
   ui.lessonEvidence = {};
   ui.lastVerifiedStop = null;
+  if (!context) ui.courseActionStatus = null;
   if (context?.store) {
     for (const key of Object.keys(context.store)) delete context.store[key];
     ui.lessonEvidence[context.lessonId] = context.store;
@@ -4640,6 +4642,7 @@ function courseLink(link, label = link.title) {
 
 function renderCourse({ focus = false } = {}) {
   const nav = $("#courseChapters"), article = $("#courseLesson");
+  const previousLiveStatus = article.querySelector(".course-live-status");
   const previousRailScrollLeft = nav.querySelector("#chapterRail")?.scrollLeft || 0;
   nav.replaceChildren(h("h2", { text: "Book chapters" }));
   const rail = h("div", { id: "chapterRail", class: "course-chapter-rail" });
@@ -4652,7 +4655,6 @@ function renderCourse({ focus = false } = {}) {
   article.replaceChildren();
   article.append(h("p", { class: "eyebrow", text: COURSE_EDITION.name }), h("h2", { id: "courseHeading", tabindex: "-1", text: ui.courseChapter === "start" ? "Course Companion" : `Chapter ${ui.courseChapter}: ${courseChapterByNumber(ui.courseChapter)?.title || ""}` }));
   if (ui.client?.crashed) article.append(h("p", { class: "callout error", role: "alert", text: "The guest worker is unavailable. Its previous state was lost; use the visible Explorer recovery control to restart from a clean image." }));
-  if (ui.lessonActionInFlight) article.append(h("p", { class: "callout warn", role: "status", text: "A bounded live guest action is still running. You can browse chapters; another guest action is locked until it finishes or you reset the guest." }));
 
   if (ui.courseChapter === "start") {
     article.append(h("p", { class: "course-lead", text: "Use the chapter index to read the book in order. All eight chapters have bounded, chapter-specific live routes backed by existing or newly resolved real-guest predicates; the routes explicitly limit claims to the observed evidence." }));
@@ -4680,7 +4682,7 @@ function renderCourse({ focus = false } = {}) {
       renderCourseMap(walkthroughConfig));
     if (!ui.courseWalkthroughActive[chapter.number]) walkthrough.append(h("button", { class: "btn primary", text: "Begin at question 1", onclick: () => { ui.courseWalkthroughActive[chapter.number] = true; ui.courseStepIndices[chapter.number] = 0; ui.courseUiVersion++; renderCourse(); focusCourseQuestion(); } }));
     article.append(walkthrough);
-    if (ui.courseWalkthroughActive[chapter.number]) renderCourseStep(article);
+    if (ui.courseWalkthroughActive[chapter.number]) renderCourseStep(article, previousLiveStatus);
   } else {
     article.append(h("p", { class: "callout warn", text: "Reading and official assignment links only. This chapter has no live walkthrough or verified progress in this companion." }));
   }
@@ -4715,7 +4717,7 @@ function renderOfficialLabIndex(root) {
   root.append(section);
 }
 
-function renderCourseStep(article) {
+function renderCourseStep(article, previousLiveStatus = null) {
   const walkthrough = courseWalkthrough();
   const lesson = courseLesson();
   const config = courseStep();
@@ -4724,13 +4726,14 @@ function renderCourseStep(article) {
   const st = lessonStateFor(lesson.id, step.id);
   const actions = step.actions || [];
   const controls = h("div", { class: "course-action-controls" });
+  const liveStatus = courseActionStatusFor(ui.courseChapter, lesson.id, step.id, actionIdentity(actions));
   if (!st.done) {
     for (const action of actions) controls.append(h("button", { class: "btn primary", "data-course-action": "true", disabled: !canRunCourseAction(), text: "Run this live check", "aria-label": `Run live check: ${config.action}`, onclick: () => runCourseLessonAction(lesson, step, action) }));
   }
   const livePosition = ui.snapshot?.cpu?.position?.cycles;
   const evidencePosition = st.evidence?.position;
   const stillAtEvidence = Boolean(st.done && evidencePosition && livePosition === evidencePosition && !ui.running && !ui.client?.crashed);
-  article.append(h("section", { class: "course-step" },
+  const courseStepSection = h("section", { class: "course-step" },
     h("p", { class: "course-step-count", text: `Question ${courseStepIndex() + 1} of ${walkthrough.steps.length}` }),
     h("h2", { text: config.title }),
     h("p", { class: "course-question", text: config.question }),
@@ -4740,7 +4743,15 @@ function renderCourseStep(article) {
     st.done ? renderCourseEvidence(config, st) : null,
     st.evidence ? h("details", { class: "course-raw" }, h("summary", { text: st.done ? config.rawLabel : "Predicate evidence (unmet)" }), h("pre", { class: "hexdump", text: JSON.stringify(st.evidence, null, 2) })) : null,
     h("p", { class: "course-interpretation" }, h("strong", { text: "How to read this · " }), document.createTextNode(config.meaning)),
-  ));
+  );
+  if (liveStatus) {
+    const statusNode = previousLiveStatus || h("p", { role: "status", "aria-live": "polite", "aria-atomic": "true", tabindex: "-1" });
+    statusNode.className = `course-live-status ${liveStatus.kind}`;
+    statusNode.textContent = liveStatus.text;
+    const next = st.done ? courseStepSection.querySelector(".course-observation") : courseStepSection.querySelector(".course-interpretation");
+    courseStepSection.insertBefore(statusNode, next);
+  }
+  article.append(courseStepSection);
   if (step.source) article.append(h("button", { class: "link course-source-link", text: `Open source ${step.source.file}:${step.source.line} in Explorer`, onclick: () => { setLayoutMode("explorer"); openSource(step.source.file, step.source.line); } }));
   if (st.message && !st.done) article.append(h("p", { class: "callout warn course-predicate-message", role: "status", text: st.message }));
   if (st.done && courseStepIndex() < walkthrough.steps.length - 1) {
@@ -4932,6 +4943,15 @@ function canRunCourseAction() {
   return Boolean(ui.client && ui.initReady && !ui.client.crashed && !ui.running && !ui.lessonActionInFlight);
 }
 
+function actionIdentity(actions) {
+  return (actions || []).map((action) => action.id || action.label || action.type || "action").join("|");
+}
+
+function courseActionStatusFor(chapter, lessonId, stepId, identity) {
+  const status = ui.courseActionStatus;
+  return status?.chapter === chapter && status?.lessonId === lessonId && status?.stepId === stepId && status?.identity === identity ? status : null;
+}
+
 async function runCourseLessonAction(lesson, step, action) {
   if (!canRunCourseAction()) return;
   const context = { client: ui.client, generation: ui.client.generation, epoch: ui.lessonEpoch, lessonId: lesson.id };
@@ -4939,22 +4959,49 @@ async function runCourseLessonAction(lesson, step, action) {
   const viewVersion = ui.courseUiVersion;
   const expectedChapter = ui.courseChapter;
   const expectedStepIndex = courseStepIndex();
+  const identity = actionIdentity([action]);
+  const main = $("#main");
+  const startScrollTop = main?.scrollTop;
+  const actionHadFocus = document.activeElement?.matches("[data-course-action]");
+  let requestStatusNode = null;
   ui.lessonActionInFlight = token;
+  ui.courseActionStatus = { chapter: expectedChapter, lessonId: lesson.id, stepId: step.id, identity, kind: "running", text: "Running live check… waiting for the guest response." };
   updateLessonActionControls();
-  if (ui.layoutMode === "course" && viewVersion === ui.courseUiVersion) renderCourse({ focus: false });
+  if (ui.layoutMode === "course" && viewVersion === ui.courseUiVersion) {
+    renderCourse({ focus: false });
+    const statusNode = $("#courseLesson .course-live-status");
+    requestStatusNode = statusNode;
+    if (actionHadFocus) statusNode?.focus({ preventScroll: true });
+    if (main && main.scrollTop === startScrollTop) main.scrollTop = startScrollTop;
+  }
   try {
     await runLessonAction(lesson, step, action, context);
     assertLessonActionCurrent(context);
     const state = await verifyLessonStep(lesson, step, context);
     assertLessonActionCurrent(context);
-    if (state.done) toast("Live evidence matched this question. Review the observation, then choose Next question.");
-    else toast(`Condition not verified: ${state.message}`, 6000);
+    if (state.done) {
+      ui.courseActionStatus = { chapter: expectedChapter, lessonId: lesson.id, stepId: step.id, identity, kind: "success", text: "Live check complete. Recorded evidence is shown with this question." };
+    } else {
+      ui.courseActionStatus = { chapter: expectedChapter, lessonId: lesson.id, stepId: step.id, identity, kind: "failure", text: `Check did not verify: ${state.message} Retry this live check when ready.` };
+    }
   } catch (error) {
-    if (context.client === ui.client && context.epoch === ui.lessonEpoch && context.generation === ui.client?.generation) toast(`Live action failed: ${error.message || error}`, 6000);
+    if (context.client === ui.client && context.epoch === ui.lessonEpoch && context.generation === ui.client?.generation) {
+      ui.courseActionStatus = { chapter: expectedChapter, lessonId: lesson.id, stepId: step.id, identity, kind: "failure", text: `Live check failed: ${error.message || error}. Retry this live check when ready.` };
+    } else if (ui.lessonActionInFlight === token) {
+      ui.courseActionStatus = { chapter: expectedChapter, lessonId: lesson.id, stepId: step.id, identity, kind: "failure", text: "Live check cancelled because the guest was reset or replaced. Start the check again when ready." };
+    }
   } finally {
     if (ui.lessonActionInFlight === token) ui.lessonActionInFlight = null;
     updateLessonActionControls();
-    if (ui.layoutMode === "course" && expectedChapter === ui.courseChapter && expectedStepIndex === courseStepIndex()) renderCourse({ focus: false });
+    if (ui.layoutMode === "course" && expectedChapter === ui.courseChapter && expectedStepIndex === courseStepIndex()) {
+      renderCourse({ focus: false });
+      const samePosition = main?.scrollTop === startScrollTop;
+      const focusStillOwned = document.activeElement === requestStatusNode || document.activeElement === document.body;
+      if (actionHadFocus && samePosition && focusStillOwned) {
+        const statusNode = $("#courseLesson .course-live-status");
+        (statusNode || $("#courseLesson .course-step h2"))?.focus({ preventScroll: true });
+      }
+    }
     else if (ui.layoutMode === "explorer" && ui.inspectorTab === "guided") renderGuided($("#inspectorBody"));
   }
 }

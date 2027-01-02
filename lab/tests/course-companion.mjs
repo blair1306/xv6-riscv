@@ -135,14 +135,26 @@ try {
   await page.once("dialog", (dialog) => dialog.accept());
   await page.locator("#courseLesson .course-action-controls button").click();
   await page.waitForFunction(() => window.__heldWorkerMessage?.message?.type === "reset", null, { timeout: 10_000 });
+  const inlineRunning = page.locator("#courseLesson .course-live-status");
+  await inlineRunning.waitFor({ state: "visible" });
+  assert.match(await inlineRunning.innerText(), /Running live check.*waiting for the guest response/i, "held real guest action has local, truthful running status");
+  assert.equal(await page.locator("#courseLesson .course-action-controls button").isDisabled(), true, "the owning action is disabled while held");
+  const statusBox = await inlineRunning.boundingBox();
+  const actionBox = await page.locator("#courseLesson .course-action-controls button").boundingBox();
+  assert(statusBox && actionBox && statusBox.y >= actionBox.y, "inline status is adjacent to and below its owning action");
   const duringCalls = await page.evaluate(() => window.__workerCalls);
+  await page.locator("#courseLesson .course-action-controls button").click({ force: true });
+  assert.equal(await page.evaluate(() => window.__workerCalls), duringCalls, "busy action cannot dispatch a second guest request");
   await page.locator("#courseChapters .chapter-link").nth(5).click();
   await page.locator("#courseChapters .chapter-link").nth(4).click();
   assert.equal(await page.evaluate(() => window.__workerCalls), duringCalls, "chapter selection during a held guest request must not make RPCs");
   assert.equal(await page.locator("#courseLesson .course-action-controls button").isDisabled(), true, "no overlapping live action is enabled");
+  await page.locator("#courseLesson .course-live-status").evaluate((node) => { window.__liveStatusNode = node; });
   await page.evaluate(() => { const held = window.__heldWorkerMessage; window.__heldWorkerMessage = null; window.__holdWorkerType = null; held.release(); });
   assert.equal(await page.locator("#courseHeading").innerText(), "Chapter 4: Traps and system calls");
   await page.waitForFunction(() => document.querySelector("#courseLesson")?.innerText.includes("Next question"), null, { timeout });
+  assert.match(await page.locator("#courseLesson .course-live-status").innerText(), /Live check complete.*shown with this question/i);
+  assert.equal(await page.locator("#courseLesson .course-live-status").evaluate((node) => node === window.__liveStatusNode), true, "live status node remains stable through the outcome update");
   assert.match(await page.locator(".course-observation").innerText(), /echo child PID \d+, distinct from observed shell PID \d+/i);
   assert.match(await page.locator("#courseLesson").innerText(), /Observed at the current guest stop/);
 
@@ -244,6 +256,25 @@ try {
 
   const mobile = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   mobile.on("dialog", (dialog) => dialog.accept());
+  await mobile.addInitScript(() => {
+    window.__workerCalls = 0;
+    window.__workers = [];
+    window.__holdWorkerType = null;
+    window.__heldWorkerMessage = null;
+    const RealWorker = window.Worker;
+    window.Worker = class extends RealWorker {
+      constructor(...args) { super(...args); window.__workers.push(this); }
+      postMessage(message, ...rest) {
+        window.__workerCalls++;
+        if (window.__holdWorkerType === message?.type && !window.__heldWorkerMessage) {
+          const worker = this;
+          window.__heldWorkerMessage = { message, release: () => Reflect.apply(RealWorker.prototype.postMessage, worker, [message, ...rest]) };
+          return;
+        }
+        return super.postMessage(message, ...rest);
+      }
+    };
+  });
   await mobile.goto(base, { waitUntil: "load" });
   await mobile.waitForFunction(() => document.querySelector("#statusBadge")?.innerText !== "starting", null, { timeout });
   await mobile.locator("#btnLayout").tap();
@@ -270,7 +301,18 @@ try {
   await mobile.locator("#courseLesson .course-goal").waitFor({ state: "visible" });
   await mobile.locator("#courseChapters .chapter-link").nth(4).tap();
   await mobile.getByRole("button", { name: "Begin at question 1" }).tap();
+  await mobile.evaluate(() => { window.__holdWorkerType = "reset"; });
   await mobile.locator("#courseLesson .course-action-controls button").tap();
+  await mobile.waitForFunction(() => window.__heldWorkerMessage?.message?.type === "reset", null, { timeout: 10_000 });
+  const mobileLiveStatus = mobile.locator("#courseLesson .course-live-status");
+  await mobileLiveStatus.waitFor({ state: "visible" });
+  assert.match(await mobileLiveStatus.innerText(), /Running live check/i);
+  const mobileStatusGeometry = await mobileLiveStatus.evaluate((node) => {
+    const box = node.getBoundingClientRect();
+    return { left: box.left, right: box.right, viewport: innerWidth, visible: box.width > 0 && box.left >= 0 && box.right <= innerWidth };
+  });
+  assert(mobileStatusGeometry.visible && mobileStatusGeometry.viewport === 390, `inline status fits 390px viewport: ${JSON.stringify(mobileStatusGeometry)}`);
+  await mobile.evaluate(() => { const held = window.__heldWorkerMessage; window.__heldWorkerMessage = null; window.__holdWorkerType = null; held.release(); });
   await mobile.waitForFunction(() => document.querySelector("#courseLesson")?.innerText.includes("Next question"), null, { timeout });
   const mobileCalls = await mobile.evaluate(() => window.__workerCalls);
   await mobile.locator("#main").evaluate((main) => { main.scrollTop = main.scrollHeight; });
@@ -283,7 +325,7 @@ try {
     return { top: heading.top - main.top, bottom: main.bottom - heading.bottom, mainHeight: main.height };
   });
   assert(mobileQuestionVisibility.top >= 0 && mobileQuestionVisibility.bottom >= 0, `mobile question heading should be visible: ${JSON.stringify(mobileQuestionVisibility)}`);
-  console.log(JSON.stringify({ result: "PASS course-companion", browser: browser.version(), buildId: manifest.buildId, nativeBoot: manifest.nativeBoot.passed, walkthrough: "real guest B1, B2, B3a, B3b predicates", noRpcSelections: true, toolbarObservationRefresh: true, runAndCrashGuards: true, reset: "real guest reset to entry; progress cleared", workerLoss: "onerror recovery UI + clean restart", mobile: { ...geometry, layoutButton } }, null, 2));
+  console.log(JSON.stringify({ result: "PASS course-companion", browser: browser.version(), buildId: manifest.buildId, nativeBoot: manifest.nativeBoot.passed, walkthrough: "real guest B1, B2, B3a, B3b predicates", inlineLiveStatus: { desktopHeldRequest: true, noDoubleSend: true, completion: true, mobile390: mobileStatusGeometry }, noRpcSelections: true, toolbarObservationRefresh: true, runAndCrashGuards: true, reset: "real guest reset to entry; progress cleared", workerLoss: "onerror recovery UI + clean restart", mobile: { ...geometry, layoutButton } }, null, 2));
 } finally {
   await browser?.close();
   server.closeAllConnections();
