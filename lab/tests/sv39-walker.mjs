@@ -42,15 +42,52 @@ try {
     window.Worker = class extends NativeWorker {
       constructor(...args) {
         super(...args); this.__sv39Generation = 0; this.__sv39Serial = 0;
+        this.__sv39Commands = [];
+        const nativePostMessage = this.postMessage.bind(this);
+        this.postMessage = (message, transfer) => {
+          this.__sv39Commands.push(message?.type || "unknown");
+          return nativePostMessage(message, transfer);
+        };
         this.addEventListener("message", ({ data }) => { if (data.type === "reply" && Number.isInteger(data.generation)) this.__sv39Generation = data.generation; });
         window.__sv39Workers.push(this);
       }
     };
   });
-  await page.goto(`http://127.0.0.1:${server.address().port}/`, { waitUntil: "load" });
+  await page.goto(`http://127.0.0.1:${server.address().port}/?labUiTest`, { waitUntil: "load" });
   await page.waitForFunction(() => document.querySelector("#buildLabel")?.textContent.includes("build "));
+  const screenshotDir = process.env.SV39_SCREENSHOTS_DIR ? resolve(process.env.SV39_SCREENSHOTS_DIR) : null;
+  const fixtureViews = await page.evaluate(() => {
+    const render = window.__XV6_LAB_UI_TEST__.renderPageTables;
+    const bare = render({ mode: "Bare", status: "ok", va: "0x1023", pa: "0x1023", rootPa: "0x0", source: "fixture", access: "read", priv: "U", levels: [] });
+    const va = 0x123456789n, ppn = 0x400n, mask = (1n << 21n) - 1n;
+    const pa = ((ppn << 12n) & ~mask) | (va & mask);
+    const superpage = render({
+      mode: "Sv39", status: "ok", va: `0x${va.toString(16)}`, pa: `0x${pa.toString(16)}`, rootPa: "0x1000", source: "fixture", access: "read", priv: "U",
+      levels: [
+        { level: 2, vpnIndex: Number((va >> 30n) & 0x1ffn), pteAddr: "0x1000", pte: "0x401", ppn: "0x1", nextTable: "0x1000", flags: { V: true } },
+        { level: 1, vpnIndex: Number((va >> 21n) & 0x1ffn), pteAddr: "0x1008", pte: "0x100007", ppn: "0x400", leaf: true, flags: { V: true, R: true, W: false, X: false, U: true, G: false, A: true, D: false } },
+      ],
+    });
+    const permissionFault = render({
+      mode: "Sv39", status: "fault", va: "0x20", rootPa: "0x1000", source: "fixture", access: "write", priv: "U", permissionFault: true, note: "permission fault",
+      levels: [{ level: 0, vpnIndex: 0, pteAddr: "0x2010", pte: "0x4053", ppn: "0x10", leaf: true, error: "permission fault for write", flags: { V: true, R: true } }],
+    });
+    return { bare, superpage, permissionFault, expectedPa: `0x${pa.toString(16)}` };
+  });
+  assert.match(fixtureViews.bare, /Bare identity interpretation: VA 0x1023 → PA 0x1023/);
+  assert.doesNotMatch(fixtureViews.bare, /PTE recomputation agrees/);
+  assert.match(fixtureViews.superpage, /VPN\[1\]/);
+  assert(fixtureViews.superpage.includes(`Final PA ${fixtureViews.expectedPa}`));
+  assert.match(fixtureViews.superpage, /leaf · access permitted by read-only interpretation/);
+  assert.match(fixtureViews.permissionFault, /leaf reached · permission fault/);
+  assert.doesNotMatch(fixtureViews.permissionFault, /leaf · access permitted/);
   await page.locator("#btnShell").click();
   await page.waitForFunction(() => /\$ $/.test(document.querySelector("#terminal")?.textContent || ""));
+  for (const [key, expected] of [["3", "processes"], ["8", "recipe"]]) {
+    await page.evaluate((value) => document.dispatchEvent(new KeyboardEvent("keydown", { key: value, bubbles: true })), key);
+    await page.waitForFunction((name) => document.querySelector(`[data-inspector="${name}"]`)?.classList.contains("active"), expected);
+  }
+  await page.evaluate(() => document.querySelector('[data-inspector="memory"]').click());
   await page.locator("#terminalInput").fill("echo hello");
   await page.locator("#terminalForm button[type=submit]").click();
   await page.locator("#btnRun").click();
@@ -116,7 +153,50 @@ try {
   assert.match(rendered.text, /Raw PTE details/);
   assert.equal(await page.locator("#inspectorBody select").first().inputValue(), "process", "root choice must survive the completed walk");
   assert.equal(await page.getByRole("button", { name: "SP", exact: true }).count(), 1, "SP preset must use the snapshot's ABI register array");
-  const screenshotDir = process.env.SV39_SCREENSHOTS_DIR ? resolve(process.env.SV39_SCREENSHOTS_DIR) : null;
+  const handoffState = await page.evaluate(() => ({
+    walk: structuredClone(window.__XV6_LAB_TEST__?.ui?.walk || null),
+    position: document.querySelector("#positionLabel")?.textContent || "",
+    result: document.querySelector('[aria-label="Translation result"]')?.innerText || "",
+    runDisabled: document.querySelector("#btnRun")?.disabled,
+    guestCommands: window.__sv39Workers.at(-1).__sv39Commands.filter((type) => /^(run|step|back|seek|reset|boot|runToShell)$/i.test(type)).length,
+  }));
+  await page.getByRole("button", { name: "Open dedicated Page tables visualization" }).click();
+  await page.waitForFunction(() => document.querySelector("#inspectorHeading")?.textContent.includes("Page tables"));
+  const dedicated = await page.evaluate(() => ({
+    result: document.querySelector('[aria-label="Translation result"]')?.innerText || "",
+    fields: document.querySelector(".sv39-bitfield")?.innerText || "",
+    path: document.querySelector(".pt-level-path")?.innerText || "",
+    runDisabled: document.querySelector("#btnRun")?.disabled,
+    position: document.querySelector("#positionLabel")?.textContent || "",
+    guestCommands: window.__sv39Workers.at(-1).__sv39Commands.filter((type) => /^(run|step|back|seek|reset|boot|runToShell)$/i.test(type)).length,
+  }));
+  assert.match(dedicated.result, /0x392/);
+  assert.match(dedicated.result, new RegExp(checks.walk.walk.pa));
+  assert.match(dedicated.fields, /VPN\[2\].*VPN\[1\].*VPN\[0\].*Offset/s);
+  assert.match(dedicated.path, /pointer to next table|leaf · access permitted/);
+  assert.equal(await page.locator(".pt-diagram").count(), 1, "dedicated view must render its own diagram");
+  assert.equal(await page.locator("#inspectorBody h3", { hasText: "Raw memory read" }).count(), 0, "dedicated view excludes unrelated raw memory controls");
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "inspectorHeading", "handoff focuses destination heading");
+  assert.equal(dedicated.runDisabled, handoffState.runDisabled, "opening Page tables must not change run state");
+  assert.equal(dedicated.position, handoffState.position, "opening Page tables must not advance guest position");
+  assert.equal(dedicated.guestCommands, handoffState.guestCommands, "opening Page tables sends no run/seek/reset command");
+  assert.equal(await page.locator('[data-inspector="page-tables"]').getAttribute("aria-pressed"), await page.locator('[data-inspector="memory"]').getAttribute("aria-pressed"));
+  await page.setViewportSize({ width: 390, height: 844 });
+  const dedicatedMobile = await page.evaluate(() => ({
+    viewport: innerWidth,
+    pageWidth: document.documentElement.scrollWidth,
+    diagram: document.querySelector(".pt-diagram")?.getBoundingClientRect().width || 0,
+  }));
+  assert.equal(dedicatedMobile.pageWidth, 390, `dedicated Page tables overflows at mobile: ${JSON.stringify(dedicatedMobile)}`);
+  assert(dedicatedMobile.diagram > 0, "dedicated diagram should remain rendered on mobile");
+  if (screenshotDir) {
+    await mkdir(screenshotDir, { recursive: true });
+    await page.screenshot({ path: resolve(screenshotDir, "page-tables-mobile.png"), fullPage: true });
+  }
+  await page.setViewportSize({ width: 1440, height: 900 });
+  if (screenshotDir) await page.screenshot({ path: resolve(screenshotDir, "page-tables-desktop.png"), fullPage: true });
+  await page.getByRole("button", { name: "Return to Memory & Sv39" }).click();
+  assert.match(await page.locator('[aria-label="Translation result"]').innerText(), /0x392 → 0x87f4f392/, "view handoff preserves VA/result");
   const scrollToPanelPart = async (selector) => page.locator("#inspectorBody").evaluate((body, target) => { const el = body.querySelector(target); body.scrollTop = Math.max(0, el?.offsetTop || 0); }, selector);
   if (screenshotDir) {
     await mkdir(screenshotDir, { recursive: true });
@@ -144,6 +224,11 @@ try {
   assert.match(dead, /fault/i);
   assert.match(dead, /invalid PTE|V=0/);
   assert.match(dead, /0x0/);
+  await page.getByRole("button", { name: "Open dedicated Page tables visualization" }).click();
+  await page.waitForFunction(() => document.querySelector("#inspectorHeading")?.textContent.includes("Page tables"));
+  assert.match(await page.locator(".pt-level-path").innerText(), /invalid PTE|V=0/);
+  assert.equal(await page.locator(".pt-diagram").count(), 1);
+  await page.getByRole("button", { name: "Return to Memory & Sv39" }).click();
   if (screenshotDir) {
     await scrollToPanelPart(".sv39-walk-visual");
     await page.screenshot({ path: resolve(screenshotDir, "unmapped-light.png"), fullPage: true });
